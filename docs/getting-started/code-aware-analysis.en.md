@@ -24,6 +24,14 @@ opens the Codebases page in Settings. The context cannot change while an
 analysis runs. When the backend sets `SMARTPERFETTO_CODE_AWARE=off`, the popover
 says that source analysis is disabled on the backend.
 
+### Choose Source From The Conversation
+
+Source selection is saved per conversation: returning to a conversation restores what it used, and a new conversation starts from your most recent selection.
+
+- Open **Analysis context for this turn** next to the composer and choose **Choose folder…**. The folder you pick in the system dialog is registered and used in this conversation. Sending source text first shows its scope for confirmation.
+- When you type something like "the source is at /path/to/app", a card appears above the composer. It opens the system folder dialog at that path, and only your choice there takes effect. The text grants no access, and your question is sent unchanged.
+- The system dialog is available on local source and portable installs; Docker, remote and enterprise deployments keep using Settings or the CLI. The filesystem root, your home directory and hidden directories under it (such as `.ssh`) are never used as the starting location.
+
 CLI example:
 
 ```bash
@@ -92,13 +100,13 @@ Each run retains `SourceUseDecisionV1`:
 | `usedCodebaseIds` | Codebases that produced safe `CodeRef` values, including locate-only references |
 | `coverageComplete` / `incompleteReasons` | Search coverage; reading a requested window does not make search incomplete, and incomplete search cannot prove source absence |
 
-The returned `sourceReferences[].id` can be used directly in `sourceClaimBindings[].sourceReferenceIds`. References must come from actual current-run outputs within the current selection. Model-invented references and ambiguous aliases are rejected. At reference capacity, tools report the limit rather than delivering references the verifier cannot accept. The Web receipt distinguishes located source, supplied snippets, and actual verification outcomes; a model's mechanism declaration is not a passed check.
+Tools return `sourceReferences[]` for the locations they actually delivered, and the answer cites source by writing such a location (`path:L10-L20`). References must come from actual current-run outputs within the current selection. At reference capacity, tools report the limit rather than delivering references this run cannot issue. The Web receipt distinguishes located source and supplied snippets; a model's mechanism statement is not a passed check.
 
 The process view retains tool calls, outcome summaries, and model-provided analysis commentary; conclusions can quote source. Raw tool payloads are not dumped into chat or logs.
 
 Source searches, reads, and additional model analysis make the workflow longer and increase analysis time. Relevant snippets are sent to the configured AI service, including internal company services. Retention depends on that service’s configuration and policy; SmartPerfetto cannot promise third-party zero retention.
 
-A failed check concerns result reliability or completeness, such as missing evidence, mismatched source/Trace references, incomplete report coverage, or unfinished execution. Results remain readable with their specific reasons and quality status; this is not a privacy-review verdict.
+A quality flag concerns result reliability or completeness, such as unfinished execution, a dual-trace identity mismatch, or a written source location this run never returned. Results remain readable with their specific reasons and quality status; this is not a privacy-review verdict.
 
 ## Evidence Order And Optional Code Graphs
 
@@ -108,9 +116,9 @@ The default investigation order is:
 2. If the backend finds a local GitNexus installation that the user already installed and that is currently usable, the AI may call `query_code_graph` / `inspect_code_symbol` to navigate candidate call relationships and symbols. The graph is optional navigation acceleration, not trace evidence or source truth.
 3. Narrow the candidate to relative files and lines with index-free `search_codebase` (ranked with declarations and trace call sites first, with context lines) or `find_codebase_files` by file name, then verify the actual source with bounded `read_codebase_file` when current consent permits it. Any graph relationship that affects a conclusion must pass this check. If the permission mode blocks source reading, keep `verificationRequired` and do not promote the candidate to a verified claim.
 
-Conclusions use dual-evidence semantics. Trace/Skill/SQL proves that an occurrence happened in this trace; a `CodeRef` explains a possible implementation mechanism. A `CodeRef` alone cannot increase occurrence or root-cause confidence. The model only declares which source references and same-claim Trace evidence a claim is bound to; the server computes each source-dependent conclusion's standing from what this run actually returned: source explanation plus Trace evidence (a read body with verified same-claim Trace evidence), source explanation not linked to Trace, implementation not read (search hits or metadata only), unbound, and an invalid reference, which fails the answer. Every `path:L10-L20` location written in the answer is also matched against this run's returns. `metadata_only` is locate-only.
+Conclusions use dual-evidence semantics. Trace/Skill/SQL proves that an occurrence happened in this trace; a `CodeRef` explains a possible implementation mechanism. A `CodeRef` alone cannot increase occurrence or root-cause confidence. The server matches every `path:L10-L20` location written in the answer against this run's returns: all matched is `passed`, any unmatched or ambiguous location is an advisory `coverage_incomplete`, and a run without source access or without written citations is `not_applicable` (public AOSP frames such as `Foo.java:N` are normal). A match proves no mechanism or causality. Results saved by earlier versions keep their per-claim source standings. `metadata_only` is locate-only.
 
-Source depth decides how much source a run may search and read: `locate` finds where the relevant code is, and `mechanism` reads enough implementation to explain the behavior. The default `auto` judges from the question (locating, or no source needed → `locate`; explaining an implementation → `mechanism`) and falls back to the analysis budget when it cannot tell; set it with the CLI's `--source-depth` or the API's `options.sourceDepth`. Metadata-only mode is capped at `locate`. Each run states its source depth and how it was decided in the analysis process; only `mechanism` offers the patch tool. Answers are semantically reviewed at either depth.
+Source depth decides how much source a run may search and read: `locate` finds where the relevant code is, and `mechanism` reads enough implementation to explain the behavior. The default `auto` judges from the question (locating, or no source needed → `locate`; explaining an implementation → `mechanism`) and falls back to the analysis budget when it cannot tell; set it with the CLI's `--source-depth` or the API's `options.sourceDepth`. Metadata-only mode is capped at `locate`. Each run states its source depth and how it was decided in the analysis process; only `mechanism` offers the patch tool. Written source locations are checked at either depth.
 
 The `code_pinpoint` Skill can establish safer source candidates before lookup.
 Its `hot_slices` step promotes only conservatively recognized app main-thread
@@ -119,7 +127,7 @@ optional `native_symbols` step extracts function, module, and build-id values
 from CPU-profile samples. Both narrow search and never replace current-trace
 evidence or the later bounded source verification.
 
-Indexing, code graphs, and on-demand reading are separate capabilities. Search and reading remain available without an index; trace anchors can locate source when graph navigation is unavailable. Only actually returned and verified references can support a mechanism binding.
+Indexing, code graphs, and on-demand reading are separate capabilities. Search and reading remain available without an index; trace anchors can locate source when graph navigation is unavailable. Only references this run actually returned can match a written source location.
 
 `query_code_graph` and `inspect_code_symbol` return metadata only: `codebaseId`, relative `CodeRef` values, sanitized process/symbol metadata, `graph.freshness`, and `graph.verificationRequired`. They never return raw source text or absolute roots. When a registration uses `pathFilters` or `excludeGlobs`, SmartPerfetto omits whole-repository process summaries whose path scope cannot be proven; authorized relative `CodeRef` values remain available. If GitNexus is missing, unavailable, incompatible, times out, or fails, the graph tool returns a structured unavailable result (`success=false` plus `unsupportedReason`). A stale index returns navigation metadata marked `freshness="stale"`. In either case, the AI/strategy continues through the existing `search_codebase` / `read_codebase_file` path, so registration, selection, and trace analysis remain available. SmartPerfetto does not install, bundle, redistribute, or automatically create or refresh a GitNexus index.
 
@@ -256,10 +264,10 @@ node backend/scripts/run-glm-agent-e2e.cjs \
 
 The default matrix uses the subscribed GLM Coding Plan endpoint and `GLM_API_KEY`,
 with `glm-5.3` for main answers and `glm-5.3-flash` for light calls. Generic paid
-endpoints and DeepSeek fallback are refused. OpenAI, Pi and OpenCode results
+endpoints and DeepSeek fallback are refused. OpenAI and Pi results
 are reported independently as
 `PASSED`, `FAILED`, or `REAL PROVIDER NOT AVAILABLE`; missing credentials are
-not a pass. Claude and Qoder require explicit separate runs and authentication.
+not a pass. Claude requires an explicit separate run and authentication.
 
 Use a single-scenario diagnostic to investigate a failure before repeating the
 matrix. It does not replace five repetitions or certify uncovered recommendation
@@ -267,7 +275,7 @@ semantics:
 
 ```bash
 node backend/scripts/run-glm-agent-e2e.cjs \
-  --suite code-aware-semantic-delta --runtime openai-agents-sdk \
+  --suite code-aware-semantic-delta --runtime pi-agent-core \
   --preflight --query-id explicit-source-location --condition A2
 ```
 

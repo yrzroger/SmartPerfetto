@@ -5,7 +5,7 @@ import path from 'path';
 import Database from 'better-sqlite3';
 import yaml from 'js-yaml';
 import { SkillExecutor } from '../skillExecutor';
-import { normalizeSkillDefinition } from '../skillLoader';
+import { normalizeSkillDefinition, SkillRegistry } from '../skillLoader';
 import { validateSkillInputs } from '../skillValidator';
 import { withStepFragments } from '../../../../tests/helpers/skillFragmentSql';
 
@@ -190,6 +190,107 @@ describe('cross-scene canonical system consumers', () => {
     expect(query).not.toHaveBeenCalled();
   });
 
+  describe('anr_main_thread_blocking shared analysis window', () => {
+    // What the identity gate reads from the real resolver: one confirmed target.
+    const resolverRows = {
+      columns: ['rank', 'confidence_score', 'identity_status', 'upid', 'pid', 'process_name',
+        'recommended_process_name_param', 'target_match_sources', 'identity_warning'],
+      rows: [[1, 100, 'confirmed', 42, 100, 'com.example.app', 'com.example.app', 'process.name', 'ok']],
+    };
+    async function run(params: Record<string, unknown>) {
+      const registry = new SkillRegistry();
+      const skillsDir = path.join(process.cwd(), 'skills');
+      const definitions = ['atomic/anr_main_thread_blocking.skill.yaml', 'atomic/binder_pool_saturation_in_range.skill.yaml',
+        'atomic/process_identity_resolver.skill.yaml'].map(file => registry.loadSingleSkill(skillsDir, file)!);
+      const db = new Database(':memory:');
+      db.exec('CREATE TABLE slice(ts INTEGER, dur INTEGER); INSERT INTO slice VALUES (1000, 2000), (4000, 5000);');
+      const sent: string[] = [];
+      const query = jest.fn(async (_trace: string, sql: string) => {
+        const statement = sql.replace(/INCLUDE PERFETTO MODULE [^;]+;/g, '').trim();
+        sent.push(statement);
+        if (statement.includes('recommended_process_name_param')) return resolverRows;
+        if (statement.includes('sqlite_master')) return {columns: ['name'], rows: [['thread_state']]};
+        // The window step is plain SQL over slice bounds: evaluate it for real.
+        if (statement.includes('CAST(w_start AS TEXT)')) {
+          const prepared = db.prepare(statement);
+          return {columns: prepared.columns().map(column => column.name), rows: prepared.raw().all()};
+        }
+        return {columns: [], rows: []};
+      });
+      const executor = new SkillExecutor({query});
+      executor.registerSkills(definitions);
+      executor.setFragmentRegistry(registry.getFragmentCache());
+      try {
+        const result = await executor.execute('anr_main_thread_blocking', 'trace', params);
+        return {result, poolSql: sent.filter(sql => sql.includes('binder_pool_call_slices')), sent};
+      } finally { db.close(); }
+    }
+
+    it.each([
+      [{anr_ts: 10_000_000_000}, '5000000000', '11000000000'],
+      [{start_ts: 2_000_000_000, end_ts: 3_000_000_000, anr_ts: 10_000_000_000}, '2000000000', '3000000000'],
+      [{}, '1000', '9000'],
+    ])('gives Binder, pool and lock steps one window for a named target: %j', async (window, start, end) => {
+      const {result, poolSql, sent} = await run({process_name: 'com.example.app', ...window});
+      expect(result.rawResults?.analysis_window?.data).toEqual([{start_ts: start, end_ts: end}]);
+      expect(result.rawResults?.binder_pool_saturation?.success).toBe(true);
+      expect(poolSql.length).toBeGreaterThan(0);
+      for (const sql of poolSql) {
+        expect(sql).toContain(`SELECT 0 AS window_id, ${start} AS window_start_ts, ${end} AS window_end_ts`);
+      }
+      expect(sent.find(sql => sql.includes('FROM android_binder_txns bt'))).toContain(`bt.client_ts >= ${start}`);
+      expect(sent.find(sql => sql.includes('FROM android_monitor_contention mc'))).toContain(`mc.ts + mc.dur <= ${end}`);
+    });
+
+    it.each([{}, {process_name: ''}])('leaves no-target discovery unchanged: %j', async params => {
+      const {result, poolSql} = await run(params);
+      expect(result.success).toBe(true);
+      expect(poolSql).toEqual([]);
+      expect(result.rawResults?.analysis_window?.success).toBe(true);
+      expect(result.rawResults?.binder_pool_saturation?.code).toBe('condition_not_met');
+    });
+  });
+
+  // Pool threads busy in their own work (no `binder reply`), beside a named thread
+  // the trace never shows: busy is any depth-0 slice, and the phantom is no member.
+  it('binder pool saturation counts depth-0 work as busy and leaves out phantom pool threads', () => {
+    const db = new Database(':memory:');
+    db.function('extract_arg', (_argSetId: unknown, _key: unknown) => null);
+    try {
+      db.exec(`
+        CREATE TABLE trace_bounds(start_ts INTEGER, end_ts INTEGER); INSERT INTO trace_bounds VALUES(0, 50000000);
+        CREATE TABLE process(upid INTEGER PRIMARY KEY, pid INTEGER, name TEXT, start_ts INTEGER, end_ts INTEGER);
+        INSERT INTO process VALUES(42, 100, 'com.example.app', NULL, NULL);
+        CREATE TABLE thread(utid INTEGER PRIMARY KEY, upid INTEGER, tid INTEGER, name TEXT);
+        INSERT INTO thread VALUES(1, 42, 100, 'main'), (2, 42, 101, 'binder:100_1'), (3, 42, 102, 'binder:100_2'),
+          (4, 42, 103, 'binder:100_3');
+        CREATE TABLE thread_state(utid INTEGER, ts INTEGER, dur INTEGER, state TEXT);
+        INSERT INTO thread_state VALUES(2, 0, 50000000, 'S'), (3, 0, 50000000, 'S');
+        CREATE TABLE thread_track(id INTEGER PRIMARY KEY, utid INTEGER);
+        INSERT INTO thread_track VALUES(1, 1), (2, 2), (3, 3);
+        CREATE TABLE slice(id INTEGER PRIMARY KEY, track_id INTEGER, ts INTEGER, dur INTEGER, depth INTEGER,
+          name TEXT, arg_set_id INTEGER);
+        INSERT INTO slice VALUES(1, 2, 10000000, -1, 0, 'binder transaction', NULL),
+          (2, 2, 11000000, 20000000, 1, 'SlowProvider.query', NULL),
+          (3, 3, 15000000, 20000000, 0, 'SyncService.onCreate', NULL),
+          (4, 1, 20000000, 0, 0, 'binder reply', NULL);
+        CREATE TABLE flow(slice_out INTEGER, slice_in INTEGER);`);
+      const params = {'__process_scope.upid': 'NULL', utid: 'NULL'};
+      const [pool] = query(db, 'atomic/binder_pool_saturation_in_range', 'pool_saturation', params);
+      expect(pool).toMatchObject({upid: 42, target_role: 'target_process', pool_size: 2,
+        pool_size_basis: 'observed_active_binder_threads', named_binder_threads: 3, inactive_binder_threads: 1,
+        reply_serving_threads: 0, busy_basis: 'depth0_thread_slice', peak_busy_threads: 2,
+        saturated_ns: 20000000, busy_slices: 2, unfinished_busy_slices: 1, in_progress_replies: 0,
+        saturation_evidence: 'saturated_observed'});
+      expect(query(db, 'atomic/binder_pool_saturation_in_range', 'in_progress_replies', params)).toEqual([]);
+      // Once the trace shows the third thread (idle), it is a member and the pool is never all busy.
+      db.exec("INSERT INTO thread_state VALUES(4, 0, 50000000, 'S')");
+      expect(query(db, 'atomic/binder_pool_saturation_in_range', 'pool_saturation', params)[0]).toMatchObject({
+        pool_size: 3, inactive_binder_threads: 0, peak_busy_threads: 2, saturated_ns: 0,
+        saturation_evidence: 'not_saturated_observed'});
+    } finally { db.close(); }
+  });
+
   it('discovers anchorless app waits without declaring idle sleep a freeze', () => {
     const db = fixture();
     try {
@@ -359,6 +460,7 @@ describe('cross-scene canonical system consumers', () => {
         UPDATE trace_bounds SET end_ts=300000000;
         CREATE TABLE counter(ts INTEGER,track_id INTEGER,value INTEGER);
         CREATE TABLE counter_track(id INTEGER,name TEXT);
+        CREATE TABLE expected_frame_timeline_slice(ts INTEGER,dur INTEGER);
         CREATE TABLE actual_frame_timeline_slice(ts INTEGER,dur INTEGER,upid INTEGER,display_frame_token INTEGER,surface_frame_token INTEGER);
       `);
       const insert = db.prepare('INSERT INTO actual_frame_timeline_slice VALUES(?,15000000,42,?,?)');
@@ -414,7 +516,8 @@ describe('cross-scene canonical system consumers', () => {
     for (const id of ['session_stats_batch','batch_frame_root_cause','session_quadrant_summary']) {
       const step = load('scrolling_analysis', id);
       expect(step.type).toBe('atomic');
-      expect(step.sql_fragments).toContain('fragments/system_thread_state_spans.sql');
+      expect(step.sql_fragments).toContain(id === 'batch_frame_root_cause'
+        ? 'fragments/scrolling_frame_system_spans.sql' : 'fragments/system_thread_state_spans.sql');
       expect(step.sql).toContain('system_windows AS');
       expect(step.sql).toContain('system_target_threads AS');
       expect(step.sql).not.toContain("state = 'R'");
@@ -457,11 +560,13 @@ describe('SQL-computed values cited by diagnostic templates', () => {
   it('ANR context gives the exact integer window start of its decimal-string timestamps', () => {
     const db = fixture();
     try {
-      db.exec(`CREATE TABLE android_anrs(ts INTEGER,process_name TEXT,pid INTEGER,upid INTEGER,anr_type TEXT,error_id TEXT,default_anr_dur_ms INTEGER,anr_dur_ms INTEGER);
-        INSERT INTO android_anrs VALUES(9007199254742101,'com.example.app',100,42,'INPUT_DISPATCHING_TIMEOUT','e1',5000,0);`);
+      db.exec(`CREATE TABLE android_anrs(ts INTEGER,process_name TEXT,pid INTEGER,upid INTEGER,anr_type TEXT,error_id TEXT,default_anr_dur_ms INTEGER,anr_dur_ms INTEGER,timer_delay INTEGER);
+        INSERT INTO android_anrs VALUES(9007199254742101,'com.example.app',100,42,'INPUT_DISPATCHING_TIMEOUT','e1',5000,0,50000000);`);
       const rows = query(db, 'atomic/anr_context_in_range', 'root', {anr_type: ''});
+      // timer_delay stays the expiry-to-record delay in ns; the timeout comes from the ANR duration.
       expect(rows).toEqual([expect.objectContaining({
-        anr_ts: '9007199254742101', timeout_ns: '5000000000', window_start_ts: '9007194254742101'})]);
+        anr_ts: '9007199254742101', timeout_ns: '5000000000', window_start_ts: '9007194254742101',
+        timer_delay: 50000000})]);
     } finally { db.close(); }
   });
 });

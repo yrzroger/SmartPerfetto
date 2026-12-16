@@ -4,41 +4,31 @@
 
 import {randomUUID} from 'node:crypto';
 import type {AnalysisResult} from '../agent/core/orchestratorTypes';
+import {CONCLUSION_AUTHORING_LIMITS} from '../agent/core/conclusionAuthoring';
 import {deriveConclusionContract} from '../agent/core/conclusionGenerator';
 import {parseConclusionContractSidecar, parseTypedConclusionContractJson,
-  declaredFields, declaredContractForResult, type ConclusionContract, type ConclusionBindingEligibility,
-  type ConclusionContractDeclarationParseResult, type ConclusionContractSidecarParseResult,
+  declaredFields, declaredContractForResult, conclusionMachineSegments, withoutConclusionDeclarations,
+  type ConclusionContract, type ConclusionContractSidecarParseResult,
   MAX_CONCLUSION_STRUCTURE_DETAILS, isConclusionContractStructureDetail,
   MAX_RELATION_PROPOSAL_DIAGNOSTICS, isConclusionRelationProposalDiagnostic, CONCLUSION_PARSE_ISSUE_CODES,
   MAX_CLAIM_DIAGNOSTICS, isConclusionClaimDiagnostic, copyConclusionClaimDiagnostic,
   CONCLUSION_CONTRACT_SIDECAR_MARKER,
+  conclusionDeclarationValidationPayload, conclusionDeclarationAuthoring,
   isConclusionRootParseIssue,
   type ConclusionContractStructureDetail, type ConclusionContractParseIssue,
   type ConclusionRelationProposalDiagnostic, type ConclusionClaimDiagnostic} from '../agent/core/conclusionContract';
 import {parseConversationResponseWithProjection, type ConversationEvidenceRef,
-  type ConversationResponseProjection, type ConversationRuntimeOutcome} from '../assistant/contracts/conversationContract';
+  type ConversationRuntimeOutcome} from '../assistant/contracts/conversationContract';
 import {analysisDeliveryFingerprint, sameAnalysisCandidate,
   type AnalysisDeliveryContext} from '../types/analysisDelivery';
-import {isIssuedNativeConclusionDeclaration, projectConclusionContractForDisplay,
-  type NativeConclusionDeclaration} from './security/conclusionProtocolProjection';
 import {issueCanonicalAnalysisProjection, type CanonicalAnalysisProjection} from './canonicalAnalysisProjection';
 export {isIssuedCanonicalAnalysisProjection, type CanonicalAnalysisProjection} from './canonicalAnalysisProjection';
 
 export interface CanonicalAnalysisResult {
   result: AnalysisResult;
-  /** Exact selected declaration, including invalid originals; never serialize this sidecar. */
-  validationContract?: ConclusionContract;
-  /** Server parser qualification survives invalid declarations that have no typed shell. */
-  bindingEligibility: ConclusionBindingEligibility;
   deliveryContext?: AnalysisDeliveryContext;
   projection: CanonicalAnalysisProjection;
   conversationOutcome?: ConversationRuntimeOutcome;
-  /** Private parser records preserve original declarations for finalization diagnostics. */
-  protocolDiagnostics?: {
-    sidecar: ConclusionContractSidecarParseResult;
-    typedJson?: ConclusionContractDeclarationParseResult;
-    conversation?: ConversationResponseProjection;
-  };
 }
 
 function removeMachineSegments(raw: string, segments: Array<{start: number; end: number}>): string {
@@ -54,22 +44,21 @@ function removeMachineSegments(raw: string, segments: Array<{start: number; end:
   return narrative;
 }
 
-/** Private inspection: callers must publish only the bounded diagnostic projection below. */
-export function inspectCandidateProtocol(raw: string, conversationInput?: {
-  fallbackQuestion: string; evidence?: ConversationEvidenceRef[];
-}) {
+/**
+ * Runtime telemetry only: classify a native candidate's stray declaration so
+ * callers can publish the bounded diagnostic projection below. Finalization
+ * never reads it; new answers strip machine segments without parsing them.
+ */
+export function inspectCandidateProtocol(raw: string) {
   const sidecar = parseConclusionContractSidecar(raw);
-  const conversation = conversationInput ? parseConversationResponseWithProjection(
-    raw, conversationInput.fallbackQuestion, conversationInput.evidence,
-  ) : undefined;
-  const canonicalBody = removeMachineSegments(raw, [...sidecar.machineSegments, ...(conversation?.machineSegments ?? [])]);
+  const canonicalBody = removeMachineSegments(raw, sidecar.machineSegments);
   const typedJson = sidecar.status === 'absent' ? parseTypedConclusionContractJson(canonicalBody) : undefined;
   const invalid = sidecar.status === 'invalid' || typedJson?.status === 'invalid';
   const valid = sidecar.status === 'valid' || typedJson?.status === 'valid';
   const partiallyValid = !invalid && !valid &&
     (sidecar.status === 'partially_valid' || typedJson?.status === 'partially_valid');
   const status = invalid ? 'invalid' : valid ? 'valid' : partiallyValid ? 'partially_valid' : 'absent';
-  return {rawChars: raw.length, canonicalBody, sidecar, typedJson, conversation, status} as const;
+  return {rawChars: raw.length, canonicalBody, sidecar, typedJson, status} as const;
 }
 
 export interface CandidateProtocolDiagnostic {
@@ -105,7 +94,29 @@ export interface CandidateProtocolDiagnostic {
   invalidClaimCount?: number;
   invalidProposalCount?: number;
   unrepairableCount?: number;
+  /** Numeric observations only; exact input bytes and normalized JSON are distinct measurements. */
+  authoredMaterial?: CandidateAuthoredMaterialDiagnostic;
 }
+
+interface CandidateAuthoredMaterialV1Diagnostic {
+  rawArgumentsUtf8Bytes: number;
+  documentInputUtf8Bytes: number;
+  bodyUtf8Bytes: number;
+  bodyUtf16Length: number;
+  normalizedDocument: {utf8Bytes: number; nodes: number; depth: number};
+  normalizedExpanded: {utf8Bytes: number; nodes: number; depth: number};
+}
+
+interface CandidateAuthoredMaterialV2Diagnostic {
+  representationVersion: 'authored_claim_document@2';
+  rawArgumentsUtf8Bytes: number;
+  bodyUtf8Bytes: number;
+  bodyUtf16Length: number;
+  normalizedNativeDocument: {utf8Bytes: number; nodes: number; depth: number};
+  normalizedExpanded: {utf8Bytes: number; nodes: number; depth: number};
+}
+
+type CandidateAuthoredMaterialDiagnostic = CandidateAuthoredMaterialV1Diagnostic | CandidateAuthoredMaterialV2Diagnostic;
 
 const FRAMING_REASONS = {
   marker: ['not_exact'], opening_fence: ['not_exact'], closing_fence: ['not_exact'],
@@ -131,6 +142,7 @@ function framingDiagnostic(sidecar: ConclusionContractSidecarParseResult): Candi
   if (!sidecar.issues.some(issue => issue.code === 'invalid_framing') || sidecar.machineSegments.length !== 1) return undefined;
   const segment = sidecar.machineSegments[0];
   const startLine = sidecar.raw.slice(0, segment.start).split(/\r?\n/).length;
+  if (conclusionDeclarationAuthoring(sidecar)) return {field: 'terminator', reason: 'missing', line: startLine};
   if (sidecar.rawPayload !== undefined) return {field: 'comment', reason: 'noncanonical', line: startLine};
   const lines = sidecar.raw.slice(segment.start, segment.end).split(/\r?\n/);
   if (lines[lines.length - 1] === '') lines.pop(); // A closed segment may include its line ending.
@@ -146,13 +158,42 @@ const CANDIDATE_PROTOCOL_DIAGNOSTIC_KEYS = [
   'schemaVersion', 'stage', 'candidateIndex', 'status', 'sidecarStatus', 'typedJsonStatus',
   'issueCodes', 'issueCount', 'rawChars', 'canonicalChars', 'projectionKind',
   'claimCount', 'semanticClaimCount', 'sourceBindingCount', 'invalidClaimCount',
-  'invalidProposalCount', 'unrepairableCount', 'details', 'relationProposalDiagnostics', 'claimDiagnostics', 'framingDiagnostic',
+  'invalidProposalCount', 'unrepairableCount', 'details', 'relationProposalDiagnostics', 'claimDiagnostics', 'framingDiagnostic', 'authoredMaterial',
 ] as const;
 
 const claimDiagnosticKey = (detail: ConclusionClaimDiagnostic) => `${detail.ordinal}:${detail.code}:${detail.field}`;
 
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function sanitizeAuthoredMaterial(value: unknown): CandidateAuthoredMaterialDiagnostic | undefined {
+  if (!record(value)) return undefined;
+  const native = value.representationVersion === 'authored_claim_document@2';
+  const keys = native
+    ? ['representationVersion', 'rawArgumentsUtf8Bytes', 'bodyUtf8Bytes', 'bodyUtf16Length', 'normalizedNativeDocument', 'normalizedExpanded']
+    : ['rawArgumentsUtf8Bytes', 'documentInputUtf8Bytes', 'bodyUtf8Bytes', 'bodyUtf16Length', 'normalizedDocument', 'normalizedExpanded'];
+  const count = (value: unknown, limit: number): value is number =>
+    Number.isSafeInteger(value) && (value as number) >= 0 && (value as number) <= limit;
+  const byteKeys = native ? ['rawArgumentsUtf8Bytes', 'bodyUtf8Bytes', 'bodyUtf16Length'] : keys.slice(0, 4);
+  if (Object.keys(value).length !== keys.length || Object.keys(value).some(key => !keys.includes(key)) ||
+      !byteKeys.every(key => count(value[key], CONCLUSION_AUTHORING_LIMITS.utf8Bytes))) return undefined;
+  const material = (item: unknown) => {
+    if (!record(item) || Object.keys(item).length !== 3 ||
+        Object.keys(item).some(key => !['utf8Bytes', 'nodes', 'depth'].includes(key)) ||
+        !count(item.utf8Bytes, CONCLUSION_AUTHORING_LIMITS.utf8Bytes) ||
+        !count(item.nodes, CONCLUSION_AUTHORING_LIMITS.nodes) || !count(item.depth, CONCLUSION_AUTHORING_LIMITS.depth)) return undefined;
+    return {utf8Bytes: item.utf8Bytes, nodes: item.nodes, depth: item.depth};
+  };
+  const normalized = material(native ? value.normalizedNativeDocument : value.normalizedDocument);
+  const normalizedExpanded = material(value.normalizedExpanded);
+  if (!normalized || !normalizedExpanded) return undefined;
+  const common = {rawArgumentsUtf8Bytes: value.rawArgumentsUtf8Bytes as number,
+    bodyUtf8Bytes: value.bodyUtf8Bytes as number, bodyUtf16Length: value.bodyUtf16Length as number, normalizedExpanded};
+  return native ? {representationVersion: 'authored_claim_document@2', ...common, normalizedNativeDocument: normalized}
+    : {rawArgumentsUtf8Bytes: common.rawArgumentsUtf8Bytes, documentInputUtf8Bytes: value.documentInputUtf8Bytes as number,
+      bodyUtf8Bytes: common.bodyUtf8Bytes, bodyUtf16Length: common.bodyUtf16Length,
+      normalizedDocument: normalized, normalizedExpanded};
 }
 
 /** Diagnostics carry only fixed schema locations, never source paths, model text or admission authority. */
@@ -177,6 +218,8 @@ export function sanitizeCandidateProtocolDiagnostic(value: unknown): CandidatePr
   if (invalidCounts.some(count => count !== undefined) &&
       (!invalidCounts.every(count => count === undefined || Number.isSafeInteger(count) && count >= 0) ||
         (data.unrepairableCount ?? 0) > (data.invalidClaimCount ?? 0) + (data.invalidProposalCount ?? 0))) return undefined;
+  const authoredMaterial = data.authoredMaterial === undefined ? undefined : sanitizeAuthoredMaterial(data.authoredMaterial);
+  if (data.authoredMaterial !== undefined && !authoredMaterial) return undefined;
   if (data.framingDiagnostic !== undefined && (!isCandidateFramingDiagnostic(data.framingDiagnostic) ||
       data.status !== 'invalid' || data.sidecarStatus !== 'invalid' || !data.issueCodes.includes('invalid_framing') ||
       data.framingDiagnostic.line > data.rawChars + 1)) return undefined;
@@ -197,6 +240,7 @@ export function sanitizeCandidateProtocolDiagnostic(value: unknown): CandidatePr
     details => data.issueCount >= details.length &&
       details.every(detail => data.issueCodes.includes(detail.code)))) return undefined;
   return {...data, issueCodes: [...data.issueCodes],
+    ...(authoredMaterial ? {authoredMaterial} : {}),
     ...(data.framingDiagnostic ? {framingDiagnostic: {...data.framingDiagnostic}} : {}),
     ...(data.details ? {details: data.details.map(detail => ({...detail}))} : {}),
     ...(data.relationProposalDiagnostics ? {relationProposalDiagnostics:
@@ -213,10 +257,34 @@ export function buildCandidateProtocolDiagnostic(
   const issues = [...inspected.sidecar.issues, ...(inspected.typedJson?.issues ?? [])];
   const parsed = inspected.sidecar.status !== 'absent' ? inspected.sidecar : inspected.typedJson;
   const framing = framingDiagnostic(inspected.sidecar);
-  const payload = parsed?.rawPayload as {claims?: unknown; sourceClaimBindings?: unknown} | undefined;
+  const payload = conclusionDeclarationValidationPayload(parsed) as
+    {claims?: unknown; sourceClaimBindings?: unknown; relationProposals?: unknown} | undefined;
   const claims = Array.isArray(payload?.claims) ? payload.claims : parsed?.contract?.claims ?? [];
   const sourceBindings = Array.isArray(payload?.sourceClaimBindings) ? payload.sourceClaimBindings
     : parsed?.contract?.sourceClaimBindings ?? [];
+  return projectCandidateProtocolDiagnostic({
+    base: {stage, candidateIndex, status: inspected.status, sidecarStatus: inspected.sidecar.status,
+      typedJsonStatus: inspected.typedJson?.status ?? 'not_checked', rawChars: inspected.rawChars,
+      canonicalChars: inspected.canonicalBody.trim().length,
+      projectionKind: privacyProjection && privacyProjection !== 'preserved' ? privacyProjection
+        : inspected.rawChars !== inspected.canonicalBody.length ? 'protocol_projection' : 'preserved'},
+    issues, payload, framing,
+    ...(parsed?.contract || record(payload) ? {counts: {claimCount: claims.length,
+      semanticClaimCount: claims.filter(claim => claim && typeof claim === 'object' &&
+        Object.prototype.hasOwnProperty.call(claim, 'semantics')).length,
+      sourceBindingCount: sourceBindings.length}} : {}),
+  });
+}
+
+function projectCandidateProtocolDiagnostic(input: {
+  base: Pick<CandidateProtocolDiagnostic, 'stage' | 'candidateIndex' | 'status' | 'sidecarStatus' |
+    'typedJsonStatus' | 'rawChars' | 'canonicalChars' | 'projectionKind'>;
+  issues: readonly ConclusionContractParseIssue[];
+  payload?: {readonly claims?: unknown; readonly sourceClaimBindings?: unknown; readonly relationProposals?: unknown};
+  framing?: CandidateFramingDiagnostic;
+  counts?: Pick<CandidateProtocolDiagnostic, 'claimCount' | 'semanticClaimCount' | 'sourceBindingCount'>;
+}): CandidateProtocolDiagnostic {
+  const {issues, payload, framing} = input;
   const details: ConclusionContractStructureDetail[] = [];
   const seenDetails = new Set<string>();
   const relationProposalDiagnostics: ConclusionRelationProposalDiagnostic[] = [];
@@ -247,7 +315,7 @@ export function buildCandidateProtocolDiagnostic(
       if (relationDetail.scope === 'item') invalidProposalOrdinals.add(relationDetail.ordinal);
     }
     const claimDetail = issue.claimDiagnostic;
-    if (claimDetail && claimDetail.code === issue.code && !isConclusionRootParseIssue(issue)) {
+    if (claimDetail && claimDetail.code === issue.code && !isConclusionRootParseIssue({code: issue.code, path: issue.path})) {
       invalidClaimOrdinals.add(claimDetail.ordinal);
     }
     if (isConclusionClaimDiagnostic(claimDetail) && claimDetail.code === issue.code &&
@@ -265,9 +333,7 @@ export function buildCandidateProtocolDiagnostic(
     const id = item && typeof item === 'object' ? (item as {id?: unknown}).id : undefined;
     if (!(typeof id === 'string' && id.trim())) unrepairableCount += 1;
   }
-  const rawProposals = parsed?.rawPayload !== undefined && record(parsed.rawPayload) &&
-    Array.isArray((parsed.rawPayload as {relationProposals?: unknown}).relationProposals)
-    ? (parsed.rawPayload as {relationProposals: unknown[]}).relationProposals : undefined;
+  const rawProposals = Array.isArray(payload?.relationProposals) ? payload.relationProposals : undefined;
   for (const ordinal of invalidProposalOrdinals) {
     const item = rawProposals?.[ordinal - 1];
     if (!record(item)) {unrepairableCount += 1; continue;}
@@ -279,24 +345,20 @@ export function buildCandidateProtocolDiagnostic(
     }
   }
   return {
-    schemaVersion: 'candidate_protocol_diagnostic@1', stage, candidateIndex, status: inspected.status,
-    sidecarStatus: inspected.sidecar.status, typedJsonStatus: inspected.typedJson?.status ?? 'not_checked',
+    schemaVersion: 'candidate_protocol_diagnostic@1', stage: input.base.stage, candidateIndex: input.base.candidateIndex,
+    status: input.base.status, sidecarStatus: input.base.sidecarStatus, typedJsonStatus: input.base.typedJsonStatus,
     issueCodes: [...new Set(issues.map(issue => issue.code))], issueCount: issues.length,
     ...(details.length ? {details} : {}),
     ...(relationProposalDiagnostics.length ? {relationProposalDiagnostics} : {}),
     ...(claimDiagnostics.length ? {claimDiagnostics} : {}),
     ...(framing ? {framingDiagnostic: framing} : {}),
-    rawChars: inspected.rawChars, canonicalChars: inspected.canonicalBody.trim().length,
-    ...(parsed?.contract || payload && typeof payload === 'object' && !Array.isArray(payload) ? {claimCount: claims.length,
-      semanticClaimCount: claims.filter(claim => claim && typeof claim === 'object' &&
-        Object.prototype.hasOwnProperty.call(claim, 'semantics')).length,
-      sourceBindingCount: sourceBindings.length} : {}),
+    rawChars: input.base.rawChars, canonicalChars: input.base.canonicalChars,
+    ...input.counts,
     ...(invalidClaimOrdinals.size || invalidProposalOrdinals.size ? {
       invalidClaimCount: invalidClaimOrdinals.size, invalidProposalCount: invalidProposalOrdinals.size,
       ...(unrepairableCount ? {unrepairableCount} : {}),
     } : {}),
-    projectionKind: privacyProjection && privacyProjection !== 'preserved' ? privacyProjection
-      : inspected.rawChars !== inspected.canonicalBody.length ? 'protocol_projection' : 'preserved',
+    projectionKind: input.base.projectionKind,
   };
 }
 
@@ -308,51 +370,45 @@ function withoutCaseRecommendations(contract: ConclusionContract | undefined): C
 }
 
 /**
- * Select canonical declarations and remove only protocol spans identified by the
- * actual parsers. No caller-supplied renderer or text replacement can mint proof.
+ * Select the canonical body of a new answer: strip any stray machine segment
+ * the model still wrote (found by framing alone, never parsed) and derive the
+ * server-owned structure from that body. A stray declaration is neither stored
+ * nor read; no caller-supplied renderer or text replacement can mint proof.
  */
 export function canonicalizeAnalysisResult(
   source: AnalysisResult,
-  options: {context?: AnalysisDeliveryContext; nativeDeclaration?: NativeConclusionDeclaration; conversation?: {
+  options: {context?: AnalysisDeliveryContext; conversation?: {
     fallbackQuestion: string; evidence?: ConversationEvidenceRef[];
   }} = {},
 ): CanonicalAnalysisResult {
   const raw = source.conclusion;
   if (options.context?.entry === 'historical_restore') {
-    return {result: source, validationContract: source.conclusionContract,
-      bindingEligibility: source.conclusionContract?.bindingEligibility ?? 'legacy_unchecked',
-      deliveryContext: options.context, projection: issueCanonicalAnalysisProjection({
+    return {result: source, deliveryContext: options.context, projection: issueCanonicalAnalysisProjection({
       disposition: 'preserved', inputFingerprint: analysisDeliveryFingerprint(raw), outputFingerprint: analysisDeliveryFingerprint(raw),
     })};
   }
-  // Sidecar presence is decided from the original body, before any display projection.
-  if (options.nativeDeclaration && !isIssuedNativeConclusionDeclaration(options.nativeDeclaration)) {
-    throw new Error('unissued_native_conclusion_declaration');
-  }
-  const display = inspectCandidateProtocol(raw, options.conversation);
-  const {sidecar, conversation, typedJson} = options.nativeDeclaration
-    ? inspectCandidateProtocol(options.nativeDeclaration.raw, options.conversation) : display;
-  const narrative = display.canonicalBody;
+  const conversation = options.conversation ? parseConversationResponseWithProjection(
+    raw, options.conversation.fallbackQuestion, options.conversation.evidence,
+  ) : undefined;
+  const decoded = removeMachineSegments(raw, [...conclusionMachineSegments(raw), ...(conversation?.machineSegments ?? [])]);
   const intent = options.context?.turnIntent;
-  // Whichever source a new result's contract comes from, the finalizer, the
-  // review and every delivered projection read it without case recommendations:
-  // only the server's retrieval supplies them, and finalization adds those.
-  const validationContract = withoutCaseRecommendations(sidecar.status !== 'absent'
-    ? sidecar.contract
-    : typedJson && typedJson.status !== 'absent' ? typedJson.contract : options.nativeDeclaration?.contract ?? source.conclusionContract ?? deriveConclusionContract(narrative, {
-      mode: intent?.status === 'resolved' && intent.deliverable === 'answer' ? 'focused_answer' : 'initial_report',
-      ...(intent?.status === 'resolved' ? {sceneId: intent.sceneId} : {}),
-    }) ?? undefined);
-  const bindingEligibility: ConclusionBindingEligibility = sidecar.status === 'invalid' || typedJson?.status === 'invalid' ||
-    conversation?.status === 'invalid' ? 'ineligible' : validationContract?.bindingEligibility ?? 'legacy_unchecked';
-  const conclusionContract = options.nativeDeclaration
-    ? projectConclusionContractForDisplay(source.sessionId, validationContract) : declaredContractForResult(validationContract);
-  if (conclusionContract && bindingEligibility === 'ineligible') conclusionContract.bindingEligibility = 'ineligible';
+  // Drop only a complete process-only line before a report heading. A prefix
+  // containing findings, artifact references or qualifications belongs to the report.
+  const narrative = intent?.status === 'resolved' && intent.deliverable === 'report'
+    ? decoded.replace(/^\s*(?:所有)?(?:必需|关键)?证据(?:链)?已(?:齐备|齐|完整|闭环)[。，,]\s*(?:现在)?(?:整理成?|汇总|给出|输出|出具)(?:最终|完整)?(?:分析)?报告[。.]\s*(?:---\s*)?(?=#{1,2}[ \t]+\S)/u, '')
+    : decoded;
+  // Only the server's retrieval supplies case recommendations; finalization adds those.
+  const derived = deriveConclusionContract(narrative, {
+    mode: intent?.status === 'resolved' && intent.deliverable === 'answer' ? 'focused_answer' : 'initial_report',
+    ...(intent?.status === 'resolved' ? {sceneId: intent.sceneId} : {}),
+  }) ?? undefined;
+  const conclusionContract = declaredContractForResult(withoutConclusionDeclarations(withoutCaseRecommendations(derived)));
   const bodyChanged = narrative !== raw;
-  const contractChanged = sidecar.status !== 'absent' || (typedJson !== undefined && typedJson.status !== 'absent') ||
-    validationContract !== source.conclusionContract ||
-    analysisDeliveryFingerprint(conclusionContract) !== analysisDeliveryFingerprint(source.conclusionContract);
+  const contractChanged = analysisDeliveryFingerprint(conclusionContract) !== analysisDeliveryFingerprint(source.conclusionContract);
   const result: AnalysisResult = {...source, conclusion: narrative, conclusionContract};
+  // The single place that guarantees a new result carries no declaration-derived verdict.
+  delete result.claimSupport;
+  delete result.claimVerificationResult;
   let deliveryContext = options.context;
   const sourceCandidate = deliveryContext?.acceptedCandidate;
   const sourceMatches = sameAnalysisCandidate(sourceCandidate, sourceCandidate, raw);
@@ -361,12 +417,10 @@ export function canonicalizeAnalysisResult(
       conclusionFingerprint: analysisDeliveryFingerprint(narrative)} : sourceCandidate
     : undefined;
   const projection = issueCanonicalAnalysisProjection({
-    disposition: bodyChanged ? 'protocol_projection' : 'preserved',
+    disposition: narrative !== decoded ? 'report_preamble_removed' : bodyChanged ? 'protocol_projection' : 'preserved',
     inputFingerprint: analysisDeliveryFingerprint(raw), outputFingerprint: analysisDeliveryFingerprint(narrative),
     ...(sourceMatches ? {sourceCandidate} : {}), ...(candidate ? {candidate} : {}),
-  }, options.nativeDeclaration && bindingEligibility === 'eligible' && sourceMatches && candidate && validationContract
-    ? {sessionId: source.sessionId, nativeDeclaration: options.nativeDeclaration, canonicalBody: narrative,
-      contract: validationContract} : undefined);
+  });
   if (deliveryContext) {
     const nativeCompletion = deliveryContext.completion;
     const completionCurrent = nativeCompletion?.schemaVersion === 1 &&
@@ -381,22 +435,15 @@ export function canonicalizeAnalysisResult(
   if (sourceMatches) result.outputOrigin = deliveryContext?.outputOrigin;
   else if (result.outputOrigin !== 'runtime_fallback') delete result.outputOrigin;
   if (bodyChanged || contractChanged) {
-    delete result.claimSupport;
-    delete result.claimVerificationResult;
     delete result.sourceClaimVerificationResult;
     // Its citations were graded against the earlier body.
     delete result.knowledgeUse;
     delete result.reportAssessment;
     delete result.investigationAssessment;
     delete result.deliveryAssurance;
-    if (deliveryContext) deliveryContext = {...deliveryContext,
-      claimVerificationBinding: undefined, sourceVerificationBinding: undefined,
-      reportAssessment: undefined, investigationAssessment: undefined, evidenceRenderedProof: undefined,
-    };
+    if (deliveryContext) deliveryContext = {...deliveryContext, investigationAssessment: undefined};
   }
-  return {result, projection, bindingEligibility, ...(validationContract ? {validationContract} : {}), ...(deliveryContext ? {deliveryContext} : {}),
+  return {result, projection, ...(deliveryContext ? {deliveryContext} : {}),
     ...(conversation ? {conversationOutcome: {...conversation.outcome, message: narrative}} : {}),
-    ...(sidecar.status !== 'absent' || (typedJson && typedJson.status !== 'absent') || (conversation && conversation.status !== 'absent')
-      ? {protocolDiagnostics: {sidecar, ...(typedJson ? {typedJson} : {}), ...(conversation ? {conversation} : {})}} : {}),
   };
 }

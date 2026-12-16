@@ -85,14 +85,16 @@ manually. Services bind to 127.0.0.1 and do not listen on the LAN by default.
 
 ## 5. Configure And Activate A Provider
 
-Open **AI Assistant Settings → Providers**:
+After launch, open **Settings → Providers** in the home page sidebar. You can also
+choose **AI Assistant** in the top bar and click **Providers** in AI Conversation.
+Complete provider setup before loading a trace.
 
 1. Choose the Provider that matches your account. Treat the provider console as authoritative
    for protocol, Base URL, and model IDs.
 2. Enter the **Provider API Key**. The backend auth token on the Connection page is not a
    model-provider key; it is needed only when an operator configured SMARTPERFETTO_API_KEY.
-3. Check the runtime. Claude/Anthropic-compatible providers usually use the Claude Agent SDK;
-   OpenAI/OpenAI-compatible providers usually use the OpenAI Agents SDK.
+3. Check the API. Claude/Anthropic-compatible providers use the Anthropic API;
+   OpenAI/OpenAI-compatible providers use the OpenAI API. Analysis always runs on Pi Agent Core.
 4. Save the Provider.
 5. Run the connection test. Check Base URL, model IDs, protocol, proxy, and system time first
    when it fails.

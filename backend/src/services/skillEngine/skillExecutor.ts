@@ -27,10 +27,13 @@ import {
   StepResult,
   DisplayResult,
   DiagnosticResult,
+  DiagnosticBinding,
+  DiagnosticRule,
   DisplayConfig,
   SkillEvent,
   SynthesizeConfig,
 } from './types';
+import { resolveDiagnosticBind } from './skillProducerSteps';
 import { validateSkillInputs } from './skillValidator';
 import {
   EXPRESSION_GLOBALS, SKILL_PLACEHOLDER, decodeIdentifier, extractRootVariables, identifierMatches, isBindableName,
@@ -46,29 +49,14 @@ import { assertEffectiveProcessScope, type EffectiveProcessScope } from '../proc
 import { sqlScopeEvidence, resultScopeProvenance, resultScopeLimitations } from './scopeEvidence';
 import { SYNTHESIZE_SUMMARY_STEP_ID, exposedStepResult, hasMeaningfulData, selectReferencedSkillStep, selectedStepResult } from './referencedSkillStep';
 import {attachInvestigationEvidence, investigationCaptureFields, validateInvestigationEvidenceDeclarations} from '../evidence/investigationEvidenceLedger';
-import {attachEvidenceTable, captureEvidenceTable, capturedEvidenceTable, evidenceTableFor, evidenceCaptureHash,
+import {attachEvidenceTable, captureEvidenceTable, capturedEvidenceTable, evidenceTableFor, evidenceCaptureHash, recordCaptureProducer,
   type CapturedFieldSemantics} from '../evidence/evidenceCapture';
 import { scopeMetadata, mergeScopeProvenance, identityForScopeEvidence, scopeProvenanceForFields, type EvidenceScopeMetadata, type EvidenceScopeProvenanceV1 } from '../../types/identityContract';
 import logger from '../../utils/logger';
 import {localize, parseOutputLanguage} from '../../agentv3/outputLanguage';
-import { getPipelineDocService } from '../pipelineDocService';
-import {
-  ensurePipelineSkillsInitialized,
-  pipelineSkillLoader,
-  PinInstruction,
-} from '../pipelineSkillLoader';
-import { TEACHING_DEFAULTS, TEACHING_LIMITS } from '../../config/teaching.config';
-import {
-  parseCandidates,
-  parseFeatures,
-  transformPinInstruction,
-  validateActiveProcesses,
-  validateConfidence,
-  type PinInstructionResponse,
-  type RawPinInstruction,
-  type SkillStepResult,
-  type TeachingContentResponse,
-} from '../../types/teaching.types';
+import {buildPipelineTeachingBundle} from '../pipelineTeachingBundle';
+import {ensurePipelineSkillsInitialized} from '../pipelineSkillLoader';
+import {validateActiveProcesses, type SkillStepResult} from '../../types/teaching.types';
 import {
   DataEnvelope,
   DataEnvelopeMeta,
@@ -80,6 +68,7 @@ import {
 import {
   formatDisplayContractIssue,
   sanitizeDisplayConfigForRuntime,
+  withoutModelOnlyDisplayFields,
 } from './displayContractValidator';
 import { IdentityGate, type IdentityGateResult } from '../processIdentity/identityGate';
 import { buildIdentityResolutionFromProcessGate } from '../processIdentity/identityContractMapper';
@@ -644,13 +633,14 @@ function substituteDisplayText(text: string, context: SkillExecutionContext): st
 
 /**
  * 处理 display 配置，对字符串值进行模板变量替换
- * 支持 ${variable} 格式的变量替换
+ * 支持 ${variable} 格式的变量替换。Model-only producer notes (`row_semantics`,
+ * column `semantics` / `semantics_ref`) never reach a runtime display.
  */
 function processDisplayConfig(
   display: any,
   context: SkillExecutionContext
 ): DisplayConfig {
-  const processed: DisplayConfig = { ...display };
+  const processed: DisplayConfig = withoutModelOnlyDisplayFields(display ?? {});
 
   // 处理 title 字段（字符串类型）
   if (processed.title && typeof processed.title === 'string') {
@@ -1049,6 +1039,11 @@ function runtimeSynthesizeConfig(config: SynthesizeConfig | undefined): Synthesi
   return {...config, fields: config.fields.map(({label_i18n: _translations, ...field}) => field)};
 }
 
+export interface SkillExecutorOptions {
+  /** Emit a fired rule's `ruleId` and `bindings`. Opt-in: only Pi and the evals read them. */
+  diagnosticFacts?: boolean;
+}
+
 export class SkillExecutor {
   private traceProcessor: any;
   private skillRegistry: Map<string, SkillDefinition>;
@@ -1057,16 +1052,19 @@ export class SkillExecutor {
   private identityGate = new IdentityGate();
   private processIdentityCache: Map<string, ProcessIdentityResolution> = new Map();
   private runManifestAttributionSink?: RunManifestAttributionSink;
+  private readonly diagnosticFacts: boolean;
 
   constructor(
     traceProcessor: any,
     eventEmitter?: (event: SkillEvent) => void,
     runManifestAttributionSink?: RunManifestAttributionSink,
+    options: SkillExecutorOptions = {},
   ) {
     this.traceProcessor = traceProcessor;
     this.eventEmitter = eventEmitter;
     this.skillRegistry = new Map();
     this.runManifestAttributionSink = runManifestAttributionSink;
+    this.diagnosticFacts = options.diagnosticFacts === true;
   }
 
   setRunManifestAttributionSink(
@@ -2843,6 +2841,7 @@ export class SkillExecutor {
         declaration: skill.investigation_evidence, skillId: skill.name, stepId: 'root', traceId: context.traceId,
         definitionFingerprint, selectedSqlHash,
       });
+      recordCaptureProducer(witness, {skillId: skill.name, stepId: 'root'});
       attachEvidenceTable(stepResult, witness);
       return stepResult;
 
@@ -2918,7 +2917,7 @@ export class SkillExecutor {
           break;
 
         case 'diagnostic':
-          result = await this.executeDiagnosticStep(step, context);
+          result = await this.executeDiagnosticStep(step, context, parentSkillId);
           break;
 
         case 'conditional':
@@ -3044,6 +3043,7 @@ export class SkillExecutor {
         declaration: step.investigation_evidence, skillId: parentSkill.name, stepId: step.id, traceId: context.traceId,
         definitionFingerprint, selectedSqlHash,
       });
+      if (parentSkillId) recordCaptureProducer(witness, {skillId: parentSkillId, stepId: step.id});
       attachEvidenceTable(stepResult, witness);
       return stepResult;
 
@@ -3340,7 +3340,8 @@ export class SkillExecutor {
    */
   private async executeDiagnosticStep(
     step: DiagnosticStep,
-    context: SkillExecutionContext
+    context: SkillExecutionContext,
+    parentSkillId: string,
   ): Promise<StepResult> {
     const startTime = Date.now();
     const diagnostics: DiagnosticResult[] = [];
@@ -3375,8 +3376,12 @@ export class SkillExecutor {
           typeof s === 'string' ? ExpressionEvaluator.evaluate(s, context) : s
         );
 
+        const ruleId = this.diagnosticFacts && typeof rule.id === 'string' && rule.id ? rule.id : undefined;
+        const bindings = ruleId ? this.diagnosticBindings(rule, inputNames, context, parentSkillId) : undefined;
         diagnostics.push({
           id: `${step.id}_${diagnostics.length}`,
+          ...(ruleId ? {ruleId} : {}),
+          ...(bindings ? {bindings} : {}),
           diagnosis,
           confidence,
           severity: severityFromRule ?? (confidence >= 0.8 ? 'critical' : confidence >= 0.6 ? 'warning' : 'info'),
@@ -3394,6 +3399,34 @@ export class SkillExecutor {
       data: { diagnostics, inputs },
       executionTimeMs: Date.now() - startTime,
     };
+  }
+
+  /**
+   * The producer values a fired rule binds, in declared order, each with the
+   * unit its source column declares (resolveDiagnosticBind). A bind the
+   * definition does not resolve is left out; a value the row lacks is null.
+   */
+  private diagnosticBindings(
+    rule: DiagnosticRule,
+    inputNames: ReadonlySet<string>,
+    context: SkillExecutionContext,
+    parentSkillId: string,
+  ): DiagnosticBinding[] | undefined {
+    if (!Array.isArray(rule.binds) || rule.binds.length === 0) return undefined;
+    const skill = this.skillRegistry.get(parentSkillId);
+    if (!skill) return undefined;
+    const bindings: DiagnosticBinding[] = [];
+    for (const bind of rule.binds) {
+      const resolved = resolveDiagnosticBind(skill, bind, name => this.skillRegistry.get(name));
+      if (!resolved.ok || !inputNames.has(resolved.path.root)) continue;
+      const value = this.boundEvidenceRead(bind.name, () => {
+        const read = readEvidenceField(resolved.path, ExpressionEvaluator.readDataView(resolved.path.root, context));
+        return typeof read === 'bigint' ? String(read) : read;
+      });
+      bindings.push({name: bind.name, value: value ?? null,
+        ...(resolved.unit ? {unit: resolved.unit} : {}), sourceStepId: resolved.sourceStepId});
+    }
+    return bindings.length ? bindings : undefined;
   }
 
   /**
@@ -3453,11 +3486,18 @@ export class SkillExecutor {
    * 记录一条 evidence 的有界投影；读取或投影失败只丢这一条，不影响诊断本身。
    */
   private recordEvidence(evidence: Record<string, any>, key: string, read: () => unknown): void {
+    const bounded = this.boundEvidenceRead(key, read);
+    if (bounded !== undefined) evidence[key] = bounded;
+  }
+
+  /** A guarded, bounded read: a failed read loses only this value. */
+  private boundEvidenceRead(key: string, read: () => unknown): unknown {
     try {
       const value = read();
-      if (value !== undefined) evidence[key] = boundEvidenceValue(value);
+      return value === undefined ? undefined : boundEvidenceValue(value);
     } catch (error: any) {
       logger.debug('SkillExecutor', `Evidence ${key} failed: ${error?.message}`);
+      return undefined;
     }
   }
 
@@ -3543,7 +3583,6 @@ export class SkillExecutor {
 
     try {
       await ensurePipelineSkillsInitialized();
-      const defaultSelection = pipelineSkillLoader.getDefaultSelection();
 
       const pipelineSource = step.pipeline_source || 'pipeline_result';
       const activeProcessesSource = step.active_processes_source || 'active_rendering_processes';
@@ -3557,108 +3596,16 @@ export class SkillExecutor {
         explicitPipelineIdRaw !== undefined && explicitPipelineIdRaw !== null
           ? String(explicitPipelineIdRaw).trim()
           : '';
-      const primaryPipelineId = (
-        explicitPipelineId ||
-        String(pipelineRow?.primary_pipeline_id ?? '').trim() ||
-        defaultSelection.pipelineId
-      );
-      const primaryConfidence = validateConfidence(
-        pipelineRow?.primary_confidence,
-        TEACHING_DEFAULTS.confidence
-      );
-      const candidatesList = pipelineRow?.candidates_list || '';
-      const primaryRenderingTypeId = String(
-        pipelineRow?.primary_rendering_type_id ||
-        pipelineSkillLoader.getPipelineCatalogEntry(primaryPipelineId)?.rendering_type_id ||
-        defaultSelection.renderingTypeId
-      );
-      const renderingTypeCandidatesList = pipelineRow?.rendering_type_candidates_list || '';
-      const relatedRenderingTypeCandidatesList =
-        pipelineRow?.related_rendering_type_candidates_list || '';
-      const featuresList = pipelineRow?.features_list || '';
-      const docPath = String(pipelineRow?.doc_path || defaultSelection.docPath);
-
-      const candidates = candidatesList
-        ? parseCandidates(candidatesList, TEACHING_LIMITS.maxCandidates)
-        : [{ id: primaryPipelineId, confidence: primaryConfidence }];
-      const renderingTypeCandidates = renderingTypeCandidatesList
-        ? parseCandidates(renderingTypeCandidatesList, TEACHING_LIMITS.maxCandidates)
-        : [{ id: primaryRenderingTypeId, confidence: primaryConfidence }];
-      const relatedRenderingTypes = pipelineSkillLoader.resolveRelatedRenderingTypes(
-        parseCandidates(
-          relatedRenderingTypeCandidatesList,
-          TEACHING_LIMITS.maxCandidates,
-        ),
-      );
-      const features = parseFeatures(featuresList);
-
-      const traceRequirementsMissing = this.extractTraceRequirementHints(
-        this.resolveFirstObjectRowFromSource(traceRequirementsSource, context)
-      );
-
-      const activeRenderingProcesses = validateActiveProcesses(
-        this.resolveStepResultFromSource(activeProcessesSource, context)
-      );
-
-      const mdTeaching = getPipelineDocService().getTeachingContent(primaryPipelineId);
-      const teachingContent: TeachingContentResponse | null = mdTeaching
-        ? {
-            title: mdTeaching.title,
-            summary: mdTeaching.summary,
-            mermaidBlocks: mdTeaching.mermaidBlocks,
-            threadRoles: mdTeaching.threadRoles,
-            keySlices: mdTeaching.keySlices,
-            docPath: mdTeaching.docPath,
-          }
-        : null;
-
-      const basePinInstructions = pipelineSkillLoader
-        .getAutoPinInstructions(primaryPipelineId)
-        .slice(0, TEACHING_LIMITS.maxPinInstructions);
-      const smartFilterConfigs = pipelineSkillLoader.getSmartFilterConfigs(primaryPipelineId);
-
-      const pinInstructions: PinInstructionResponse[] = basePinInstructions.map((inst: PinInstruction) => {
-        const hasSmartFilter = inst.smart_filter?.enabled ?? smartFilterConfigs.has(inst.pattern);
-        const rawInstruction: RawPinInstruction = {
-          pattern: inst.pattern,
-          match_by: inst.match_by,
-          priority: inst.priority,
-          reason: inst.reason,
-          expand: inst.expand,
-          main_thread_only: inst.main_thread_only,
-          smart_filter: hasSmartFilter
-            ? (inst.smart_filter || { enabled: true })
-            : undefined,
-        };
-
-        const transformed = transformPinInstruction(rawInstruction, activeRenderingProcesses);
-        if (transformed.smartPin && !transformed.skipPin) {
-          transformed.reason = `${inst.reason} (${activeRenderingProcesses.length} 活跃进程)`;
-        }
-        return transformed;
-      });
-
       return {
         stepId: step.id,
         stepType: 'pipeline',
         success: true,
-        data: {
-          detection: {
-            detected: !!pipelineRow || !!explicitPipelineId,
-            primaryPipelineId,
-            primaryRenderingTypeId,
-            primaryConfidence,
-            candidates,
-            renderingTypeCandidates,
-            relatedRenderingTypes,
-            features,
-            traceRequirementsMissing,
-          },
-          teachingContent,
-          pinInstructions,
-          activeRenderingProcesses,
-          docPath,
-        },
+        data: buildPipelineTeachingBundle(
+          pipelineRow,
+          validateActiveProcesses(this.resolveStepResultFromSource(activeProcessesSource, context)),
+          this.resolveFirstObjectRowFromSource(traceRequirementsSource, context),
+          {explicitPipelineId, packageName: typeof context.params.package === 'string' ? context.params.package : context.packageName},
+        ),
         executionTimeMs: Date.now() - startTime,
       };
     } catch (error: any) {
@@ -3697,17 +3644,6 @@ export class SkillExecutor {
       return sourceData as Record<string, any>;
     }
     return null;
-  }
-
-  private extractTraceRequirementHints(row: Record<string, any> | null): string[] {
-    if (!row) return [];
-    const hints: string[] = [];
-    for (const value of Object.values(row)) {
-      if (typeof value !== 'string') continue;
-      const trimmed = value.trim();
-      if (trimmed.length > 0) hints.push(trimmed);
-    }
-    return hints;
   }
 
   /**
@@ -4774,7 +4710,8 @@ export class SkillExecutor {
 
 export function createSkillExecutor(
   traceProcessor: any,
-  eventEmitter?: (event: SkillEvent) => void
+  eventEmitter?: (event: SkillEvent) => void,
+  options: SkillExecutorOptions = {},
 ): SkillExecutor {
-  return new SkillExecutor(traceProcessor, eventEmitter);
+  return new SkillExecutor(traceProcessor, eventEmitter, undefined, options);
 }

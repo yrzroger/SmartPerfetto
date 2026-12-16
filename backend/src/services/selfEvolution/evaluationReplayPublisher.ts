@@ -4,7 +4,7 @@
 
 import fs from 'fs';
 import path from 'path';
-import Database from 'better-sqlite3';
+import Database from '../sqliteDatabase';
 
 import {userDataPath} from '../../runtimePaths';
 import type {
@@ -97,6 +97,7 @@ function parseRoleContract(
     reservedTreatmentNamespace: value.reservedTreatmentNamespace,
     expectedMaterializedRefs: value.expectedMaterializedRefs,
     expectedObservedRefs: value.expectedObservedRefs,
+    ...(value.optionalObservedRefs ? {optionalObservedRefs: value.optionalObservedRefs} : {}),
     forbiddenObservedRefs: value.forbiddenObservedRefs,
   });
   if (normalized.contractHash !== value.contractHash) {

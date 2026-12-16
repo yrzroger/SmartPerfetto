@@ -16,17 +16,16 @@ import {createRuntimeToolResult, readRuntimeToolResultFacts} from '../../agentRu
 
 /**
  * The tools a runtime can call: the analysis MCP server's registry, plus the
- * standalone public MCP server (`bin/smartperfetto-mcp.ts`), which OpenCode
- * reaches behind its standalone gate.
+ * standalone public MCP server (`bin/smartperfetto-mcp.ts`).
  */
 function registeredToolNames(): {analysis: Set<string>; all: Set<string>} {
   const fs = require('fs') as typeof import('fs');
   const path = require('path') as typeof import('path');
   const read = (...parts: string[]) => fs.readFileSync(path.join(__dirname, ...parts), 'utf8');
   const analysis = new Set([...read('..', 'claudeMcpServer.ts')
-    .matchAll(/registry\.register(?:Sdk|Shared)?\(\s*[A-Za-z0-9_]+,\s*'([a-z_]+)'/g)].map((match) => match[1]));
+    .matchAll(/registry\.register(?:Tool|Shared)?\(\s*[A-Za-z0-9_]+,\s*'([a-z_]+)'/g)].map((match) => match[1]));
   const standalone = [...read('..', '..', '..', 'bin', 'smartperfetto-mcp.ts')
-    .matchAll(/registry\.registerSdk\(\s*tool\(\s*'([a-z_]+)'/g)].map((match) => match[1]);
+    .matchAll(/registry\.registerTool\(\s*tool\(\s*'([a-z_]+)'/g)].map((match) => match[1]);
   expect(analysis.size).toBeGreaterThan(30);
   expect(standalone.length).toBeGreaterThan(3);
   return {analysis, all: new Set([...analysis, ...standalone])};
@@ -110,6 +109,19 @@ describe('formatToolResultNarration', () => {
       toolName: 'fetch_artifact',
       result: wrap(body),
     })).toBe('该 artifact 没有数据行');
+  });
+
+  it('describes an inconclusive detector without reporting a detected architecture', () => {
+    expect(formatToolResultNarration({
+      toolName: 'detect_architecture', result: mcpResult({type: 'UNKNOWN', confidence: 0}),
+    })).toBe('目标应用的出图证据不足，管线未定');
+  });
+
+  it('labels the selected path’s share of observed output', () => {
+    expect(formatToolResultNarration({
+      toolName: 'detect_architecture', result: mcpResult({type: 'STANDARD', confidence: 0.8,
+        additionalInfo: {confidenceMeaning: 'observed_output_share'}}),
+    })).toBe('识别为 STANDARD 渲染架构（观测出图占比 80%）');
   });
 
   it('reports the detected architecture and confidence', () => {
@@ -305,7 +317,17 @@ describe('formatToolResultNarration', () => {
       toolName: 'execute_sql',
       result: mcpResult({success: false, error: 'no such table: foo'}),
     });
-    expect(text).toBe('execute_sql 失败：no such table: foo');
+    expect(text).toContain('execute_sql 失败：domain=trace_processor code=missing_table message=no such table: foo');
+    expect(text).toMatch(/sha256=[a-f0-9]{16}/);
+  });
+
+  it.each(['execute_sql', 'execute_sql_on'])('does not expose native SQL excerpts through %s narration', toolName => {
+    const text = formatToolResultNarration({toolName,
+      result: mcpResult({success: false, error: " --> query:1:8\n1 | SELECT 'PRIVATE_SQL_CANARY', sched.is_idle\nerror: no such column: sched.is_idle"})});
+    expect(text).toContain('message=no such column: sched.is_idle');
+    expect(text).not.toMatch(/PRIVATE_SQL_CANARY|SELECT|query:|\n/);
+    expect(formatToolResultNarration({toolName,
+      result: mcpResult({success: false, error: 'invalid_sql_execution_context'})})).toContain('invalid_sql_execution_context');
   });
 
   it('narrates a runtime-reported failure even when the body looks fine', () => {

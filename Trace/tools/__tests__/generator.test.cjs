@@ -169,6 +169,40 @@ function fixtureScenario() {
   };
 }
 
+test('encodes native DisplayFrames separately from SurfaceFrames and preserves the surface default', () => {
+  const scenario = fixtureScenario();
+  scenario.actors.processes.push({id: 'sf', name: '/system/bin/surfaceflinger'});
+  const surface = {type: 'frame-timeline', at_ns: '180000000', duration_ns: '5000000',
+    process: 'app', cookie: 900, token: 70, display_frame_token: 80, layer_name: 'FixturePreview'};
+  const options = {anchorNs: '1000000000', usedPids: new Set(), sequenceId: 717171};
+  const baseline = {...scenario, signals: [...scenario.signals, surface]};
+  const explicit = {...scenario, signals: [...scenario.signals, {...surface, frame_kind: 'surface'}]};
+  assert.deepEqual(encodeScenarioOverlay(repoRoot, baseline, options).buffer,
+    encodeScenarioOverlay(repoRoot, explicit, {...options, usedPids: new Set()}).buffer);
+  scenario.signals.push(surface,
+    {type: 'frame-timeline', frame_kind: 'display', at_ns: '200000000', duration_ns: '10000000',
+      process: 'sf', cookie: 901, token: 80, jank_type: 4, present_type: 3, on_time_finish: true},
+    {type: 'frame-timeline', frame_kind: 'display', at_ns: '215000000', duration_ns: '25000000',
+      process: 'sf', cookie: 902, token: 81, jank_type: 4, present_type: 3, on_time_finish: true});
+  const overlay = encodeScenarioOverlay(repoRoot, scenario, {...options, usedPids: new Set()});
+  const output = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'trace-display-frame-')), 'trace.pftrace');
+  materializeTrace(Buffer.alloc(0), overlay.buffer, output);
+  assert.match(queryTrace(output, `
+    WITH d AS (SELECT ts,ts+dur AS pe FROM actual_frame_timeline_slice WHERE surface_frame_token IS NULL)
+    SELECT (SELECT COUNT(*) FROM d) AS display_frames,
+      (SELECT COUNT(*) FROM actual_frame_timeline_slice WHERE surface_frame_token IS NOT NULL) AS surface_frames,
+      (SELECT COUNT(*) FROM flow) AS flows,
+      (SELECT MAX(pe)-MIN(pe) FROM d) AS endpoint_gap,
+      (SELECT MAX(ts)-MIN(ts) FROM d) AS start_gap,
+      (SELECT COUNT(*) FROM actual_frame_timeline_slice WHERE surface_frame_token IS NULL
+        AND present_type='Early Present' AND on_time_finish=1 AND jank_type='Prediction Error') AS early_display
+  `), /\n2,1,1,30000000,15000000,2\s*$/);
+  for (const invalid of [{frame_kind: 'unknown'}, {present_type: 6}, {on_time_finish: 'yes'}]) {
+    assert.throws(() => encodeScenarioOverlay(repoRoot, {...scenario, signals: [{...surface, ...invalid}]},
+      {...options, usedPids: new Set()}), /frame-timeline/);
+  }
+});
+
 function managedHeapSignal() {
   return {
     type: 'managed-heap-graph',
@@ -461,6 +495,40 @@ test('materializes ANR and perf callstack evidence for conditional SQL branches'
   fs.rmSync(tempDir, {recursive: true, force: true});
 });
 
+test('encodes native PMU timebase/followers independently of callstacks and rejects invalid layouts', () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'trace-generator-pmu-'));
+  const outputPath = path.join(tempDir, 'counter-only.pftrace');
+  const scenario = fixtureScenario();
+  const sample = {type: 'perf-sample', at_ns: '150000000', process: 'app', thread: 'main',
+    callstack: false, sample_count: 3, sample_interval_ns: '1000000', cpu: 0,
+    perf_counters: [
+      {event: 'HW_CPU_CYCLES', values: ['100', '1100', '2100']},
+      {event: 'HW_INSTRUCTIONS', values: ['50', '550', '1050']},
+      {event: 'HW_CACHE_REFERENCES', values: ['20', '120', '220']},
+      {event: 'HW_CACHE_MISSES', values: ['1', '5', '9']},
+    ]};
+  scenario.signals.push(sample);
+  const encode = value => encodeScenarioOverlay(repoRoot, value,
+    {anchorNs: '1000000000', usedPids: new Set(), sequenceId: 444445});
+  try {
+    materializeTrace(Buffer.alloc(0), encode(scenario).buffer, outputPath);
+    const output = queryTrace(outputPath, `INCLUDE PERFETTO MODULE linux.perf.counters;
+      SELECT COUNT(*) AS counter_rows, COUNT(callsite_id) AS stacks, COUNT(DISTINCT track_id) AS events
+      FROM linux_perf_sample_with_counters`);
+    assert.match(output, /\n12,0,4\s*$/);
+    const malformed = structuredClone(scenario);
+    malformed.signals.at(-1).perf_counters[0].values.pop();
+    assert.throws(() => encode(malformed), /values must match sample_count/);
+    malformed.signals.at(-1).perf_counters[0] = {event: 'INVENTED_PMU_EVENT', values: ['1', '2', '3']};
+    assert.throws(() => encode(malformed), /unsupported native perf counter/);
+    const changedLayout = structuredClone(scenario);
+    changedLayout.signals.push({...sample, perf_counters: sample.perf_counters.slice(0, 1)});
+    assert.throws(() => encode(changedLayout), /layout must stay constant/);
+  } finally {
+    fs.rmSync(tempDir, {recursive: true, force: true});
+  }
+});
+
 test('places a GPU work period at its trace time when MONOTONIC_RAW trails BOOTTIME', () => {
   // gpu_work_period carries its own MONOTONIC_RAW bounds. A real base trace
   // records that clock behind BOOTTIME by the time the device slept; an
@@ -735,6 +803,61 @@ test('encodes a synchronous binder call that trace processor pairs into one tran
       {type: 'binder-transaction', at_ns: '1', duration_ns: '1000', thread: 'main', server_thread: 'server-binder',
         ...invalid}]}, {anchorNs: '1000000000', usedPids: new Set(), sequenceId: 1}), /binder-transaction/);
   }
+});
+
+test('encodes open binder calls whose slices stay in progress to the end of the trace', () => {
+  const scenario = fixtureScenario();
+  scenario.actors.processes.push({id: 'server', name: 'com.smartperfetto.server', uid: 10998});
+  scenario.actors.threads.push(
+    {id: 'worker', process: 'app', name: 'Worker'},
+    {id: 'server-binder', process: 'server', name: 'binder:server_1'},
+  );
+  scenario.signals.push(
+    {type: 'binder-transaction', at_ns: '10000000', thread: 'worker', server_thread: 'server-binder',
+      reply_state: 'unreplied'},
+    {type: 'binder-transaction', at_ns: '20000000', thread: 'main', server_thread: 'server-binder',
+      reply_state: 'unreceived'},
+  );
+  const overlay = encodeScenarioOverlay(repoRoot, scenario, {anchorNs: '1000000000', usedPids: new Set(), sequenceId: 616161});
+  const outputPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'trace-open-binder-')), 'trace.pftrace');
+  materializeTrace(Buffer.alloc(0), overlay.buffer, outputPath);
+
+  const output = queryTrace(outputPath, `
+    SELECT group_concat(row, ';') AS slices FROM (
+      SELECT t.name || '/' || s.name || '/' || s.dur || '/'
+        || COALESCE(extract_arg(s.arg_set_id, 'destination process') = ${overlay.identities.processes.server}, 'none') AS row
+      FROM slice s JOIN thread_track tt ON tt.id = s.track_id JOIN thread t USING (utid)
+      WHERE s.name GLOB 'binder*' ORDER BY s.ts, s.id)`);
+  // The worker's call is taken by the server thread and never answered; the
+  // main thread's call names the server process and no thread takes it.
+  assert.match(output,
+    /\n"Worker\/binder transaction\/-1\/1;binder:server_1\/binder reply\/-1\/none;main\/binder transaction\/-1\/1"\s*$/);
+  for (const invalid of [{reply_state: 'unreplied', duration_ns: '1000'}, {reply_state: 'replied'},
+    {reply_state: 'pending'}]) {
+    assert.throws(() => encodeScenarioOverlay(repoRoot, {...scenario, signals: [
+      {type: 'binder-transaction', at_ns: '1', thread: 'worker', server_thread: 'server-binder', ...invalid}]},
+    {anchorNs: '1000000000', usedPids: new Set(), sequenceId: 1}), /binder-transaction/);
+  }
+});
+
+test('parents a kernel_thread process to kthreadd so linux_kernel_threads lists it', () => {
+  const scenario = fixtureScenario();
+  scenario.actors.processes.push({id: 'irq', name: 'irq/90-fixture', kernel_thread: true});
+  scenario.actors.threads.push({id: 'irq-thread', process: 'irq', name: 'irq/90-fixture', is_main: true});
+  scenario.signals.push({type: 'sched-running', at_ns: '10000000', duration_ns: '1000000', thread: 'irq-thread',
+    cpu: 1, end_state: 'S'});
+  const overlay = encodeScenarioOverlay(repoRoot, scenario, {anchorNs: '1000000000', usedPids: new Set(), sequenceId: 626262});
+  const outputPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'trace-kthread-')), 'trace.pftrace');
+  materializeTrace(Buffer.alloc(0), overlay.buffer, outputPath);
+
+  const output = queryTrace(outputPath, `
+    INCLUDE PERFETTO MODULE linux.threads;
+    SELECT (SELECT group_concat(thread_name, ';') FROM linux_kernel_threads) AS kernel_threads,
+      (SELECT uid FROM process WHERE name = 'irq/90-fixture') AS irq_uid`);
+  assert.match(output, /\n"irq\/90-fixture",0\s*$/);
+  assert.throws(() => encodeScenarioOverlay(repoRoot, {...scenario, actors: {...scenario.actors,
+    processes: [...scenario.actors.processes.slice(0, -1), {id: 'irq', name: 'irq/90-fixture', kernel_thread: 'yes'}]}},
+  {anchorNs: '1000000000', usedPids: new Set(), sequenceId: 1}), /kernel_thread must be a boolean/);
 });
 
 test('encodes a D-state blocked reason with its kernel symbol, and an interpolated frame', () => {

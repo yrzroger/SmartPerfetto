@@ -2,6 +2,9 @@
 // Copyright (C) 2024-2026 Gracker (Chris)
 // This file is part of SmartPerfetto. See LICENSE for details.
 
+import {bindEvaluationPromptText} from '../services/selfEvolution/evaluationInjectionContext';
+import {recordMemoryExposure, sqlMemoryReference} from '../services/selfEvolution/memoryExposure';
+
 import type { TraceDataset } from '../agent/core/orchestratorTypes';
 import type { QuickRunContextInjectedCounts } from '../agent/core/orchestratorTypes';
 import type { Finding, SubAgentResult } from '../agent/types';
@@ -11,10 +14,10 @@ import {
   detectFocusApps,
   focusAppTimeRangeFromSelection,
   type FocusAppDetectionResult,
-  type FocusAppTimeRange,
 } from '../agentv3/focusAppDetector';
 import {
   hasFocusAppDetectionData,
+  isAmbiguousFocusTarget,
   resolveFocusAppTarget,
 } from './focusAppTarget';
 import type {RuntimeTurnPolicy} from './runtimeTurnPolicy';
@@ -44,9 +47,9 @@ function freezeComparisonContext<T>(value: T, seen = new Set<object>()): T {
 
 /**
  * The run's focus-app detection, shared by every runtime: it runs only when the
- * turn's preflight gathers trace facts, scoped to `timeRange` or else to the
- * selection's range. `measure` wraps the detection (a runtime phase span, a
- * non-fatal failure); `undefined` means no detection, which
+ * turn's preflight gathers trace facts, scoped to the selection's range.
+ * `measure` wraps the detection (a runtime phase span, a non-fatal failure);
+ * `undefined` means no detection, which
  * `resolveFocusAppTarget` reads as nothing detected.
  */
 export async function detectRunFocusApps(input: {
@@ -54,13 +57,11 @@ export async function detectRunFocusApps(input: {
   traceId: string;
   preflight: RuntimeTurnPolicy['preflight'];
   selectionContext?: Parameters<typeof focusAppTimeRangeFromSelection>[0];
-  /** An explicit scope that overrides the selection's range (Qoder accepts one in its options). */
-  timeRange?: FocusAppTimeRange;
   measure?: (detect: () => Promise<FocusAppDetectionResult>) => Promise<FocusAppDetectionResult | undefined>;
 }): Promise<FocusAppDetectionResult | undefined> {
   if (input.preflight === 'none') return undefined;
   const detect = () => detectFocusApps(input.traceProcessorService, input.traceId, {
-    timeRange: input.timeRange ?? focusAppTimeRangeFromSelection(input.selectionContext),
+    timeRange: focusAppTimeRangeFromSelection(input.selectionContext),
   });
   return input.measure ? input.measure(detect) : detect();
 }
@@ -84,7 +85,7 @@ export async function buildRuntimeTracePairComparisonContext(input: {
   readonly currentTraceId: string;
   readonly referenceTraceId?: string;
   readonly tracePairContext?: TracePairContext;
-  readonly detectReferenceArchitecture?: (traceId: string) => Promise<ArchitectureInfo | undefined>;
+  readonly detectReferenceArchitecture?: (traceId: string, packageName?: string) => Promise<ArchitectureInfo | undefined>;
   readonly onCapabilityQueryError?: (
     side: 'current' | 'reference',
     error: unknown,
@@ -94,15 +95,9 @@ export async function buildRuntimeTracePairComparisonContext(input: {
   if (!identity) return undefined;
   const referenceTraceId = identity.referenceTraceId;
   const capabilitySql = "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND (name LIKE 'android_%' OR name LIKE 'linux_%' OR name LIKE 'sched_%' OR name LIKE 'slices_%')";
-  const [referenceFocus, referenceArchitecture, currentTables, referenceTables] = await Promise.all([
-    detectFocusApps(input.traceProcessorService, referenceTraceId).catch(() => undefined),
-    (input.detectReferenceArchitecture
-      ? input.detectReferenceArchitecture(referenceTraceId)
-      : createArchitectureDetector().detect({
-          traceId: referenceTraceId,
-          traceProcessorService: input.traceProcessorService,
-          packageName: undefined,
-        })).catch(() => undefined),
+  const [referenceFocusTarget, currentTables, referenceTables] = await Promise.all([
+    detectFocusApps(input.traceProcessorService, referenceTraceId)
+      .then(focusResult => resolveFocusAppTarget({focusResult})).catch(() => undefined),
     input.traceProcessorService.query(input.currentTraceId, capabilitySql).catch(error => {
       input.onCapabilityQueryError?.('current', error);
       return null;
@@ -128,9 +123,11 @@ export async function buildRuntimeTracePairComparisonContext(input: {
     }
   }
 
-  // The reference side has no user-named package: only a confident inference
-  // becomes its effective package, and the candidates travel with it.
-  const referenceFocusTarget = referenceFocus ? resolveFocusAppTarget({focusResult: referenceFocus}) : undefined;
+  const packageName = referenceFocusTarget?.packageName;
+  const referenceArchitecture = isAmbiguousFocusTarget(referenceFocusTarget) ? undefined : await (input.detectReferenceArchitecture
+    ? input.detectReferenceArchitecture(referenceTraceId, packageName)
+    : createArchitectureDetector().detect({traceId: referenceTraceId, traceProcessorService: input.traceProcessorService, packageName})
+  ).catch(() => undefined);
   return {
     ...identity,
     referencePackageName: referenceFocusTarget?.packageName,
@@ -207,6 +204,8 @@ export interface QuickMemoryContextInput {
     errorSql?: string;
     errorMessage?: string;
     fixedSql?: string;
+    sourceRunIds?: readonly string[];
+    memoryAuthority?: import('../services/memory/memoryGovernance').MemoryAuthority;
   }>;
   recentSqlResultsContext?: string;
   recentSqlResultsCount?: number;
@@ -280,9 +279,16 @@ export function buildQuickMemoryContextPayload(input: QuickMemoryContextInput): 
 
   const sqlPairs = (input.sqlErrorFixPairs ?? [])
     .filter(pair => pair.errorMessage && pair.fixedSql)
-    .slice(-3);
+    .slice(-3)
+    .map(pair => ({pair, projection: {
+      errorSql: compactForPrompt(pair.errorSql, 150),
+      errorMessage: compactForPrompt(pair.errorMessage, 100),
+      fixedSql: compactForPrompt(pair.fixedSql, 150),
+    }}))
+    .filter(({pair, projection}) => recordMemoryExposure(sqlMemoryReference(pair),
+      projection, 'system_prompt:quick_sql_memory'));
   if (sqlPairs.length > 0) {
-    const pairLines = sqlPairs.map((pair, index) => [
+    const pairLines = sqlPairs.map(({projection: pair}, index) => [
       `${index + 1}. ERROR: \`${compactForPrompt(pair.errorMessage, 100)}\``,
       `   BAD: \`${compactForPrompt(pair.errorSql, 150)}\``,
       `   FIX: \`${compactForPrompt(pair.fixedSql, 150)}\``,
@@ -318,6 +324,7 @@ export function buildQuickMemoryContextPayload(input: QuickMemoryContextInput): 
     outputLanguage,
     {context: parts.join('\n\n')},
   );
+  bindEvaluationPromptText('system_prompt:quick_sql_memory', text);
   return {
     text,
     counts,

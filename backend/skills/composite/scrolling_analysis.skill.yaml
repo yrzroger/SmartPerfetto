@@ -24,6 +24,7 @@ triggers:
 
 prerequisites:
   modules:
+    - intervals.intersect
     - android.input
     - android.frames.timeline
     - android.frames.jank_type
@@ -141,6 +142,20 @@ steps:
       end_ts: "${system_context_window.data[0].end_ts}"
       package: "${package}"
     save_as: system_task_handoffs
+    display:
+      level: detail
+      layer: deep
+
+  - id: system_runnable_cpu_occupancy
+    type: skill
+    name: "Runnable 等待期间目标 CPU 占用"
+    skill: runnable_cpu_occupancy_in_range
+    optional: true
+    params:
+      start_ts: "${system_context_window.data[0].start_ts}"
+      end_ts: "${system_context_window.data[0].end_ts}"
+      package: "${package}"
+    save_as: system_runnable_cpu_occupancy
     display:
       level: detail
       layer: deep
@@ -556,11 +571,11 @@ steps:
           aggregation: trace_wide_all_processes
     condition: "frame_timeline.data[0]?.has_frame_timeline === 1"
 
-  # Compare package-scoped FrameTimeline coverage with one qualified primary
-  # BufferTX producer track before selecting the mutually exclusive overview.
+  # Compare package-scoped FrameTimeline events with one qualified primary
+  # BufferTX received-update track before selecting the mutually exclusive overview.
   - id: buffer_tx_coverage_probe
     type: atomic
-    name: "BufferTX / FrameTimeline 覆盖探针"
+    name: "BufferTX / FrameTimeline 来源事件探针"
     optional: true
     display: false
     sql_fragments:
@@ -591,7 +606,9 @@ steps:
         SELECT target_process_count,
           CASE WHEN target_process_count > 0 THEN 'found' ELSE 'not_found' END AS target_process_status,
           frame_timeline_frames,
-          NULL AS buffer_tx_frames, NULL AS frame_timeline_to_buffer_tx_ratio,
+          NULL AS buffer_tx_frames, NULL AS received_buffer_updates,
+          NULL AS frame_timeline_to_buffer_tx_ratio,
+          NULL AS source_event_ratio,
           NULL AS buffer_tx_track_id, NULL AS frame_source_track,
           NULL AS buffer_tx_effective_span_ns,
           CASE WHEN target_process_count = 0 THEN 'target_process_not_found'
@@ -603,11 +620,13 @@ steps:
         )
         -- Exact-UPID scope never compares against BufferTX.
         SELECT target_process_count, target_process_status, frame_timeline_frames,
-          buffer_tx_frames, frame_timeline_to_buffer_tx_ratio, buffer_tx_track_id,
+          buffer_tx_frames, received_buffer_updates,
+          frame_timeline_to_buffer_tx_ratio, source_event_ratio, buffer_tx_track_id,
           frame_source_track, buffer_tx_effective_span_ns, coverage_status,
           should_fallback, buffer_tx_status,
+          'unavailable_exact_upid' AS source_event_ratio_status,
           CASE coverage_status
-            WHEN 'sufficient_frame_timeline_coverage' THEN 'full_frame_timeline'
+            WHEN 'sufficient_frame_timeline_coverage' THEN 'frame_timeline_only_unbenchmarked'
             WHEN 'partial_frame_timeline_coverage' THEN 'partial_sample'
             WHEN 'no_buffer_tx_candidate' THEN 'frame_timeline_only_unbenchmarked'
             WHEN 'frame_timeline_only_exact_upid' THEN 'frame_timeline_only_unbenchmarked'
@@ -653,10 +672,12 @@ steps:
           ELSE 'found'
         END as target_process_status,
         ft.frame_timeline_frames,
-        COALESCE(bt.produced_frames, 0) as buffer_tx_frames,
+        -- Legacy buffer_tx_frames is a received-update count, not frame count.
+        COALESCE(bt.received_buffer_updates, 0) as buffer_tx_frames,
+        COALESCE(bt.received_buffer_updates, 0) as received_buffer_updates,
         CASE
-          WHEN bt.produced_frames > 0
-            THEN ROUND(ft.frame_timeline_frames * 1.0 / bt.produced_frames, 4)
+          WHEN bt.received_buffer_updates > 0
+            THEN ROUND(ft.frame_timeline_frames * 1.0 / bt.received_buffer_updates, 4)
           ELSE NULL
         END as frame_timeline_to_buffer_tx_ratio,
         bt.track_id as buffer_tx_track_id,
@@ -667,7 +688,7 @@ steps:
             THEN 'target_process_not_found'
           WHEN bt.track_id IS NULL THEN 'no_buffer_tx_candidate'
           WHEN ft.frame_timeline_frames = 0 THEN 'no_frame_timeline_coverage'
-          WHEN ft.frame_timeline_frames * 1.0 / bt.produced_frames < 0.75
+          WHEN ft.frame_timeline_frames * 1.0 / bt.received_buffer_updates < 0.75
             THEN 'partial_frame_timeline_coverage'
           ELSE 'sufficient_frame_timeline_coverage'
         END as coverage_status,
@@ -676,7 +697,7 @@ steps:
           WHEN bt.track_id IS NOT NULL
             AND (
               ft.frame_timeline_frames = 0
-              OR ft.frame_timeline_frames * 1.0 / bt.produced_frames < 0.75
+              OR ft.frame_timeline_frames * 1.0 / bt.received_buffer_updates < 0.75
             )
             THEN 1
           ELSE 0
@@ -685,15 +706,20 @@ steps:
       CROSS JOIN target_process_presence tp
       LEFT JOIN selected_buffer_tx_track bt ON 1 = 1
       )
-      -- The scope the root-cause steps may claim (not a qualifier of this
-      -- probe row): only a measured, sufficient FrameTimeline/BufferTX
-      -- comparison is full coverage; any other status leaves it unverified.
+      -- Keep legacy coverage_status/should_fallback for routing compatibility.
+      -- A cross-source event ratio is only a heuristic; no ratio establishes
+      -- full FrameTimeline coverage or proves BufferTX undercounted frames.
       SELECT target_process_count, target_process_status, frame_timeline_frames,
-        buffer_tx_frames, frame_timeline_to_buffer_tx_ratio, buffer_tx_track_id,
+        buffer_tx_frames, received_buffer_updates,
+        frame_timeline_to_buffer_tx_ratio,
+        frame_timeline_to_buffer_tx_ratio AS source_event_ratio, buffer_tx_track_id,
         frame_source_track, buffer_tx_effective_span_ns, coverage_status,
         should_fallback,
+        CASE WHEN buffer_tx_track_id IS NULL THEN 'unavailable'
+          ELSE 'heuristic_not_coverage_name_match_only'
+        END AS source_event_ratio_status,
         CASE coverage_status
-          WHEN 'sufficient_frame_timeline_coverage' THEN 'full_frame_timeline'
+          WHEN 'sufficient_frame_timeline_coverage' THEN 'frame_timeline_only_unbenchmarked'
           WHEN 'partial_frame_timeline_coverage' THEN 'partial_sample'
           WHEN 'no_buffer_tx_candidate' THEN 'frame_timeline_only_unbenchmarked'
           WHEN 'frame_timeline_only_exact_upid' THEN 'frame_timeline_only_unbenchmarked'
@@ -707,7 +733,7 @@ steps:
   # L1: 帧性能汇总 (双信号混合检测掉帧)
   # ==========================================================================
   # 核心原理：
-  # - 非 BS 帧：present_type IN ('Late Present', 'Dropped Frame') 为权威信号
+  # - 非 BS 帧：Late Present / Dropped Frame 是框架状态，需与实际呈现节奏并列
   # - BS 帧：present_type 始终为 Late Present，需用 present_ts 间隔二次验证
   #   间隔 > 1.5x vsync 为掉帧候选；均匀间隔不直接证明管线背压
   # - vsync_missed 用 present_ts 间隔估算严重度（辅助信号）
@@ -721,7 +747,8 @@ steps:
         - key: total_frames
           label: 总帧数
         - key: perceived_jank_frames
-          label: 感知掉帧
+          label: Skill 感知掉帧（混合信号）
+          label_i18n: {en: "Skill perceived jank (hybrid signal)"}
           format: "{{value}} ({{jank_rate}}%)"
         - key: buffer_stuffing_frames
           label: Buffer Stuffing
@@ -733,8 +760,6 @@ steps:
         - key: sf_jank
           label: SF 侧掉帧
       insights:
-        - condition: "jank_rate > 10"
-          template: "感知掉帧率 {{jank_rate}}% 较高，需要优化"
         # Raw stuffing tags require presentation-cadence and expected-offset
         # evidence before any queue-delay or producer/consumer diagnosis.
         - condition: "buffer_stuffing_rate > 50"
@@ -753,12 +778,16 @@ steps:
           format: compact
         - name: perceived_jank_frames
           unit: frames
-          label: "感知掉帧"
+          label: "Skill 感知掉帧（混合信号）"
+          label_i18n: {en: "Skill perceived jank (hybrid signal)"}
+          semantics: "Hybrid frame count: includes non-Buffer-Stuffing Late Present and dropped frames. A Late Present frame can have an on-budget present gap."
           type: number
           format: compact
         - name: jank_rate
           unit: "%"
-          label: "感知掉帧率"
+          label: "Skill 感知掉帧率（混合信号）"
+          label_i18n: {en: "Skill perceived jank rate (hybrid signal)"}
+          semantics: "Share of hybrid frame-status events, using frame count as denominator. Presentation cadence has a separate gap denominator in smoothness_basis."
           type: percentage
           format: percentage
         - name: buffer_stuffing_frames
@@ -807,10 +836,8 @@ steps:
         - name: present_interval_source
           label: "呈现间隔来源"
           type: string
-        - name: rating
-          label: "评级"
-          type: string
     sql_fragments:
+      - fragments/vsync_config.sql
       - fragments/effective_target_processes.sql
     process_scope:
       role: target
@@ -819,35 +846,6 @@ steps:
         global_context: [refresh_rate, vsync_period_ms, vsync_source]
     sql: |
       WITH
-      -- 获取 VSync 周期（从 VSYNC-sf 信号计算，限定在分析区间内）
-      vsync_intervals AS (
-        SELECT
-          c.ts - LAG(c.ts) OVER (ORDER BY c.ts) as interval_ns
-        FROM counter c
-        JOIN counter_track t ON c.track_id = t.id
-        WHERE t.name = 'VSYNC-sf'
-          AND (${start_ts} IS NULL OR c.ts >= ${start_ts})
-          AND (${end_ts} IS NULL OR c.ts < ${end_ts})
-      ),
-      timing_config AS (
-        SELECT CASE
-          WHEN raw_ns BETWEEN 5500000 AND 6500000 THEN 6060606
-          WHEN raw_ns BETWEEN 6500001 AND 7500000 THEN 6944444
-          WHEN raw_ns BETWEEN 7500001 AND 9500000 THEN 8333333
-          WHEN raw_ns BETWEEN 9500001 AND 12500000 THEN 11111111
-          WHEN raw_ns BETWEEN 12500001 AND 20000000 THEN 16666667
-          WHEN raw_ns BETWEEN 20000001 AND 35000000 THEN 33333333
-          ELSE raw_ns
-        END AS vsync_period_ns
-        FROM (
-          SELECT CAST(COALESCE(
-            (SELECT PERCENTILE(interval_ns, 50)
-             FROM vsync_intervals
-             WHERE interval_ns > 5500000 AND interval_ns < 50000000),
-            16666667
-          ) AS INTEGER) AS raw_ns
-        )
-      ),
       -- APP_FRAME_DEDUP_CTES_BEGIN
       app_frame_rows AS (
         SELECT
@@ -908,7 +906,7 @@ steps:
           COALESCE(SUM(
             CASE
               WHEN prev_present_ts IS NOT NULL
-                AND frame_ts - prev_present_ts > (SELECT vsync_period_ns * 6 FROM timing_config)
+                AND frame_ts - prev_present_ts > (SELECT vsync_period_ns * 6 FROM vsync_config)
               THEN frame_ts - prev_present_ts
               ELSE 0
             END
@@ -916,7 +914,7 @@ steps:
           COALESCE(SUM(
             CASE
               WHEN prev_present_ts IS NOT NULL
-                AND frame_ts - prev_present_ts > (SELECT vsync_period_ns * 6 FROM timing_config)
+                AND frame_ts - prev_present_ts > (SELECT vsync_period_ns * 6 FROM vsync_config)
               THEN 1
               ELSE 0
             END
@@ -932,10 +930,10 @@ steps:
           session_break_count,
           CASE
             WHEN raw_duration_ns IS NULL OR raw_duration_ns <= 0
-              THEN (SELECT vsync_period_ns FROM timing_config)
+              THEN (SELECT vsync_period_ns FROM vsync_config)
             ELSE MAX(
               raw_duration_ns - inter_session_idle_ns,
-              (SELECT vsync_period_ns FROM timing_config)
+              (SELECT vsync_period_ns FROM vsync_config)
             )
           END as duration_ns
         FROM frame_time_range_stats
@@ -954,8 +952,8 @@ steps:
         FROM app_frame_intervals
         WHERE prev_present_ts IS NOT NULL
           AND present_ts > prev_present_ts
-          AND present_ts - prev_present_ts >= (SELECT vsync_period_ns FROM timing_config) * 0.5
-          AND present_ts - prev_present_ts <= (SELECT vsync_period_ns FROM timing_config) * 6
+          AND present_ts - prev_present_ts >= (SELECT vsync_period_ns FROM vsync_config) * 0.5
+          AND present_ts - prev_present_ts <= (SELECT vsync_period_ns FROM vsync_config) * 6
       ),
       -- App 报告的掉帧（旧逻辑，仅供参考）
       -- Present-interval columns come from present gaps only. Without a valid
@@ -1011,8 +1009,8 @@ steps:
               AND (jank_responsibility != 'BUFFER_STUFFING' OR android_is_missed_frame_type(jank_type)) THEN 1
             WHEN jank_responsibility = 'BUFFER_STUFFING'
               AND prev_present_ts IS NOT NULL
-              AND present_ts - prev_present_ts > (SELECT vsync_period_ns FROM timing_config) * 1.5
-              AND present_ts - prev_present_ts <= (SELECT vsync_period_ns FROM timing_config) * 6 THEN 1
+              AND present_ts - prev_present_ts > (SELECT vsync_period_ns FROM vsync_config) * 1.5
+              AND present_ts - prev_present_ts <= (SELECT vsync_period_ns FROM vsync_config) * 6 THEN 1
             ELSE 0
           END as consumer_jank,
           CASE
@@ -1026,11 +1024,11 @@ steps:
               (present_type IN ('Late Present', 'Dropped Frame')
                 AND (jank_responsibility != 'BUFFER_STUFFING' OR android_is_missed_frame_type(jank_type)))
               OR (jank_responsibility = 'BUFFER_STUFFING' AND prev_present_ts IS NOT NULL
-                  AND present_ts - prev_present_ts > (SELECT vsync_period_ns FROM timing_config) * 1.5
-                  AND present_ts - prev_present_ts <= (SELECT vsync_period_ns FROM timing_config) * 6)
+                  AND present_ts - prev_present_ts > (SELECT vsync_period_ns FROM vsync_config) * 1.5
+                  AND present_ts - prev_present_ts <= (SELECT vsync_period_ns FROM vsync_config) * 6)
             ) AND prev_present_ts IS NOT NULL
-              AND present_ts - prev_present_ts > (SELECT vsync_period_ns FROM timing_config) * 1.5
-            THEN MAX(CAST(ROUND((present_ts - prev_present_ts) * 1.0 / (SELECT vsync_period_ns FROM timing_config) - 1, 0) AS INTEGER), 0)
+              AND present_ts - prev_present_ts > (SELECT vsync_period_ns FROM vsync_config) * 1.5
+            THEN MAX(CAST(ROUND((present_ts - prev_present_ts) * 1.0 / (SELECT vsync_period_ns FROM vsync_config) - 1, 0) AS INTEGER), 0)
             ELSE 0
           END as vsync_missed
         FROM consumer_layer_frames
@@ -1068,9 +1066,9 @@ steps:
       )
       SELECT
         (SELECT total FROM app_stats) as total_frames,
-        -- 感知掉帧（排除 Buffer Stuffing）— 用户真正能感知到的掉帧
+        -- 混合信号含框架晚拍，呈现评级由 smoothness_basis 单独给出
         (SELECT perceived_jank_frames FROM resolved_jank) as perceived_jank_frames,
-        -- 感知掉帧率（主指标，用于 rating）
+        -- Skill 混合口径
         ROUND(
           100.0 * (SELECT perceived_jank_frames FROM resolved_jank) / NULLIF((SELECT total FROM app_stats), 0),
           2
@@ -1104,32 +1102,13 @@ steps:
         ROUND((SELECT duration_ns FROM time_range) / 1e9, 2) as duration_sec,
         MIN(
           ROUND(1e9 * (SELECT total FROM app_stats) / NULLIF((SELECT duration_ns FROM time_range), 0), 1),
-          CAST(ROUND(1e9 / (SELECT vsync_period_ns FROM timing_config)) AS INTEGER)
+          CAST(ROUND(1e9 / (SELECT vsync_period_ns FROM vsync_config)) AS INTEGER)
         ) as actual_fps,
-        CAST(ROUND(1e9 / (SELECT vsync_period_ns FROM timing_config)) AS INTEGER) as refresh_rate,
-        -- 评级基于感知掉帧率（排除 Buffer Stuffing），但先过两道门。
-        CASE
-          -- ① 样本量门槛。5 帧（一次 65ms 通知栏窗口）曾被评成「较差」——
-          -- 那不是评价，是把噪声打扮成结论。20 帧在 120Hz 下不到 0.2s、
-          -- 60Hz 下不到 0.4s，真实的短手势仍然评得出来。
-          WHEN (SELECT total FROM app_stats) < 20 THEN '样本不足'
-          -- ② 帧率达成率门槛。只看掉帧率时，120Hz 屏上 31fps 因为「每一帧都准时」
-          -- 被评成「优秀」。准时地少给一半以上的帧不是优秀。
-          WHEN MIN(
-                 ROUND(1e9 * (SELECT total FROM app_stats) / NULLIF((SELECT duration_ns FROM time_range), 0), 1),
-                 CAST(ROUND(1e9 / (SELECT vsync_period_ns FROM timing_config)) AS INTEGER)
-               ) < CAST(ROUND(1e9 / (SELECT vsync_period_ns FROM timing_config)) AS INTEGER) * 0.5
-            THEN '一般'
-          WHEN (SELECT perceived_jank_frames FROM resolved_jank) = 0 THEN '优秀'
-          WHEN 100.0 * (SELECT perceived_jank_frames FROM resolved_jank) / NULLIF((SELECT total FROM app_stats), 0) < 1 THEN '优秀'
-          WHEN 100.0 * (SELECT perceived_jank_frames FROM resolved_jank) / NULLIF((SELECT total FROM app_stats), 0) < 5 THEN '良好'
-          WHEN 100.0 * (SELECT perceived_jank_frames FROM resolved_jank) / NULLIF((SELECT total FROM app_stats), 0) < 15 THEN '一般'
-          ELSE '较差'
-        END as rating,
+        CAST(ROUND(1e9 / (SELECT vsync_period_ns FROM vsync_config)) AS INTEGER) as refresh_rate,
         (SELECT fps_source FROM resolved_jank) as fps_source,
         (SELECT max_vsync_missed FROM resolved_jank) as max_vsync_missed,
         (SELECT total_vsync_missed FROM resolved_jank) as total_vsync_missed,
-        ROUND((SELECT vsync_period_ns FROM timing_config) / 1e6, 2) as vsync_period_ms,
+        ROUND((SELECT vsync_period_ns FROM vsync_config) / 1e6, 2) as vsync_period_ms,
         -- Producer-bound ledger columns. The window is the analysed frame range
         -- rather than the requested range, so a later requirement binds to what
         -- was actually measured. Status is `unavailable` rather than a zero rate
@@ -1159,30 +1138,30 @@ steps:
     condition: "frame_timeline.data[0]?.has_frame_timeline === 1 && environment.data[0]?.has_data === 1 && buffer_tx_coverage.data[0]?.coverage_status !== 'target_process_not_found' && buffer_tx_coverage.data[0]?.should_fallback !== 1"
 
   # FrameTimeline 在部分 SurfaceView/软件渲染/OEM trace 中存在但无目标包行。
-  # 此时只从目标包 BufferTX 正向 delta 恢复帧产出/FPS；不伪造 jank 或根因。
+  # 此时 BufferTX 正向 delta 仅补充 SF 接收更新数/速率，不恢复帧数/FPS。
   - id: buffer_tx_performance_fallback
     type: atomic
-    name: "BufferTX 帧率回退"
+    name: "BufferTX 接收更新观测"
     sql_fragments:
       - fragments/vsync_config.sql
       - fragments/buffer_tx_frame_production.sql
     synthesize:
       role: overview
       fields:
-        - key: total_frames
-          label: BufferTX 产出帧
-        - key: actual_fps
-          label: 平均 FPS
+        - key: received_buffer_updates
+          label: BufferTX 接收更新数
+        - key: received_update_rate_hz
+          label: 接收更新速率(Hz)
         - key: fps_source
-          label: 帧率来源
+          label: 兼容来源标识
         - key: duration_sec
           label: 有效时段
         - key: frame_source_track
           label: BufferTX 证据轨道
         - key: coverage_status
           label: FrameTimeline 覆盖状态
-        - key: frame_timeline_to_buffer_tx_ratio
-          label: FrameTimeline 覆盖率
+        - key: source_event_ratio
+          label: 来源事件数比（启发式）
         - key: vsync_source
           label: VSync 证据来源
         - key: evidence_status
@@ -1190,16 +1169,31 @@ steps:
     display:
       level: summary
       layer: overview
-      title: "滑动帧率概览（BufferTX 回退）"
+      title: "BufferTX 接收更新概览（帧指标不可用）"
       columns:
-        - name: total_frames
-          label: "BufferTX 产出帧"
+        - name: received_buffer_updates
+          label: "BufferTX 接收更新数"
           type: number
           format: compact
+        - name: received_update_rate_hz
+          unit: Hz
+          label: "接收更新速率"
+          type: number
+        - name: received_update_span_ns
+          label: "接收更新观测时长"
+          type: duration
+          unit: ns
+          format: duration_ms
+        - name: total_frames
+          label: "总帧数（未测量）"
+          type: number
+          format: compact
+          hidden: true
         - name: actual_fps
           unit: fps
-          label: "实际 FPS"
+          label: "实际 FPS（未测量）"
           type: number
+          hidden: true
         - name: duration_sec
           label: "有效时段(s)"
           type: number
@@ -1207,7 +1201,7 @@ steps:
           label: "刷新率"
           type: number
         - name: fps_source
-          label: "帧率来源"
+          label: "兼容来源标识"
           type: string
         - name: vsync_source
           label: "VSync 证据来源"
@@ -1216,8 +1210,15 @@ steps:
           label: "BufferTX 证据轨道"
           type: string
         - name: frame_timeline_to_buffer_tx_ratio
-          label: "FrameTimeline/BufferTX 帧数比"
+          label: "来源事件数比（兼容字段）"
           type: number
+          hidden: true
+        - name: source_event_ratio
+          label: "FrameTimeline事件/BufferTX接收更新比（启发式）"
+          type: number
+        - name: source_event_ratio_status
+          label: "来源事件比较范围"
+          type: string
         - name: coverage_status
           label: "FrameTimeline 覆盖状态"
           type: string
@@ -1264,15 +1265,13 @@ steps:
       ),
       fallback_summary AS (
         SELECT
-          bt.produced_frames as total_frames,
+          bt.received_buffer_updates,
+          bt.effective_span_ns as received_update_span_ns,
           ROUND(bt.effective_span_ns / 1e9, 3) as duration_sec,
-          MIN(
-            ROUND(bt.produced_frames * 1e9 / NULLIF(bt.effective_span_ns, 0), 1),
-            CAST(ROUND(1e9 / (SELECT vsync_period_ns FROM vsync_config)) AS INTEGER)
-          ) as actual_fps,
+          bt.received_buffer_updates * 1e9 / NULLIF(bt.effective_span_ns, 0) as received_update_rate_hz,
           bt.track_name as frame_source_track,
           ft.frame_timeline_frames,
-          ROUND(ft.frame_timeline_frames * 1.0 / bt.produced_frames, 4) as frame_timeline_to_buffer_tx_ratio,
+          ROUND(ft.frame_timeline_frames * 1.0 / bt.received_buffer_updates, 4) as frame_timeline_to_buffer_tx_ratio,
           CASE
             WHEN ft.frame_timeline_frames = 0 THEN 'no_frame_timeline_coverage'
             ELSE 'partial_frame_timeline_coverage'
@@ -1281,7 +1280,10 @@ steps:
         CROSS JOIN frame_timeline_coverage ft
       )
       SELECT
-        total_frames,
+        NULL as total_frames,
+        received_buffer_updates,
+        received_update_rate_hz,
+        received_update_span_ns,
         NULL as perceived_jank_frames,
         NULL as jank_rate,
         NULL as buffer_stuffing_frames,
@@ -1297,9 +1299,9 @@ steps:
         NULL as p99_frame_dur,
         'unmeasured_buffer_tx_fallback' as present_interval_source,
         duration_sec,
-        actual_fps,
+        NULL as actual_fps,
         CAST(ROUND(1e9 / (SELECT vsync_period_ns FROM vsync_config)) AS INTEGER) as refresh_rate,
-        '仅帧率（FrameTimeline 根因证据不足）' as rating,
+        '仅接收更新（帧数/FPS/卡顿未测量）' as rating,
         'buffer_tx_rising_edge_fallback' as fps_source,
         NULL as max_vsync_missed,
         NULL as total_vsync_missed,
@@ -1307,10 +1309,12 @@ steps:
         (SELECT vsync_source FROM vsync_config) as vsync_source,
         frame_source_track,
         frame_timeline_frames,
-        total_frames as buffer_tx_frames,
+        received_buffer_updates as buffer_tx_frames,
         frame_timeline_to_buffer_tx_ratio,
+        frame_timeline_to_buffer_tx_ratio as source_event_ratio,
+        'heuristic_not_coverage_name_match_only' as source_event_ratio_status,
         coverage_status,
-        'frame_rate_only' as evidence_status
+        'received_buffer_updates_only' as evidence_status
       FROM fallback_summary
     save_as: perf_summary
     condition: "frame_timeline.data[0]?.has_frame_timeline === 1 && buffer_tx_coverage.data[0]?.should_fallback === 1"
@@ -1328,9 +1332,9 @@ steps:
   # over 6 VSync per process; at least 10 frames and 200ms). The budget is the
   # shared vsync_config. cadence_status applies the rule of
   # consumer_jank_detection.presentation_cadence_audit to each session layer,
-  # only against a measured VSYNC-sf budget; the audit itself groups by 500ms
+  # only against a measured counter budget; the audit itself groups by 500ms
   # bursts and reads the unsnapped in-window median, so the two can differ at
-  # the edges. Without target FrameTimeline frames, every doFrame start gap of
+  # the edges. Without usable target presentation frames, every doFrame start gap of
   # the main thread is aggregated and presentation is unmeasured: a start gap
   # is start cadence only.
   - id: smoothness_basis
@@ -1339,14 +1343,24 @@ steps:
     display:
       level: summary
       layer: overview
-      title: "流畅度口径：呈现间隔 vs 帧时长 vs Buffer Stuffing"
+      title: "流畅度评级与口径对照"
       title_i18n:
-        en: "Smoothness basis: present gaps vs frame duration vs Buffer Stuffing"
+        en: "Smoothness rating and measurement bases"
       columns:
         - {name: process_name, label: "进程", type: string}
         - {name: session_id, label: "区间", type: number}
         - {name: layer_name, label: "图层", type: string}
         - {name: verdict_basis, label: "流畅度判定依据", label_i18n: {en: "Smoothness verdict basis"}, type: string}
+        - {name: primary_layer, label: "主图层", label_i18n: {en: "Primary layer"}, type: boolean}
+        - {name: smoothness_rating, label: "呈现节奏评级（图层全区间）", label_i18n: {en: "Presentation cadence rating across layer sessions"}, type: string, semantics: "Fixed cadence rating for this process and layer across the included scrolling sessions. Use the primary-layer row. Unrated means presentation smoothness cannot be rated."}
+        - {name: layer_frames, label: "图层全区间帧数", label_i18n: {en: "Layer frames across sessions"}, type: number, unit: frames}
+        - {name: layer_tagged_frames, label: "FrameTimeline 掉帧标签帧", label_i18n: {en: "FrameTimeline jank-tagged frames"}, type: number, unit: frames}
+        - {name: layer_tagged_pct, label: "FrameTimeline 掉帧标签率", label_i18n: {en: "FrameTimeline jank-tag rate"}, type: percentage, unit: "%", format: percentage, semantics: "All non-None FrameTimeline jank tags, including Prediction Error and Buffer Stuffing, divided by layer_frames."}
+        - {name: layer_hybrid_frames, label: "Skill 感知掉帧（混合信号）", label_i18n: {en: "Skill perceived jank (hybrid signal)"}, type: number, unit: frames}
+        - {name: layer_hybrid_pct, label: "Skill 感知掉帧率（混合信号）", label_i18n: {en: "Skill perceived jank rate (hybrid signal)"}, type: percentage, unit: "%", format: percentage, semantics: "Hybrid frame-status share, layer_hybrid_frames / layer_frames. Includes non-Buffer-Stuffing Late Present even with an on-budget gap. Zero is a measured rate."}
+        - {name: layer_present_gap_count, label: "图层呈现间隔数", label_i18n: {en: "Layer present intervals"}, type: number, unit: events}
+        - {name: layer_over_budget_gaps, label: "图层超 1.5 倍预算间隔数", label_i18n: {en: "Layer gaps over 1.5x budget"}, type: number, unit: events}
+        - {name: layer_over_budget_pct, label: "图层超 1.5 倍预算间隔率", label_i18n: {en: "Layer gap rate over 1.5x budget"}, type: percentage, unit: "%", format: percentage, semantics: "Measured presentation gaps above 1.5x VSync, layer_over_budget_gaps / layer_present_gap_count. This is the sole rating input when there is a supported budget and sufficient sample."}
         - {name: cadence_metric, label: "节奏口径", label_i18n: {en: "Cadence metric"}, type: string}
         - {name: cadence_gap_p50_ns, label: "节奏间隔 P50", label_i18n: {en: "Cadence gap P50"}, type: duration, format: duration_ms, unit: ns}
         - {name: cadence_gap_p95_ns, label: "节奏间隔 P95", label_i18n: {en: "Cadence gap P95"}, type: duration, format: duration_ms, unit: ns}
@@ -1397,39 +1411,10 @@ steps:
           AND (${end_ts} IS NULL OR a.ts < ${end_ts})
           AND COALESCE(a.display_frame_token, a.surface_frame_token) IS NOT NULL
       ),
-      -- The split period of scroll_sessions (VSYNC-sf median in the window,
-      -- else 60Hz), so session ids and bounds match that list.
-      session_split_intervals AS (
-        SELECT c.ts - LAG(c.ts) OVER (ORDER BY c.ts) as interval_ns
-        FROM counter c
-        JOIN counter_track t ON c.track_id = t.id
-        WHERE t.name = 'VSYNC-sf'
-          AND (${start_ts} IS NULL OR c.ts >= ${start_ts})
-          AND (${end_ts} IS NULL OR c.ts < ${end_ts})
-      ),
-      session_split_config AS (
-        SELECT CASE
-          WHEN raw_ns BETWEEN 5500000 AND 6500000 THEN 6060606
-          WHEN raw_ns BETWEEN 6500001 AND 7500000 THEN 6944444
-          WHEN raw_ns BETWEEN 7500001 AND 9500000 THEN 8333333
-          WHEN raw_ns BETWEEN 9500001 AND 12500000 THEN 11111111
-          WHEN raw_ns BETWEEN 12500001 AND 20000000 THEN 16666667
-          WHEN raw_ns BETWEEN 20000001 AND 35000000 THEN 33333333
-          ELSE raw_ns
-        END AS vsync_period_ns
-        FROM (
-          SELECT CAST(COALESCE(
-            (SELECT PERCENTILE(interval_ns, 50)
-             FROM session_split_intervals
-             WHERE interval_ns > 5500000 AND interval_ns < 50000000),
-            16666667
-          ) AS INTEGER) AS raw_ns
-        )
-      ),
       session_markers AS (
         SELECT upid, ts, dur,
           CASE WHEN ts - LAG(ts + dur) OVER (PARTITION BY upid ORDER BY ts)
-              <= (SELECT vsync_period_ns * 6 FROM session_split_config)
+              <= (SELECT vsync_period_ns * 6 FROM vsync_config)
             THEN 0 ELSE 1 END AS new_session
         FROM ft_frames WHERE dur > 0
       ),
@@ -1480,24 +1465,52 @@ steps:
         GROUP BY upid, session_id, layer_name
       ),
       layer_stats AS (
-        SELECT upid, process_name, session_id, layer_name,
-          MIN(ts) AS start_ts, MAX(ts + MAX(dur, 0)) AS end_ts, COUNT(*) AS frames,
-          CAST(PERCENTILE(CASE WHEN dur > 0 THEN dur END, 50) AS INTEGER) AS dur_p50_ns,
-          CAST(PERCENTILE(CASE WHEN dur > 0 THEN dur END, 95) AS INTEGER) AS dur_p95_ns,
-          MAX(CASE WHEN dur > 0 THEN dur END) AS dur_max_ns,
-          SUM(CASE WHEN jank_type GLOB '*Buffer Stuffing*' THEN 1 ELSE 0 END) AS buffer_stuffing_frames,
-          SUM(CASE WHEN present_type = 'Dropped Frame' THEN 1 ELSE 0 END) AS dropped_frames,
-          SUM(CASE WHEN dur IS NULL OR dur <= 0 THEN 1 ELSE 0 END) AS incomplete_frames
-        FROM session_rows
-        GROUP BY upid, session_id, layer_name
+        SELECT r.upid, r.process_name, r.session_id, r.layer_name,
+          MIN(r.ts) AS start_ts, MAX(r.ts + MAX(r.dur, 0)) AS end_ts, COUNT(*) AS frames,
+          CAST(PERCENTILE(CASE WHEN r.dur > 0 THEN r.dur END, 50) AS INTEGER) AS dur_p50_ns,
+          CAST(PERCENTILE(CASE WHEN r.dur > 0 THEN r.dur END, 95) AS INTEGER) AS dur_p95_ns,
+          MAX(CASE WHEN r.dur > 0 THEN r.dur END) AS dur_max_ns,
+          SUM(CASE WHEN r.jank_type GLOB '*Buffer Stuffing*' THEN 1 ELSE 0 END) AS buffer_stuffing_frames,
+          SUM(CASE WHEN r.present_type = 'Dropped Frame' THEN 1 ELSE 0 END) AS dropped_frames,
+          SUM(CASE WHEN r.dur IS NULL OR r.dur <= 0 THEN 1 ELSE 0 END) AS incomplete_frames,
+          SUM(COALESCE(r.jank_type, 'None') != 'None') AS tagged_frames,
+          SUM(CASE
+            WHEN r.present_type = 'Dropped Frame' THEN 1
+            WHEN r.present_type = 'Late Present' AND (
+              COALESCE(r.jank_type, '') NOT GLOB '*Buffer Stuffing*'
+              OR r.jank_type GLOB '*Self Jank*'
+              OR r.jank_type GLOB '*SurfaceFlinger*'
+              OR android_is_app_jank_type(r.jank_type)
+              OR android_is_missed_frame_type(r.jank_type)
+            ) THEN 1
+            WHEN r.jank_type GLOB '*Buffer Stuffing*'
+              AND n.gap_ns > v.vsync_period_ns * 1.5
+              AND n.gap_ns <= v.vsync_period_ns * 6 THEN 1
+            ELSE 0
+          END) AS hybrid_frames
+        FROM session_rows r
+        LEFT JOIN presented_neighbors n ON n.id = r.id AND n.session_id = r.session_id
+        CROSS JOIN vsync_config v
+        GROUP BY r.upid, r.session_id, r.layer_name
       ),
-      -- One row per observed doFrame start, read only when the target has no
-      -- FrameTimeline frame in the window; a duration needs one complete marker.
+      layer_totals AS (
+        SELECT l.upid, l.layer_name, SUM(l.frames) AS frames,
+          SUM(l.tagged_frames) AS tagged_frames, SUM(l.hybrid_frames) AS hybrid_frames,
+          SUM(g.gap_count) AS present_gap_count, SUM(g.gaps_over_budget) AS over_budget_gaps
+        FROM layer_stats l LEFT JOIN gap_stats g USING (upid, session_id, layer_name)
+        GROUP BY l.upid, l.layer_name
+      ),
+      layer_samples AS (
+        SELECT *,
+          ROW_NUMBER() OVER (PARTITION BY upid ORDER BY frames DESC, layer_name) = 1 AS primary_layer,
+          COALESCE(present_gap_count, 0) >= 19 AS sufficient_sample
+        FROM layer_totals
+      ),
       doframe_starts AS (
         SELECT f.utid, f.raw_ts - f.previous_start_ts AS gap_ns,
           CASE WHEN f.marker_count = 1 THEN f.execution_end_ts - f.raw_ts END AS dur_ns
         FROM mtw_frame_sequence f
-        WHERE NOT EXISTS (SELECT 1 FROM ft_frames)
+        WHERE f.upid NOT IN (SELECT upid FROM layer_samples WHERE primary_layer AND sufficient_sample)
       ),
       doframe_stats AS (
         SELECT t.upid, t.process_name, t.window_start_ts, t.window_end_ts,
@@ -1560,12 +1573,46 @@ steps:
             WHEN v.vsync_source NOT IN ('scoped_vsync_counter', 'trace_wide_vsync_counter')
               THEN 'derived_from_expected_frames'
             WHEN r.gap_p50_ns * 1.5 < v.vsync_period_ns THEN 'contradicted_by_observed_cadence'
+            WHEN v.counter_source = 'VSYNC-sf' AND v.vsync_period_ns BETWEEN
+              0.8 * app_cadence.gap_ns AND 1.25 * app_cadence.gap_ns
+              THEN 'unverified_app_cadence'
             ELSE 'measured'
           END AS budget_status
         FROM basis_rows r CROSS JOIN vsync_config v
+        LEFT JOIN (
+          SELECT upid, PERCENTILE(raw_ts - previous_start_ts, 50) AS gap_ns
+          FROM mtw_frame_sequence
+          WHERE previous_start_ts IS NOT NULL
+            AND (SELECT counter_source FROM vsync_config) = 'VSYNC-sf'
+          GROUP BY upid
+        ) app_cadence ON app_cadence.upid = r.upid
+      ),
+      layer_budgets AS (
+        SELECT upid, layer_name,
+          MIN(budget_status IN ('measured', 'derived_from_expected_frames')) AS has_supported_budget
+        FROM budgeted_rows WHERE layer_name IS NOT NULL
+        GROUP BY upid, layer_name
+      ),
+      rated_layers AS (
+        SELECT *,
+          CASE
+            WHEN COALESCE(has_supported_budget, 0) != 1 OR NOT sufficient_sample THEN 'unrated'
+            WHEN over_budget_gaps * 100.0 < present_gap_count THEN 'excellent'
+            WHEN over_budget_gaps * 100.0 < present_gap_count * 5 THEN 'good'
+            WHEN over_budget_gaps * 100.0 < present_gap_count * 15 THEN 'fair'
+            ELSE 'poor'
+          END AS smoothness_rating
+        FROM layer_samples JOIN layer_budgets USING (upid, layer_name)
       )
       SELECT r.upid, r.process_name, r.session_id, r.layer_name,
         printf('%d', r.start_ts) AS start_ts, printf('%d', r.end_ts) AS end_ts, r.frames,
+        l.primary_layer, COALESCE(l.smoothness_rating, 'unrated') AS smoothness_rating,
+        l.frames AS layer_frames, l.tagged_frames AS layer_tagged_frames,
+        ROUND(100.0 * l.tagged_frames / NULLIF(l.frames, 0), 2) AS layer_tagged_pct,
+        l.hybrid_frames AS layer_hybrid_frames,
+        ROUND(100.0 * l.hybrid_frames / NULLIF(l.frames, 0), 2) AS layer_hybrid_pct,
+        l.present_gap_count AS layer_present_gap_count, l.over_budget_gaps AS layer_over_budget_gaps,
+        ROUND(100.0 * l.over_budget_gaps / NULLIF(l.present_gap_count, 0), 2) AS layer_over_budget_pct,
         r.budget_ns, r.budget_source, r.cadence_metric,
         r.gap_count AS cadence_gap_count, r.gap_p50_ns AS cadence_gap_p50_ns,
         r.gap_p95_ns AS cadence_gap_p95_ns, r.gap_max_ns AS cadence_gap_max_ns,
@@ -1583,10 +1630,144 @@ steps:
             THEN 'present_gaps_partial_frame_timeline'
           ELSE 'present_gaps_vs_budget'
         END AS verdict_basis
-      FROM budgeted_rows r CROSS JOIN frame_timeline_coverage c
-      ORDER BY r.upid, r.start_ts, r.layer_name
+      FROM budgeted_rows r
+      LEFT JOIN rated_layers l USING (upid, layer_name)
+      CROSS JOIN frame_timeline_coverage c
+      ORDER BY l.primary_layer DESC, r.upid, r.start_ts, r.layer_name
     save_as: smoothness_basis
     condition: "frame_timeline.data[0]?.has_frame_timeline === 1"
+
+  - id: flutter_swap_touch_gaps
+    type: atomic
+    name: "Flutter 换帧间隔与触摸边界"
+    display:
+      level: summary
+      layer: overview
+      title: "Flutter 换帧间隔与触摸边界"
+      title_i18n: {en: "Flutter swap gaps and touch boundaries"}
+      columns:
+        - {name: process_name, label: "进程", type: string}
+        - {name: swap_count, label: "换帧次数", label_i18n: {en: "Swap count"}, type: number}
+        - {name: complete_contacts, label: "已配对触摸", label_i18n: {en: "Paired touch contacts"}, type: number}
+        - {name: gap_budget_ns, label: "间隔阈值（1.5 倍 VSync）", label_i18n: {en: "Gap threshold (1.5x VSync)"}, type: duration, unit: ns, format: duration_ms}
+        - {name: gap_class, label: "触摸时间归类", label_i18n: {en: "Touch timing classification"}, type: string, semantics: "Only over_budget_during_touch supports touch-time jank. between_contacts_or_next_touch_onset is bounded by paired touches. touch_timing_unresolved has no proven touch state, including before the first paired touch."}
+        - {name: gaps, label: "间隔数", type: number}
+        - {name: max_gap_ns, label: "最长完整换帧间隔", label_i18n: {en: "Longest full swap gap"}, type: duration, unit: ns, format: duration_ms}
+        - {name: max_touch_overlap_ns, label: "最长连续触摸内间隔", label_i18n: {en: "Longest gap within a single touch"}, type: duration, unit: ns, format: duration_ms}
+        - {name: touch_over_budget_gaps, label: "触摸内超预算间隔数", label_i18n: {en: "Over-budget gaps during touch"}, type: number, unit: events}
+        - {name: between_contact_gaps, label: "手势间及起手间隔数", label_i18n: {en: "Gaps between contacts or at touch onset"}, type: number, unit: events}
+        - {name: unresolved_touch_gaps, label: "触摸状态未知间隔数", label_i18n: {en: "Gaps with unresolved touch state"}, type: number, unit: events}
+        - {name: longest_touch_gap_ns, label: "触摸内最长超预算间隔", label_i18n: {en: "Longest over-budget interval within touch"}, type: duration, unit: ns, format: duration_ms}
+        - {name: longest_unresolved_gap_ns, label: "触摸状态未知的最长间隔", label_i18n: {en: "Longest gap with unresolved touch state"}, type: duration, unit: ns, format: duration_ms}
+    sql_fragments:
+      - fragments/effective_target_processes.sql
+      - fragments/vsync_config.sql
+    process_scope:
+      role: target
+      binding: effective_target_processes
+    sql: |
+      WITH
+      swap_intervals AS (
+        SELECT t.upid, p.name AS process_name, t.utid, s.ts AS end_ts,
+          LAG(s.ts) OVER (PARTITION BY t.utid ORDER BY s.ts, s.id) AS start_ts,
+          COUNT(*) OVER (PARTITION BY t.utid) AS swap_count
+        FROM effective_target_processes p
+        JOIN thread t USING (upid)
+        JOIN thread_track tt USING (utid)
+        JOIN slice s ON s.track_id = tt.id
+        WHERE (t.name = '1.raster' OR t.name GLOB '*.raster')
+          AND s.name = 'eglSwapBuffers' AND s.dur > 0
+          AND (${__process_scope.upid} IS NOT NULL OR '${package}' = ''
+            OR p.name = '${package}' OR p.name GLOB '${package}:*')
+          AND (${start_ts} IS NULL OR s.ts >= ${start_ts})
+          AND (${end_ts} IS NULL OR s.ts < ${end_ts})
+      ),
+      touch_markers AS (
+        SELECT t.upid, s.id, s.track_id, s.ts,
+          SUBSTR(s.name, LENGTH('dispatchInputEvent MotionEvent ') + 1) AS action_args,
+          CASE WHEN INSTR(s.name, ' deviceId=') > 0
+            THEN SUBSTR(s.name, INSTR(s.name, ' deviceId=') + LENGTH(' deviceId=')) END AS device_args
+        FROM (SELECT DISTINCT upid FROM swap_intervals) r
+        JOIN thread t ON t.upid = r.upid AND t.is_main_thread = 1
+        JOIN thread_track tt USING (utid)
+        JOIN slice s ON s.track_id = tt.id
+        WHERE s.name GLOB 'dispatchInputEvent MotionEvent ACTION_*'
+      ),
+      touch_actions AS (
+        SELECT *,
+          SUBSTR(action_args, 1, INSTR(action_args || ' ', ' ') - 1) AS action,
+          SUBSTR(device_args, 1, INSTR(device_args || ' ', ' ') - 1) AS device_id
+        FROM touch_markers
+      ),
+      -- Pair receiver-side edges from one UI track and device. An omitted
+      -- device id is its own stream; unpaired edges never establish contacts.
+      touch_edges AS (
+        SELECT upid, ts, action,
+          LEAD(ts) OVER w AS next_ts, LEAD(action) OVER w AS next_action
+        FROM touch_actions
+        WHERE action IN ('ACTION_DOWN', 'ACTION_UP', 'ACTION_CANCEL')
+        WINDOW w AS (PARTITION BY track_id, device_id ORDER BY ts, id)
+      ),
+      contacts AS (
+        SELECT DISTINCT upid, ts AS down_ts, next_ts AS release_ts
+        FROM touch_edges
+        WHERE action = 'ACTION_DOWN' AND ts < next_ts
+          AND next_action IN ('ACTION_UP', 'ACTION_CANCEL')
+      ),
+      contact_totals AS (
+        SELECT upid, COUNT(*) AS complete_contacts FROM contacts GROUP BY upid
+      ),
+      swap_gaps AS (
+        SELECT sw.*, v.vsync_period_ns * 1.5 AS gap_budget_ns,
+          (SELECT MAX(MIN(c.release_ts, sw.end_ts) - MAX(c.down_ts, sw.start_ts))
+           FROM contacts c WHERE c.upid = sw.upid AND c.down_ts < sw.end_ts AND c.release_ts > sw.start_ts
+          ) AS touch_overlap_ns,
+          (SELECT MAX(c.release_ts) FROM contacts c WHERE c.upid = sw.upid AND c.release_ts <= sw.start_ts) AS prior_release_ts,
+          (SELECT MIN(c.down_ts) FROM contacts c WHERE c.upid = sw.upid AND c.down_ts >= sw.start_ts) AS next_down_ts
+        FROM swap_intervals sw CROSS JOIN vsync_config v
+        WHERE sw.end_ts - sw.start_ts > v.vsync_period_ns * 1.5
+      ),
+      classified AS (
+        SELECT g.*, CASE
+          WHEN g.touch_overlap_ns > g.gap_budget_ns AND EXISTS (
+            SELECT 1 FROM contacts c WHERE c.upid = g.upid AND c.down_ts <= g.start_ts
+              AND MIN(c.release_ts, g.end_ts) - g.start_ts > g.gap_budget_ns
+          ) THEN 'over_budget_during_touch'
+          WHEN g.prior_release_ts IS NOT NULL AND g.next_down_ts IS NOT NULL
+            AND NOT EXISTS (
+              SELECT 1 FROM contacts c WHERE c.upid = g.upid
+                AND c.down_ts <= g.start_ts AND c.release_ts > g.start_ts
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM touch_edges e WHERE e.upid = g.upid
+                AND e.ts > g.prior_release_ts AND e.ts < g.next_down_ts
+            ) AND (g.end_ts <= g.next_down_ts OR EXISTS (
+              SELECT 1 FROM contacts c WHERE c.upid = g.upid AND c.down_ts = g.next_down_ts
+                AND g.end_ts <= c.release_ts
+            )) THEN 'between_contacts_or_next_touch_onset'
+          ELSE 'touch_timing_unresolved'
+        END AS gap_class
+        FROM swap_gaps g
+      ),
+      gap_classes AS (
+        SELECT g.upid, g.process_name, g.utid, MAX(g.swap_count) AS swap_count,
+          COALESCE(c.complete_contacts, 0) AS complete_contacts, g.gap_budget_ns,
+          g.gap_class, COUNT(*) AS gaps, MAX(g.end_ts - g.start_ts) AS max_gap_ns,
+          MAX(g.touch_overlap_ns) AS max_touch_overlap_ns
+        FROM classified g LEFT JOIN contact_totals c USING (upid)
+        GROUP BY g.upid, g.process_name, g.utid, g.gap_budget_ns, g.gap_class
+      )
+      -- Repeat the per-raster totals in the first-row artifact preview.
+      SELECT *,
+        SUM(CASE WHEN gap_class = 'over_budget_during_touch' THEN gaps ELSE 0 END) OVER raster AS touch_over_budget_gaps,
+        SUM(CASE WHEN gap_class = 'between_contacts_or_next_touch_onset' THEN gaps ELSE 0 END) OVER raster AS between_contact_gaps,
+        SUM(CASE WHEN gap_class = 'touch_timing_unresolved' THEN gaps ELSE 0 END) OVER raster AS unresolved_touch_gaps,
+        MAX(CASE WHEN gap_class = 'over_budget_during_touch' THEN max_touch_overlap_ns END) OVER raster AS longest_touch_gap_ns,
+        MAX(CASE WHEN gap_class = 'touch_timing_unresolved' THEN max_gap_ns END) OVER raster AS longest_unresolved_gap_ns
+      FROM gap_classes
+      WINDOW raster AS (PARTITION BY upid, utid)
+      ORDER BY upid, utid, gap_class
+    save_as: flutter_swap_touch_gaps
 
   # ==========================================================================
   # L1: Input Pipeline 数据源与延迟概览
@@ -1656,6 +1837,10 @@ steps:
           label: "MOVE事件"
           type: number
           format: compact
+        - name: move_event_source
+          label: "MOVE事件来源"
+          label_i18n: {en: "MOVE event source"}
+          type: string
         - name: frame_matched_events
           unit: events
           label: "关联帧事件"
@@ -1676,28 +1861,55 @@ steps:
       - fragments/android_input_delivery_roles.sql
       - fragments/android_input_scoped_deliveries.sql
     sql: |
-      SELECT
-        -- frame_matched_events: exact association only (see fragments/android_input_events_normalized.sql); speculative_only = frames matched only speculatively.
-        CASE
-          WHEN COUNT(*) = 0 THEN 'unavailable'
-          WHEN COUNT(exact_frame_id) > 0 THEN 'available'
-          WHEN COUNT(frame_id) > 0 THEN 'speculative_only'
-          ELSE 'no_frame_match'
-        END as input_data_status,
-        COUNT(DISTINCT physical_event_key) as total_input_events,
-        COUNT(DISTINCT CASE WHEN event_action = 'MOVE' THEN physical_event_key END) as move_events,
-        COUNT(DISTINCT CASE WHEN exact_frame_id IS NOT NULL THEN physical_event_key END) as frame_matched_events,
-        COALESCE(
-          NULLIF(COUNT(DISTINCT CASE WHEN monitor_observation = 0 THEN upid END), 0),
-          COUNT(DISTINCT upid)) as target_processes
-      FROM android_input_scoped_deliveries
-      WHERE analyzed_for_upid
-        AND (${__process_scope.upid} IS NULL OR upid = ${__process_scope.upid})
-        AND (
-          ${__process_scope.upid} IS NOT NULL OR '${package}' = ''
-          OR process_name = '${package}'
-          OR process_name GLOB '${package}:*'
-        )
+      WITH native_counts AS (
+        SELECT
+          -- frame_matched_events: exact association only (see fragments/android_input_events_normalized.sql); speculative_only = frames matched only speculatively.
+          CASE
+            WHEN COUNT(*) = 0 THEN 'unavailable'
+            WHEN COUNT(exact_frame_id) > 0 THEN 'available'
+            WHEN COUNT(frame_id) > 0 THEN 'speculative_only'
+            ELSE 'no_frame_match'
+          END as input_data_status,
+          COUNT(DISTINCT physical_event_key) as total_input_events,
+          COUNT(event_action) AS action_rows,
+          COUNT(DISTINCT CASE WHEN event_action = 'MOVE' THEN physical_event_key END) as move_events,
+          COUNT(DISTINCT CASE WHEN exact_frame_id IS NOT NULL THEN physical_event_key END) as frame_matched_events,
+          COALESCE(
+            NULLIF(COUNT(DISTINCT CASE WHEN monitor_observation = 0 THEN upid END), 0),
+            COUNT(DISTINCT upid)) as target_processes
+        FROM android_input_scoped_deliveries
+        WHERE analyzed_for_upid
+          AND (${__process_scope.upid} IS NULL OR upid = ${__process_scope.upid})
+          AND (
+            ${__process_scope.upid} IS NOT NULL OR '${package}' = ''
+            OR process_name = '${package}'
+            OR process_name GLOB '${package}:*'
+          )
+      ),
+      atrace_moves AS (
+        -- Receiver-side markers supply an action count only. They cannot
+        -- establish a join to a dispatcher event or a rendered frame.
+        SELECT COUNT(DISTINCT s.id) AS move_events
+        FROM native_counts n
+        CROSS JOIN process p
+        JOIN thread t ON t.upid = p.upid AND t.is_main_thread = 1
+        JOIN thread_track tt USING (utid)
+        JOIN slice s ON s.track_id = tt.id
+        WHERE n.action_rows = 0 AND n.total_input_events > 0
+          AND (${__process_scope.upid} IS NULL OR p.upid = ${__process_scope.upid})
+          AND (${__process_scope.upid} IS NOT NULL OR '${package}' = ''
+            OR p.name = '${package}' OR p.name GLOB '${package}:*')
+          AND (${start_ts} IS NULL OR s.ts >= ${start_ts})
+          AND (${end_ts} IS NULL OR s.ts < ${end_ts})
+          AND (s.name = 'dispatchInputEvent MotionEvent ACTION_MOVE'
+            OR s.name GLOB 'dispatchInputEvent MotionEvent ACTION_MOVE *')
+      )
+      SELECT n.input_data_status, n.total_input_events,
+        CASE WHEN n.action_rows > 0 THEN n.move_events ELSE a.move_events END AS move_events,
+        CASE WHEN n.action_rows > 0 THEN 'android_input_events'
+          WHEN a.move_events > 0 THEN 'atrace_main_thread' ELSE 'unavailable' END AS move_event_source,
+        n.frame_matched_events, n.target_processes
+      FROM native_counts n CROSS JOIN atrace_moves a
     save_as: input_data
 
   - id: input_latency_summary
@@ -1788,38 +2000,12 @@ steps:
       context_fields:
         global_context: [frame_budget_ms]
     sql_fragments:
+      - fragments/vsync_config.sql
       - fragments/android_input_events_normalized.sql
       - fragments/android_input_delivery_roles.sql
       - fragments/android_input_scoped_deliveries.sql
     sql: |
       WITH
-      vsync_intervals AS (
-        SELECT c.ts - LAG(c.ts) OVER (ORDER BY c.ts) as interval_ns
-        FROM counter c
-        JOIN counter_track t ON c.track_id = t.id
-        WHERE t.name = 'VSYNC-sf'
-          AND (${start_ts} IS NULL OR c.ts >= ${start_ts})
-          AND (${end_ts} IS NULL OR c.ts < ${end_ts})
-      ),
-      timing_config AS (
-        SELECT CASE
-          WHEN raw_ns BETWEEN 5500000 AND 6500000 THEN 6060606
-          WHEN raw_ns BETWEEN 6500001 AND 7500000 THEN 6944444
-          WHEN raw_ns BETWEEN 7500001 AND 9500000 THEN 8333333
-          WHEN raw_ns BETWEEN 9500001 AND 12500000 THEN 11111111
-          WHEN raw_ns BETWEEN 12500001 AND 20000000 THEN 16666667
-          WHEN raw_ns BETWEEN 20000001 AND 35000000 THEN 33333333
-          ELSE raw_ns
-        END AS vsync_period_ns
-        FROM (
-          SELECT CAST(COALESCE(
-            (SELECT PERCENTILE(interval_ns, 50)
-             FROM vsync_intervals
-             WHERE interval_ns > 5500000 AND interval_ns < 50000000),
-            16666667
-          ) AS INTEGER) AS raw_ns
-        )
-      ),
       scoped_events AS (
         SELECT *
         FROM android_input_scoped_deliveries
@@ -1878,15 +2064,15 @@ steps:
         ROUND(AVG(exact_end_to_end_latency_dur) / 1e6, 2) as avg_e2e_ms,
         ROUND(MAX(exact_end_to_end_latency_dur) / 1e6, 2) as max_e2e_ms,
         COUNT(DISTINCT CASE
-          WHEN handling_latency_dur > (SELECT vsync_period_ns FROM timing_config) * ${input_handling_budget_ratio|0.5}
+          WHEN handling_latency_dur > (SELECT vsync_period_ns FROM vsync_config) * ${input_handling_budget_ratio|0.5}
           THEN physical_event_key END) as slow_handling_events,
         (SELECT COUNT(*) FROM frame_backlog WHERE event_count >= ${input_event_backlog_threshold|3}) as input_backlog_frames,
         COUNT(DISTINCT CASE WHEN frame_association = 'speculative' THEN physical_event_key END) as speculative_frame_matches,
-        ROUND((SELECT vsync_period_ns FROM timing_config) / 1e6, 2) as frame_budget_ms,
+        ROUND((SELECT vsync_period_ns FROM vsync_config) / 1e6, 2) as frame_budget_ms,
         CASE
           WHEN COUNT(*) = 0 THEN '无 input 事件'
-          WHEN SUM(CASE WHEN handling_latency_dur > (SELECT vsync_period_ns FROM timing_config) * ${input_handling_budget_ratio|0.5} THEN 1 ELSE 0 END) = 0 THEN '正常'
-          WHEN MAX(handling_latency_dur) > (SELECT vsync_period_ns FROM timing_config) * 2 THEN '严重'
+          WHEN SUM(CASE WHEN handling_latency_dur > (SELECT vsync_period_ns FROM vsync_config) * ${input_handling_budget_ratio|0.5} THEN 1 ELSE 0 END) = 0 THEN '正常'
+          WHEN MAX(handling_latency_dur) > (SELECT vsync_period_ns FROM vsync_config) * 2 THEN '严重'
           ELSE '需关注'
         END as input_latency_rating
       FROM target_events
@@ -2027,11 +2213,15 @@ steps:
           format: compact
         - name: real_jank_count
           unit: frames
-          label: "实际掉帧"
+          label: "Skill 混合掉帧帧数"
+          label_i18n: {en: "Skill hybrid jank frame count"}
+          semantics: "Frame-status hybrid count for this tag, not the count of measured over-budget presentation gaps."
           type: number
           format: compact
         - name: false_positive
-          label: "假阳性"
+          label: "混合口径未计入的标签帧"
+          label_i18n: {en: "Tagged frames excluded by the hybrid rule"}
+          semantics: "Frames with a non-None tag that the hybrid rule does not count. The exclusion alone does not establish on-time presentation."
           type: number
         # FrameTimeline dur runs from the app frame's start to its present:
         # latency, neither a cost nor a present interval.
@@ -2058,7 +2248,7 @@ steps:
           hidden: true
         - name: frame_timeline_to_buffer_tx_ratio
           unit: ratio
-          label: "FrameTimeline/BufferTX 帧数比"
+          label: "FrameTimeline事件/BufferTX接收更新比（启发式）"
           type: number
           hidden: true
         - name: evidence_scope
@@ -2066,40 +2256,13 @@ steps:
           type: string
           hidden: true
     sql_fragments:
+      - fragments/vsync_config.sql
       - fragments/effective_target_processes.sql
     process_scope:
       role: target
       binding: effective_target_processes
     sql: |
       WITH
-      vsync_intervals AS (
-        SELECT
-          c.ts - LAG(c.ts) OVER (ORDER BY c.ts) as interval_ns
-        FROM counter c
-        JOIN counter_track t ON c.track_id = t.id
-        WHERE t.name = 'VSYNC-sf'
-          AND (${start_ts} IS NULL OR c.ts >= ${start_ts})
-          AND (${end_ts} IS NULL OR c.ts < ${end_ts})
-      ),
-      vsync_config AS (
-        SELECT CASE
-          WHEN raw_ns BETWEEN 5500000 AND 6500000 THEN 6060606
-          WHEN raw_ns BETWEEN 6500001 AND 7500000 THEN 6944444
-          WHEN raw_ns BETWEEN 7500001 AND 9500000 THEN 8333333
-          WHEN raw_ns BETWEEN 9500001 AND 12500000 THEN 11111111
-          WHEN raw_ns BETWEEN 12500001 AND 20000000 THEN 16666667
-          WHEN raw_ns BETWEEN 20000001 AND 35000000 THEN 33333333
-          ELSE raw_ns
-        END AS vsync_period_ns
-        FROM (
-          SELECT CAST(COALESCE(
-            (SELECT PERCENTILE(interval_ns, 50)
-             FROM vsync_intervals
-             WHERE interval_ns > 5500000 AND interval_ns < 50000000),
-            16666667
-          ) AS INTEGER) AS raw_ns
-        )
-      ),
       app_frames AS (
         SELECT
           CASE
@@ -2196,9 +2359,9 @@ steps:
       SELECT
         jank_type,
         COUNT(*) as count,
-        -- 实际用户感知掉帧数（present_type 为 Late/Dropped）
+        -- Skill 混合帧状态计数，呈现间隔超标在 smoothness_basis 单独测量。
         SUM(is_consumer_jank) as real_jank_count,
-        -- 假阳性数（jank_type 报告掉帧，但 present_type 未标记为 Late/Dropped）
+        -- 有 jank 标签但混合规则未计入的帧。
         SUM(CASE WHEN jank_type != 'None' AND is_consumer_jank = 0 THEN 1 ELSE 0 END) as false_positive,
         CAST(SUM(CASE WHEN dur > 0 THEN dur ELSE 0 END) AS REAL) as total_dur,
         CAST(ROUND(AVG(CASE WHEN dur > 0 THEN dur ELSE NULL END)) AS INTEGER) as avg_dur,
@@ -2284,40 +2447,13 @@ steps:
           label: "FPS"
           type: number
     sql_fragments:
+      - fragments/vsync_config.sql
       - fragments/effective_target_processes.sql
     process_scope:
       role: target
       binding: effective_target_processes
     sql: |
       WITH
-      -- 动态 VSync 周期检测用于 session 切分（限定在分析区间内）
-      vsync_intervals AS (
-        SELECT c.ts - LAG(c.ts) OVER (ORDER BY c.ts) as interval_ns
-        FROM counter c
-        JOIN counter_track t ON c.track_id = t.id
-        WHERE t.name = 'VSYNC-sf'
-          AND (${start_ts} IS NULL OR c.ts >= ${start_ts})
-          AND (${end_ts} IS NULL OR c.ts < ${end_ts})
-      ),
-      vsync_config AS (
-        SELECT CASE
-          WHEN raw_ns BETWEEN 5500000 AND 6500000 THEN 6060606
-          WHEN raw_ns BETWEEN 6500001 AND 7500000 THEN 6944444
-          WHEN raw_ns BETWEEN 7500001 AND 9500000 THEN 8333333
-          WHEN raw_ns BETWEEN 9500001 AND 12500000 THEN 11111111
-          WHEN raw_ns BETWEEN 12500001 AND 20000000 THEN 16666667
-          WHEN raw_ns BETWEEN 20000001 AND 35000000 THEN 33333333
-          ELSE raw_ns
-        END AS vsync_period_ns
-        FROM (
-          SELECT CAST(COALESCE(
-            (SELECT PERCENTILE(interval_ns, 50)
-             FROM vsync_intervals
-             WHERE interval_ns > 5500000 AND interval_ns < 50000000),
-            16666667
-          ) AS INTEGER) AS raw_ns
-        )
-      ),
       frame_gaps AS (
         SELECT
           COALESCE(a.display_frame_token, a.surface_frame_token) as frame_id,
@@ -2392,6 +2528,7 @@ steps:
     save_as: session_stats
     condition: "scroll_sessions.data?.length > 0"
     sql_fragments:
+      - fragments/vsync_config.sql
       - fragments/system_cpu_frequency_spans.sql
       - fragments/system_sched_spans.sql
       - fragments/system_thread_state_spans.sql
@@ -2403,34 +2540,6 @@ steps:
         global_context: [cpu_freq_json]
     sql: |
       WITH
-      -- 1. VSync config (同 scroll_sessions)
-      vsync_intervals AS (
-        SELECT c.ts - LAG(c.ts) OVER (ORDER BY c.ts) as interval_ns
-        FROM counter c
-        JOIN counter_track t ON c.track_id = t.id
-        WHERE t.name = 'VSYNC-sf'
-          AND (${start_ts} IS NULL OR c.ts >= ${start_ts})
-          AND (${end_ts} IS NULL OR c.ts < ${end_ts})
-      ),
-      vsync_config AS (
-        SELECT CASE
-          WHEN raw_ns BETWEEN 5500000 AND 6500000 THEN 6060606
-          WHEN raw_ns BETWEEN 6500001 AND 7500000 THEN 6944444
-          WHEN raw_ns BETWEEN 7500001 AND 9500000 THEN 8333333
-          WHEN raw_ns BETWEEN 9500001 AND 12500000 THEN 11111111
-          WHEN raw_ns BETWEEN 12500001 AND 20000000 THEN 16666667
-          WHEN raw_ns BETWEEN 20000001 AND 35000000 THEN 33333333
-          ELSE raw_ns
-        END AS vsync_period_ns
-        FROM (
-          SELECT CAST(COALESCE(
-            (SELECT PERCENTILE(interval_ns, 50)
-             FROM vsync_intervals
-             WHERE interval_ns > 5500000 AND interval_ns < 50000000),
-            16666667
-          ) AS INTEGER) AS raw_ns
-        )
-      ),
       -- 2. Session boundaries (同 scroll_sessions)
       frame_gaps AS (
         SELECT
@@ -2468,9 +2577,10 @@ steps:
           SUM(new_session) OVER (PARTITION BY upid ORDER BY ts) as session_id
         FROM session_markers
       ),
-      session_bounds AS (
+      session_bounds AS MATERIALIZED (
         SELECT
           upid, session_id, process_name,
+          CAST(upid AS TEXT) || ':' || CAST(session_id AS TEXT) AS window_id,
           MIN(ts) as start_ts,
           MAX(ts + dur) as end_ts
         FROM sessions_raw
@@ -2479,23 +2589,23 @@ steps:
           AND (MAX(ts + dur) - MIN(ts)) > 200000000
       ),
       system_windows AS (
-        SELECT CAST(upid AS TEXT)||':'||CAST(session_id AS TEXT) AS window_id,start_ts AS window_start_ts,end_ts AS window_end_ts
+        SELECT window_id,start_ts AS window_start_ts,end_ts AS window_end_ts
         FROM session_bounds
       ),
       system_target_threads AS (
-        SELECT w.window_id,sb.upid,t.utid,CASE WHEN t.tid=p.pid THEN 'MainThread' ELSE t.name END AS role
-        FROM system_windows w JOIN session_bounds sb ON w.window_id=CAST(sb.upid AS TEXT)||':'||CAST(sb.session_id AS TEXT)
+        SELECT sb.window_id,sb.upid,t.utid,CASE WHEN t.tid=p.pid THEN 'MainThread' ELSE t.name END AS role
+        FROM session_bounds sb
         JOIN effective_target_processes p ON p.upid=sb.upid JOIN thread t ON t.upid=sb.upid
         WHERE t.tid=p.pid OR t.name IN ('RenderThread','GPU completion','hwuiTask0','hwuiTask1')
       ),
-      thread_detail AS (
+      thread_detail AS MATERIALIZED (
         SELECT sb.session_id,sb.process_name,s.upid,s.utid,s.role AS thread_name,s.state,
           COALESCE(ct.core_type,'unknown') AS core_type,s.dur_ns AS dur
-        FROM system_thread_state_spans s JOIN session_bounds sb ON s.window_id=CAST(sb.upid AS TEXT)||':'||CAST(sb.session_id AS TEXT)
+        FROM system_thread_state_spans s JOIN session_bounds sb ON s.window_id=sb.window_id
         LEFT JOIN system_cpu_topology ct ON ct.ucpu=s.ucpu
       ),
       -- 4. 四象限聚合 (MainThread + RenderThread)
-      quadrant_agg AS (
+      quadrant_agg AS MATERIALIZED (
         SELECT
           session_id, process_name, upid, utid,
           thread_name as thread,
@@ -2519,7 +2629,7 @@ steps:
         GROUP BY session_id, process_name, upid, utid, thread_name, core_type
         HAVING SUM(CASE WHEN state = 'Running' THEN dur ELSE 0 END) > 0
       ),
-      core_aff_with_pct AS (
+      core_aff_with_pct AS MATERIALIZED (
         SELECT ca.*,
           ROUND(100.0 * ca.run_dur_ns / NULLIF(
             SUM(ca.run_dur_ns) OVER (PARTITION BY ca.session_id, ca.upid, ca.utid), 0
@@ -2527,13 +2637,13 @@ steps:
         FROM core_aff_raw ca
       ),
       -- 6. CPU 频率聚合 (一次 counter 扫描)
-      cpu_freq_agg AS (
+      cpu_freq_agg AS MATERIALIZED (
         SELECT sb.session_id,sb.process_name,sb.upid,COALESCE(ct.core_type,'unknown') AS core_type,
           COUNT(DISTINCT f.ucpu) AS num_cores,
           ROUND(SUM(f.freq_khz*1.0*f.dur_ns)/NULLIF(SUM(f.dur_ns),0)/1000,0) AS avg_freq_mhz,
           ROUND(MAX(f.freq_khz)/1000,0) AS max_freq_mhz,ROUND(MIN(f.freq_khz)/1000,0) AS min_freq_mhz,
           SUM(f.dur_ns) AS frequency_covered_ns
-        FROM system_cpu_frequency_spans f JOIN session_bounds sb ON f.window_id=CAST(sb.upid AS TEXT)||':'||CAST(sb.session_id AS TEXT)
+        FROM system_cpu_frequency_spans f JOIN session_bounds sb ON f.window_id=sb.window_id
         LEFT JOIN system_cpu_topology ct ON ct.ucpu=f.ucpu
         GROUP BY sb.session_id,sb.process_name,sb.upid,ct.core_type
       )
@@ -2606,12 +2716,12 @@ steps:
           format: compact
         - name: janky_count
           unit: frames
-          label: "感知掉帧"
+          label: "Skill 感知掉帧（混合信号）"
           type: number
           format: compact
         - name: jank_rate
           unit: "%"
-          label: "感知掉帧率"
+          label: "Skill 感知掉帧率（混合信号）"
           type: percentage
           format: percentage
         - name: app_janky_count
@@ -2633,40 +2743,13 @@ steps:
           type: string
           format: truncate
     sql_fragments:
+      - fragments/vsync_config.sql
       - fragments/effective_target_processes.sql
     process_scope:
       role: target
       binding: effective_target_processes
     sql: |
       WITH
-      -- 动态 VSync 周期检测（限定在分析区间内，仅用于 session 切分）
-      vsync_intervals_for_session AS (
-        SELECT c.ts - LAG(c.ts) OVER (ORDER BY c.ts) as interval_ns
-        FROM counter c
-        JOIN counter_track t ON c.track_id = t.id
-        WHERE t.name = 'VSYNC-sf'
-          AND (${start_ts} IS NULL OR c.ts >= ${start_ts})
-          AND (${end_ts} IS NULL OR c.ts < ${end_ts})
-      ),
-      vsync_config_for_session AS (
-        SELECT CASE
-          WHEN raw_ns BETWEEN 5500000 AND 6500000 THEN 6060606
-          WHEN raw_ns BETWEEN 6500001 AND 7500000 THEN 6944444
-          WHEN raw_ns BETWEEN 7500001 AND 9500000 THEN 8333333
-          WHEN raw_ns BETWEEN 9500001 AND 12500000 THEN 11111111
-          WHEN raw_ns BETWEEN 12500001 AND 20000000 THEN 16666667
-          WHEN raw_ns BETWEEN 20000001 AND 35000000 THEN 33333333
-          ELSE raw_ns
-        END AS vsync_period_ns
-        FROM (
-          SELECT CAST(COALESCE(
-            (SELECT PERCENTILE(interval_ns, 50)
-             FROM vsync_intervals_for_session
-             WHERE interval_ns > 5500000 AND interval_ns < 50000000),
-            16666667
-          ) AS INTEGER) AS raw_ns
-        )
-      ),
       frame_gaps AS (
         SELECT
           COALESCE(a.display_frame_token, a.surface_frame_token) as display_frame_token,
@@ -2710,7 +2793,7 @@ steps:
       ),
       session_markers AS (
         SELECT *,
-          CASE WHEN time_gap_ns IS NULL OR time_gap_ns > (SELECT vsync_period_ns * 6 FROM vsync_config_for_session) THEN 1 ELSE 0 END as new_session
+          CASE WHEN time_gap_ns IS NULL OR time_gap_ns > (SELECT vsync_period_ns * 6 FROM vsync_config) THEN 1 ELSE 0 END as new_session
         FROM frame_gaps
       ),
       sessions_raw AS (
@@ -2740,8 +2823,8 @@ steps:
               AND (sr.jank_responsibility != 'BUFFER_STUFFING' OR android_is_missed_frame_type(sr.jank_type)) THEN 1
             WHEN sr.jank_responsibility = 'BUFFER_STUFFING'
               AND sr.prev_present_ts IS NOT NULL
-              AND sr.present_ts - sr.prev_present_ts > (SELECT vsync_period_ns FROM vsync_config_for_session) * 1.5
-              AND sr.present_ts - sr.prev_present_ts <= (SELECT vsync_period_ns FROM vsync_config_for_session) * 6 THEN 1
+              AND sr.present_ts - sr.prev_present_ts > (SELECT vsync_period_ns FROM vsync_config) * 1.5
+              AND sr.present_ts - sr.prev_present_ts <= (SELECT vsync_period_ns FROM vsync_config) * 6 THEN 1
             ELSE 0 END) as consumer_jank_count,
           SUM(CASE WHEN sr.present_type IN ('Late Present', 'Dropped Frame')
             AND sr.jank_responsibility = 'APP' THEN 1 ELSE 0 END) as app_jank_count,
@@ -2752,17 +2835,17 @@ steps:
               (sr.present_type IN ('Late Present', 'Dropped Frame')
                 AND (sr.jank_responsibility != 'BUFFER_STUFFING' OR android_is_missed_frame_type(sr.jank_type)))
               OR (sr.jank_responsibility = 'BUFFER_STUFFING' AND sr.prev_present_ts IS NOT NULL
-                  AND sr.present_ts - sr.prev_present_ts > (SELECT vsync_period_ns FROM vsync_config_for_session) * 1.5
-                  AND sr.present_ts - sr.prev_present_ts <= (SELECT vsync_period_ns FROM vsync_config_for_session) * 6)
+                  AND sr.present_ts - sr.prev_present_ts > (SELECT vsync_period_ns FROM vsync_config) * 1.5
+                  AND sr.present_ts - sr.prev_present_ts <= (SELECT vsync_period_ns FROM vsync_config) * 6)
             ) AND sr.prev_present_ts IS NOT NULL
-              AND sr.present_ts - sr.prev_present_ts > (SELECT vsync_period_ns FROM vsync_config_for_session) * 1.5
-            THEN MAX(CAST(ROUND((sr.present_ts - sr.prev_present_ts) * 1.0 / (SELECT vsync_period_ns FROM vsync_config_for_session) - 1, 0) AS INTEGER), 0)
+              AND sr.present_ts - sr.prev_present_ts > (SELECT vsync_period_ns FROM vsync_config) * 1.5
+            THEN MAX(CAST(ROUND((sr.present_ts - sr.prev_present_ts) * 1.0 / (SELECT vsync_period_ns FROM vsync_config) - 1, 0) AS INTEGER), 0)
             ELSE 0 END) as max_vsync_missed,
           GROUP_CONCAT(DISTINCT CASE
             WHEN (sr.present_type IN ('Late Present', 'Dropped Frame')
               AND (sr.jank_responsibility != 'BUFFER_STUFFING' OR android_is_missed_frame_type(sr.jank_type)))
               OR (sr.jank_responsibility = 'BUFFER_STUFFING' AND sr.prev_present_ts IS NOT NULL
-                  AND sr.present_ts - sr.prev_present_ts > (SELECT vsync_period_ns FROM vsync_config_for_session) * 1.5)
+                  AND sr.present_ts - sr.prev_present_ts > (SELECT vsync_period_ns FROM vsync_config) * 1.5)
             THEN COALESCE(sr.jank_type, 'None') END) as jank_types
         FROM sessions_raw sr
         GROUP BY sr.session_id
@@ -2796,6 +2879,7 @@ steps:
     type: atomic
     name: "获取真正掉帧帧"
     sql_fragments:
+      - fragments/vsync_config.sql
       - fragments/effective_target_processes.sql
       - fragments/root_cause_sample_cap.sql
     synthesize:
@@ -2811,34 +2895,6 @@ steps:
       binding: effective_target_processes
     sql: |
       WITH
-      -- VSync 周期（限定在分析区间内，避免 VRR 省电时段干扰）
-      vsync_intervals AS (
-        SELECT c.ts - LAG(c.ts) OVER (ORDER BY c.ts) as interval_ns
-        FROM counter c
-        JOIN counter_track t ON c.track_id = t.id
-        WHERE t.name = 'VSYNC-sf'
-          AND (${start_ts} IS NULL OR c.ts >= ${start_ts})
-          AND (${end_ts} IS NULL OR c.ts < ${end_ts})
-      ),
-      timing_config AS (
-        SELECT CASE
-          WHEN raw_ns BETWEEN 5500000 AND 6500000 THEN 6060606
-          WHEN raw_ns BETWEEN 6500001 AND 7500000 THEN 6944444
-          WHEN raw_ns BETWEEN 7500001 AND 9500000 THEN 8333333
-          WHEN raw_ns BETWEEN 9500001 AND 12500000 THEN 11111111
-          WHEN raw_ns BETWEEN 12500001 AND 20000000 THEN 16666667
-          WHEN raw_ns BETWEEN 20000001 AND 35000000 THEN 33333333
-          ELSE raw_ns
-        END AS vsync_period_ns
-        FROM (
-          SELECT CAST(COALESCE(
-            (SELECT PERCENTILE(interval_ns, 50)
-             FROM vsync_intervals
-             WHERE interval_ns > 5500000 AND interval_ns < 50000000),
-            16666667
-          ) AS INTEGER) AS raw_ns
-        )
-      ),
       -- Per-layer 帧序列：按 layer_name 分组，计算 token gap + 时间 gap
       layer_frames AS (
         SELECT
@@ -2899,7 +2955,7 @@ steps:
       session_markers AS (
         SELECT
           *,
-          CASE WHEN time_gap_ns IS NULL OR time_gap_ns > (SELECT vsync_period_ns * 6 FROM timing_config) THEN 1 ELSE 0 END as new_session
+          CASE WHEN time_gap_ns IS NULL OR time_gap_ns > (SELECT vsync_period_ns * 6 FROM vsync_config) THEN 1 ELSE 0 END as new_session
         FROM layer_frames
       ),
       sessions_map AS (
@@ -2938,7 +2994,7 @@ steps:
           -- 隐形掉帧标记
           CASE WHEN sm.jank_type = 'None' OR sm.jank_type IS NULL THEN 1 ELSE 0 END as is_hidden_jank
         FROM sessions_map sm
-        CROSS JOIN timing_config tc
+        CROSS JOIN vsync_config tc
         WHERE (
           -- 非 BS：present_type 为权威信号
           (sm.present_type IN ('Late Present', 'Dropped Frame')
@@ -2969,7 +3025,7 @@ steps:
             ORDER BY prev.dur DESC
           ) AS guilt_rank
         FROM jank_frames jf
-        CROSS JOIN timing_config tc
+        CROSS JOIN vsync_config tc
         JOIN sessions_map prev
           ON prev.layer_name = jf.layer_name
           AND prev.session_id = jf.session_id
@@ -3213,10 +3269,9 @@ steps:
     optional: true
     sql_fragments:
       - fragments/android_input_events_normalized.sql
-      - fragments/system_cpu_frequency_spans.sql
+      - fragments/scrolling_frame_system_spans.sql
       - fragments/system_sched_spans.sql
       - fragments/system_cpu_big_freq_coverage.sql
-      - fragments/system_thread_state_spans.sql
       - fragments/effective_target_processes.sql
       - fragments/vsync_config.sql
       - fragments/root_cause_sample_cap.sql
@@ -3301,7 +3356,7 @@ steps:
           hidden: true
         - name: frame_timeline_to_buffer_tx_ratio
           unit: ratio
-          label: "FrameTimeline/BufferTX 帧数比"
+          label: "FrameTimeline事件/BufferTX接收更新比（启发式）"
           type: number
           hidden: true
         - name: evidence_scope
@@ -3861,7 +3916,7 @@ steps:
       ),
       -- BATCH_ROOT_CAUSE_SCOPE_CTES_END
       -- 截断后重新编号（与 get_app_jank_frames 的 frame_index 完全对齐）
-      jank_frame_list AS (
+      jank_frame_list AS MATERIALIZED (
         SELECT
           frame_key, display_frame_token, surface_frame_token, timeline_frame_id, frame_start, frame_end, frame_dur, jank_type, upid, session_id,
           pid, process_name, layer_name, dur_ms, jank_responsibility, vsync_missed, present_interval_ms,
@@ -3876,7 +3931,7 @@ steps:
       -- Main thread:   t.tid = p.pid (standard Android) OR t.name GLOB '*.ui' (Flutter)
       -- RenderThread:  t.name = 'RenderThread' (standard Android) OR t.name GLOB '*.raster' (Flutter)
       -- Aligned with the jank_frame_detail.skill.yaml proven approach.
-      per_frame_thread_roles AS (
+      per_frame_thread_roles AS MATERIALIZED (
         SELECT
           fl.frame_key,
           fl.frame_start,
@@ -3912,11 +3967,9 @@ steps:
           ptr.utid as slice_utid,
           ROW_NUMBER() OVER (PARTITION BY fl.frame_key ORDER BY s.dur DESC) as rn
         FROM jank_frame_list fl
-        JOIN per_frame_thread_roles ptr ON ptr.frame_key = fl.frame_key AND ptr.role = 'main'
-        JOIN thread_track tt ON tt.utid = ptr.utid
-        JOIN slice s ON s.track_id = tt.id
-          AND s.ts >= fl.frame_start - 5000000
-          AND s.ts < fl.frame_end
+        CROSS JOIN slice s ON s.ts >= fl.frame_start - 5000000 AND s.ts < fl.frame_end
+        CROSS JOIN thread_track tt ON tt.id = s.track_id
+        JOIN per_frame_thread_roles ptr ON ptr.frame_key = fl.frame_key AND ptr.role = 'main' AND ptr.utid = tt.utid
           AND s.dur >= 1000000
           AND s.name NOT GLOB '*resynced*'
       ),
@@ -3943,7 +3996,7 @@ steps:
         UNION ALL
         SELECT frame_key,'render',NULL,frame_start,frame_end FROM jank_frame_list
       ),
-      frame_system_states AS (
+      frame_system_states AS MATERIALIZED (
         SELECT s.*,COALESCE(ct.core_type,'unknown') AS core_type
         FROM system_thread_state_spans s LEFT JOIN system_cpu_topology ct ON ct.ucpu=s.ucpu
       ),
@@ -4063,6 +4116,7 @@ steps:
         GROUP BY ts_top.frame_key, ts_top.frame_start
       ),
       -- ========== 9.5. Per-frame: GPU fence 等待检测 ==========
+      -- Drive the slice scan from the indexed frame timestamp range before joining thread identity.
       gpu_fence_per_frame AS (
         SELECT
           fl.frame_key,
@@ -4072,9 +4126,9 @@ steps:
           SUM(CASE WHEN s.name GLOB '*Fence*' OR s.name GLOB '*fence*' OR s.name GLOB '*eglSwapBuffers*' OR s.name GLOB '*dequeueBuffer*'
                THEN s.dur ELSE 0 END) as total_fence_dur_ns
         FROM jank_frame_list fl
-        JOIN slice s ON s.ts >= fl.frame_start AND s.ts < fl.frame_end
-        JOIN thread_track tk ON s.track_id = tk.id
-        JOIN thread t ON tk.utid = t.utid
+        CROSS JOIN slice s ON s.ts >= fl.frame_start AND s.ts < fl.frame_end
+        CROSS JOIN thread_track tk ON s.track_id = tk.id
+        CROSS JOIN thread t ON tk.utid = t.utid
         WHERE t.upid = fl.upid  -- same process only (no thread name filter needed)
         GROUP BY fl.frame_key, fl.frame_start
       ),
@@ -4086,9 +4140,9 @@ steps:
           COUNT(*) as shader_count,
           SUM(s.dur) as total_shader_dur_ns
         FROM jank_frame_list fl
-        JOIN slice s ON s.ts >= fl.frame_start AND s.ts < fl.frame_end
-        JOIN thread_track tk ON s.track_id = tk.id
-        JOIN thread t ON tk.utid = t.utid
+        CROSS JOIN slice s ON s.ts >= fl.frame_start AND s.ts < fl.frame_end
+        CROSS JOIN thread_track tk ON s.track_id = tk.id
+        CROSS JOIN thread t ON tk.utid = t.utid
         WHERE t.upid = fl.upid  -- same process only (no thread name filter needed)
           AND (s.name GLOB '*shader*' OR s.name GLOB '*Shader*' OR s.name GLOB '*compile*' OR s.name GLOB '*Compile*')
         GROUP BY fl.frame_key, fl.frame_start
@@ -4182,11 +4236,9 @@ steps:
             printf('%d', MIN(s.ts)) as ts_str,
             ROW_NUMBER() OVER (PARTITION BY fl.frame_key ORDER BY SUM(s.dur) DESC) as rn
           FROM jank_frame_list fl
-          JOIN per_frame_thread_roles ptr ON ptr.frame_key = fl.frame_key AND ptr.role = 'main'
-          JOIN thread_track tt ON tt.utid = ptr.utid
-          JOIN slice s ON s.track_id = tt.id
-            AND s.ts >= fl.frame_start - 5000000
-            AND s.ts < fl.frame_end
+          CROSS JOIN slice s ON s.ts >= fl.frame_start - 5000000 AND s.ts < fl.frame_end
+          CROSS JOIN thread_track tt ON tt.id = s.track_id
+          JOIN per_frame_thread_roles ptr ON ptr.frame_key = fl.frame_key AND ptr.role = 'main' AND ptr.utid = tt.utid
             AND s.dur >= 500000
             AND s.name NOT GLOB '*resynced*'
           GROUP BY fl.frame_key, fl.frame_start, s.name
@@ -4216,11 +4268,9 @@ steps:
             printf('%d', MIN(s.ts)) as ts_str,
             ROW_NUMBER() OVER (PARTITION BY fl.frame_key ORDER BY SUM(s.dur) DESC) as rn
           FROM jank_frame_list fl
-          JOIN per_frame_thread_roles ptr ON ptr.frame_key = fl.frame_key AND ptr.role = 'render'
-          JOIN thread_track tt ON tt.utid = ptr.utid
-          JOIN slice s ON s.track_id = tt.id
-            AND s.ts >= fl.frame_start - 5000000
-            AND s.ts < fl.frame_end
+          CROSS JOIN slice s ON s.ts >= fl.frame_start - 5000000 AND s.ts < fl.frame_end
+          CROSS JOIN thread_track tt ON tt.id = s.track_id
+          JOIN per_frame_thread_roles ptr ON ptr.frame_key = fl.frame_key AND ptr.role = 'render' AND ptr.utid = tt.utid
             AND s.dur >= 500000
           GROUP BY fl.frame_key, fl.frame_start, s.name
           HAVING dur_ms > 0.5
@@ -4348,22 +4398,28 @@ steps:
       -- Q4b(S/I) 只是可中断睡眠观察值；同步 slice 先裁剪到帧窗口并做区间并集，
       -- 避免 syncAndDrawFrame/postAndWait 等父子 slice 被重复计时。
       -- BATCH_RENDER_SYNC_CTES_BEGIN
+      batch_sync_slices AS MATERIALIZED (
+        SELECT s.name,s.ts,s.dur,t.utid
+        FROM slice s JOIN thread_track t ON t.id=s.track_id
+        WHERE s.dur>0 AND (s.name GLOB '*postAndWait*' OR s.name GLOB '*syncAndDrawFrame*'
+          OR s.name GLOB '*syncFrameState*' OR s.name GLOB '*DrawFrame*')
+          AND t.utid IN (SELECT utid FROM per_frame_thread_roles)
+      ),
       per_frame_render_sync_intervals AS (
         SELECT
           fl.frame_key,
           fl.frame_start,
-          MAX(s.ts, fl.frame_start) as sync_start,
-          MIN(s.ts + s.dur, fl.frame_end) as sync_end
+          MAX(sync_slice.ts, fl.frame_start) as sync_start,
+          MIN(sync_slice.ts + sync_slice.dur, fl.frame_end) as sync_end
         FROM jank_frame_list fl
         JOIN per_frame_thread_roles ptr ON ptr.frame_key = fl.frame_key AND ptr.role = 'main'
-        JOIN thread_track tt ON tt.utid = ptr.utid
-        JOIN slice s ON s.track_id = tt.id
-          AND s.ts < fl.frame_end
-          AND s.ts + s.dur > fl.frame_start
+        JOIN batch_sync_slices sync_slice ON sync_slice.utid = ptr.utid
+          AND sync_slice.ts < fl.frame_end
+          AND sync_slice.ts + sync_slice.dur > fl.frame_start
           AND (
-            s.name GLOB '*postAndWait*'
-            OR s.name GLOB '*syncAndDrawFrame*'
-            OR s.name GLOB '*syncFrameState*'
+            sync_slice.name GLOB '*postAndWait*'
+            OR sync_slice.name GLOB '*syncAndDrawFrame*'
+            OR sync_slice.name GLOB '*syncFrameState*'
           )
       ),
       per_frame_render_sync_ordered AS (
@@ -4416,17 +4472,16 @@ steps:
           fl.frame_key,
           fl.frame_start,
           ROUND(COALESCE(MAX(
-            MAX(MIN(s.ts + s.dur, fl.frame_end) - MAX(s.ts, fl.frame_start), 0)
+            MAX(MIN(sync_slice.ts + sync_slice.dur, fl.frame_end) - MAX(sync_slice.ts, fl.frame_start), 0)
           ), 0) / 1e6, 2) as render_sync_rt_work_ms
         FROM jank_frame_list fl
         JOIN per_frame_thread_roles ptr ON ptr.frame_key = fl.frame_key AND ptr.role = 'render'
-        JOIN thread_track tt ON tt.utid = ptr.utid
-        JOIN slice s ON s.track_id = tt.id
-          AND s.ts < fl.frame_end
-          AND s.ts + s.dur > fl.frame_start
+        JOIN batch_sync_slices sync_slice ON sync_slice.utid = ptr.utid
+          AND sync_slice.ts < fl.frame_end
+          AND sync_slice.ts + sync_slice.dur > fl.frame_start
           AND (
-            s.name GLOB '*syncFrameState*'
-            OR s.name GLOB '*DrawFrame*'
+            sync_slice.name GLOB '*syncFrameState*'
+            OR sync_slice.name GLOB '*DrawFrame*'
           )
         GROUP BY fl.frame_key, fl.frame_start
       ),
@@ -5263,9 +5318,9 @@ steps:
     condition: "frame_timeline.data[0]?.has_frame_timeline === 1 && (perf_summary?.data?.[0]?.total_frames || 0) > 0"
 
   # ==========================================================================
-  # Root Cause Classification - Aggregate analysis for final conclusion
+  # Root Cause Classification - Observations to validate on the frame critical path
   # ==========================================================================
-  # 综合所有分析数据，给出最终的根因分类和结论
+  # 有正向证据时给出关联观测，否则报告已查帧数与证据缺口。
   # 输出: problem_category, problem_component, confidence, evidence
   - id: root_cause_classification
     type: atomic
@@ -5282,11 +5337,11 @@ steps:
           label: 置信度
           format: "{{value}}%"
       insights:
-        - template: "根因分类：{{problem_category}} - {{problem_component}}"
+        - template: "{{root_cause_summary}}"
     display:
       level: summary
       layer: overview
-      title: "🎯 分析结论"
+      title: "掉帧相关观测"
       columns:
         - name: problem_category
           label: "问题类别"
@@ -5305,7 +5360,7 @@ steps:
           label: "优化建议"
           type: string
     sql_fragments:
-      - fragments/system_sched_spans.sql
+      - fragments/vsync_config.sql
       - fragments/system_thread_state_spans.sql
       - fragments/effective_target_processes.sql
     process_scope:
@@ -5313,37 +5368,13 @@ steps:
       binding: effective_target_processes
     sql: |
       WITH
-      -- 双信号混合掉帧检测（与 performance_summary/get_app_jank_frames 保持同口径）
-      vsync_intervals AS (
-        SELECT c.ts - LAG(c.ts) OVER (ORDER BY c.ts) as interval_ns
-        FROM counter c
-        JOIN counter_track t ON c.track_id = t.id
-        WHERE t.name = 'VSYNC-sf'
-          AND (${start_ts} IS NULL OR c.ts >= ${start_ts})
-          AND (${end_ts} IS NULL OR c.ts < ${end_ts})
-      ),
-      vsync_config AS (
-        SELECT CASE
-          WHEN raw_ns BETWEEN 5500000 AND 6500000 THEN 6060606
-          WHEN raw_ns BETWEEN 6500001 AND 7500000 THEN 6944444
-          WHEN raw_ns BETWEEN 7500001 AND 9500000 THEN 8333333
-          WHEN raw_ns BETWEEN 9500001 AND 12500000 THEN 11111111
-          WHEN raw_ns BETWEEN 12500001 AND 20000000 THEN 16666667
-          WHEN raw_ns BETWEEN 20000001 AND 35000000 THEN 33333333
-          ELSE raw_ns
-        END AS vsync_period_ns
-        FROM (
-          SELECT CAST(COALESCE(
-            (SELECT PERCENTILE(interval_ns, 50)
-             FROM vsync_intervals
-             WHERE interval_ns > 5500000 AND interval_ns < 50000000),
-            16666667
-          ) AS INTEGER) AS raw_ns
-        )
-      ),
       -- 掉帧检测：双信号混合策略
       frame_jank_data AS (
         SELECT
+          CASE WHEN a.display_frame_token IS NOT NULL
+            THEN 'display:' || CAST(a.display_frame_token AS TEXT)
+            ELSE 'surface:' || COALESCE(a.layer_name, '') || ':' || CAST(a.surface_frame_token AS TEXT)
+          END AS frame_key,
           a.ts as frame_start,
           a.ts + CASE WHEN a.dur > 0 THEN a.dur ELSE 0 END as frame_end,
           a.upid,
@@ -5384,25 +5415,6 @@ steps:
           AND (${end_ts} IS NULL OR a.ts < ${end_ts})
           AND COALESCE(a.display_frame_token, a.surface_frame_token) IS NOT NULL
       ),
-      token_gap_jank AS (
-        SELECT
-          -- 感知掉帧总数：双信号混合检测
-          SUM(CASE
-            WHEN present_type IN ('Late Present', 'Dropped Frame')
-              AND (jank_responsibility != 'BUFFER_STUFFING' OR android_is_missed_frame_type(jank_type)) THEN 1
-            WHEN jank_responsibility = 'BUFFER_STUFFING'
-              AND prev_present_ts IS NOT NULL
-              AND present_ts - prev_present_ts > (SELECT vsync_period_ns FROM vsync_config) * 1.5
-              AND present_ts - prev_present_ts <= (SELECT vsync_period_ns FROM vsync_config) * 6
-              AND (time_gap_ns IS NULL OR time_gap_ns <= (SELECT vsync_period_ns FROM vsync_config) * 6) THEN 1
-            ELSE 0 END) as total_jank_count,
-          -- App 侧掉帧（BS 帧的 jank_type 不可能是 Self Jank/App Deadline Missed/App Resynced Jitter）
-          SUM(CASE WHEN present_type IN ('Late Present', 'Dropped Frame')
-            AND jank_responsibility = 'APP' THEN 1 ELSE 0 END) as app_jank_count,
-          SUM(CASE WHEN present_type IN ('Late Present', 'Dropped Frame')
-            AND jank_responsibility = 'SF' THEN 1 ELSE 0 END) as sf_jank_count
-        FROM frame_jank_data
-      ),
       jank_frame_windows AS (
         SELECT
           frame_start,
@@ -5423,100 +5435,49 @@ steps:
             )
           )
       ),
-      app_frames AS (
+      input_frame_windows AS (
         SELECT
-          COUNT(*) as total_frames,
-          SUM(CASE WHEN jank_type != 'None' THEN 1 ELSE 0 END) as app_reported_jank,
-          AVG(CASE WHEN dur > 0 THEN dur ELSE NULL END) / 1e6 as avg_dur_ms,
-          MAX(CASE WHEN dur > 0 THEN dur ELSE NULL END) / 1e6 as max_dur_ms
-        FROM actual_frame_timeline_slice a
-        JOIN effective_target_processes p ON a.upid = p.upid
-        WHERE (
-          ${__process_scope.upid} IS NOT NULL OR '${package}' = ''
-          OR p.name = '${package}'
-          OR p.name GLOB '${package}:*'
-        )
-          AND p.name NOT LIKE '/system/%'
-          -- With no target package the clause above accepts any process, and
-          -- the system UI is the one most likely to be drawing while the target
-          -- app draws nothing. Its frames are punctual, so they read back as
-          -- flawless scrolling for an app that produced no frames at all: one
-          -- device reported 31fps SystemUI frames as "优秀", another rated a
-          -- 5-frame notification-shade window. Anyone analysing the system UI
-          -- deliberately names it, or selects it by UPID, and keeps these rows.
-          AND (${__process_scope.upid} IS NOT NULL OR '${package}' != '' OR p.name NOT LIKE 'com.android.systemui%')
-          AND (${start_ts} IS NULL OR a.ts >= ${start_ts})
-          AND (${end_ts} IS NULL OR a.ts < ${end_ts})
-          AND COALESCE(a.display_frame_token, a.surface_frame_token) IS NOT NULL
+          frame_key, frame_start, frame_end,
+          upid,
+          pid,
+          process_name
+        FROM frame_jank_data
+        WHERE jank_responsibility IN ('APP', 'HIDDEN')
+          AND present_type IN ('Late Present', 'Dropped Frame')
+          AND (time_gap_ns IS NULL OR time_gap_ns <= (SELECT vsync_period_ns FROM vsync_config) * 6)
       ),
       jank_stats AS (
-        SELECT
-          (SELECT total_frames FROM app_frames) as total_frames,
-          (SELECT app_reported_jank FROM app_frames) as app_reported_jank,
-          COALESCE((SELECT app_jank_count FROM token_gap_jank), 0) as app_jank,
-          COALESCE((SELECT sf_jank_count FROM token_gap_jank), 0) as sf_jank,
-          COALESCE((SELECT sf_jank_count FROM token_gap_jank), 0) as buffer_jank,
-          (SELECT avg_dur_ms FROM app_frames) as avg_dur_ms,
-          (SELECT max_dur_ms FROM app_frames) as max_dur_ms,
-          ROUND((SELECT vsync_period_ns FROM vsync_config) / 1e6, 2) as frame_budget_ms
+        SELECT COUNT(*) AS total_frames,
+          COUNT(CASE WHEN present_type IN ('Late Present', 'Dropped Frame') AND jank_responsibility = 'APP' THEN 1 END) AS app_jank,
+          COUNT(CASE WHEN present_type IN ('Late Present', 'Dropped Frame') AND jank_responsibility = 'SF' THEN 1 END) AS sf_jank
+        FROM frame_jank_data
       ),
       system_windows AS (
         SELECT 0 AS window_id, COALESCE(${start_ts}, (SELECT start_ts FROM trace_bounds)) AS window_start_ts,
           COALESCE(${end_ts}, (SELECT end_ts FROM trace_bounds)) AS window_end_ts
-      ),system_target_threads AS (
-        SELECT w.window_id,p.upid,t.utid,CASE WHEN t.tid = p.pid THEN 'MainThread' ELSE t.name END AS role
-        FROM system_windows w CROSS JOIN effective_target_processes p JOIN thread t ON t.upid=p.upid
-        WHERE (${__process_scope.upid} IS NOT NULL OR '${package}' = '' OR p.name = '${package}' OR p.name GLOB '${package}:*') AND p.name NOT LIKE '/system/%' AND (${__process_scope.upid} IS NOT NULL OR '${package}' != '' OR p.name NOT LIKE 'com.android.systemui%') AND (t.tid=p.pid OR t.name='RenderThread')
-      ),scene_states AS (
-        SELECT s.*,COALESCE(ct.core_type,'unknown') AS core_type,
-          COALESCE(ct.topology_source,'cpu_identity_unavailable') AS topology_source
-        FROM system_thread_state_spans s LEFT JOIN system_cpu_topology ct ON ct.ucpu=s.ucpu
       ),
-      main_thread_analysis AS (
-        SELECT
-          SUM(CASE WHEN state='Running' AND core_type IN ('prime','big','medium') THEN dur_ns ELSE 0 END) AS q1_big_core_ns,
-          SUM(CASE WHEN state='Running' AND core_type='little' THEN dur_ns ELSE 0 END) AS q2_small_core_ns,
-          SUM(CASE WHEN state IN ('R','R+') THEN dur_ns ELSE 0 END) AS q3_runnable_ns,
-          SUM(CASE WHEN state IN ('S','I','D','DK') THEN dur_ns ELSE 0 END) AS q4_sleep_ns,
-          SUM(dur_ns) AS total_dur_ns
-        FROM scene_states WHERE role='MainThread'
+      system_target_threads AS (
+        SELECT 0 AS window_id, f.upid, t.utid, 'main' AS role
+        FROM (SELECT DISTINCT upid, pid FROM frame_jank_data) f
+        JOIN thread t ON t.upid = f.upid AND t.tid = f.pid
       ),
-      render_thread_analysis AS (
-        SELECT
-          SUM(CASE WHEN state='Running' AND core_type IN ('prime','big','medium') THEN dur_ns ELSE 0 END) AS q1_big_core_ns,
-          SUM(CASE WHEN state='Running' AND core_type='little' THEN dur_ns ELSE 0 END) AS q2_small_core_ns,
-          SUM(CASE WHEN state IN ('R','R+') THEN dur_ns ELSE 0 END) AS q3_runnable_ns,
-          SUM(CASE WHEN state IN ('S','I','D','DK') THEN dur_ns ELSE 0 END) AS q4_sleep_ns,
-          SUM(dur_ns) AS total_dur_ns
-        FROM scene_states WHERE role='RenderThread'
-      ),
-      -- 计算主线程各象限百分比
       main_pct AS (
-        SELECT
-          ROUND(100.0 * q1_big_core_ns / NULLIF(total_dur_ns, 0), 1) as q1_pct,
-          ROUND(100.0 * q2_small_core_ns / NULLIF(total_dur_ns, 0), 1) as q2_pct,
-          ROUND(100.0 * q3_runnable_ns / NULLIF(total_dur_ns, 0), 1) as q3_pct,
-          ROUND(100.0 * q4_sleep_ns / NULLIF(total_dur_ns, 0), 1) as q4_pct
-        FROM main_thread_analysis
-      ),
-      -- 计算 RenderThread 各象限百分比
-      render_pct AS (
-        SELECT
-          ROUND(100.0 * q1_big_core_ns / NULLIF(total_dur_ns, 0), 1) as q1_pct,
-          ROUND(100.0 * q2_small_core_ns / NULLIF(total_dur_ns, 0), 1) as q2_pct,
-          ROUND(100.0 * q3_runnable_ns / NULLIF(total_dur_ns, 0), 1) as q3_pct,
-          ROUND(100.0 * q4_sleep_ns / NULLIF(total_dur_ns, 0), 1) as q4_pct
-        FROM render_thread_analysis
+        -- Missing state spans do not inflate the fraction of the window
+        -- with observed runnable time.
+        SELECT ROUND(100.0 * SUM(CASE WHEN state IN ('R','R+') THEN dur_ns ELSE 0 END)
+          / NULLIF(MAX(window_end_ts - window_start_ts), 0), 1) AS q3_pct
+        FROM system_thread_state_spans
+        HAVING COUNT(DISTINCT utid) = 1
+          AND SUM(dur_ns) <= MAX(window_end_ts - window_start_ts)
       ),
       -- Input 阶段 slice 统计（用于 enable_frame_details 结论面）。
       -- 仅统计 App/HIDDEN 掉帧帧窗口内、主线程上的 input slice，避免把无关长 slice
       -- 误归因为最终根因。
       input_stage_overlaps AS (
         SELECT
-          jfw.frame_start,
-          s.name,
+          jfw.upid, jfw.frame_key,
           MAX(MIN(s.ts + s.dur, jfw.frame_end) - MAX(s.ts, jfw.frame_start), 0) as overlap_ns
-        FROM jank_frame_windows jfw
+        FROM input_frame_windows jfw
         JOIN thread t ON t.upid = jfw.upid
           AND (t.tid = jfw.pid OR t.name GLOB '[0-9]*.ui')
         JOIN thread_track tt ON tt.utid = t.utid
@@ -5534,141 +5495,60 @@ steps:
           OR s.name GLOB '*RecyclerView*Prefetch*'
       ),
       input_stage_stats AS (
-        SELECT
-          COUNT(*) as total_input_slices,
-          SUM(CASE
-            WHEN overlap_ns > (SELECT vsync_period_ns FROM vsync_config) * ${input_handling_budget_ratio|0.5}
-            THEN 1 ELSE 0 END) as slow_input_slices,
-          MAX(overlap_ns) / 1e6 as max_input_slice_ms,
-          AVG(overlap_ns) / 1e6 as avg_input_slice_ms
-        FROM input_stage_overlaps
-        WHERE overlap_ns > 0
-      ),
-      -- Binder 调用统计
-      binder_stats AS (
-        SELECT
-          COUNT(*) as total_calls,
-          SUM(client_dur) / 1e6 as total_dur_ms,
-          MAX(client_dur) / 1e6 as max_dur_ms,
-          AVG(client_dur) / 1e6 as avg_dur_ms
-        FROM android_binder_txns
-        WHERE (${__process_scope.upid} IS NULL OR client_upid = ${__process_scope.upid})
-          AND (
-          ${__process_scope.upid} IS NOT NULL OR '${package}' = ''
-          OR client_process = '${package}'
-          OR client_process GLOB '${package}:*'
+        SELECT COUNT(*) AS input_frames FROM (
+          SELECT upid, frame_key FROM input_stage_overlaps
+          WHERE overlap_ns > (SELECT vsync_period_ns FROM vsync_config) * ${input_handling_budget_ratio|0.5}
+          GROUP BY upid, frame_key
         )
-          AND (${start_ts} IS NULL OR client_ts >= ${start_ts})
-          AND (${end_ts} IS NULL OR client_ts < ${end_ts})
       ),
-      -- 综合分析
+      binder_overlap AS (
+        SELECT MAX(MIN(bt.client_ts + bt.client_dur, jfw.frame_end) - MAX(bt.client_ts, jfw.frame_start))
+          / 1e6 AS max_overlap_ms
+        FROM jank_frame_windows jfw
+        JOIN system_target_threads t ON t.upid = jfw.upid
+        JOIN android_binder_txns bt ON bt.client_utid = t.utid AND bt.is_sync = 1
+          AND bt.client_ts < jfw.frame_end AND bt.client_ts + bt.client_dur > jfw.frame_start
+        WHERE jfw.frame_end > jfw.frame_start
+      ),
       analysis AS (
-        SELECT
-          (SELECT total_frames FROM jank_stats) as total_frames,
-          (SELECT app_jank FROM jank_stats) as app_jank,
-          (SELECT sf_jank FROM jank_stats) as sf_jank,
-          (SELECT buffer_jank FROM jank_stats) as buffer_jank,
-          (SELECT avg_dur_ms FROM jank_stats) as avg_dur_ms,
-          (SELECT max_dur_ms FROM jank_stats) as max_dur_ms,
-          (SELECT frame_budget_ms FROM jank_stats) as frame_budget_ms,
-          (SELECT q3_pct FROM main_pct) as main_q3_pct,
-          (SELECT q4_pct FROM main_pct) as main_q4_pct,
-          (SELECT q2_pct FROM main_pct) as main_q2_pct,
-          (SELECT q4_pct FROM render_pct) as render_q4_pct,
-          (SELECT total_dur_ms FROM binder_stats) as binder_total_ms,
-          (SELECT max_dur_ms FROM binder_stats) as binder_max_ms,
-          (SELECT total_input_slices FROM input_stage_stats) as total_input_slices,
-          (SELECT slow_input_slices FROM input_stage_stats) as slow_input_slices,
-          (SELECT max_input_slice_ms FROM input_stage_stats) as input_max_slice_ms,
-          (SELECT avg_input_slice_ms FROM input_stage_stats) as input_avg_slice_ms
+        SELECT total_frames, app_jank, sf_jank,
+          (SELECT q3_pct FROM main_pct) AS main_runnable_pct,
+          (SELECT max_overlap_ms FROM binder_overlap) AS binder_overlap_ms,
+          (SELECT input_frames FROM input_stage_stats) AS input_frames,
+          (SELECT COUNT(*) FROM (SELECT DISTINCT upid, frame_key FROM input_frame_windows)) AS affected_app_frames
+        FROM jank_stats
+      ),
+      classification AS (
+        SELECT *, CASE
+          WHEN total_frames < 10 THEN NULL
+          WHEN sf_jank > app_jank * 2 THEN 'SURFACE_FLINGER'
+          WHEN binder_overlap_ms > 5 THEN 'BINDER'
+          WHEN input_frames * 2 > affected_app_frames THEN 'INPUT_HANDLING'
+          WHEN main_runnable_pct > 15 AND EXISTS (SELECT 1 FROM jank_frame_windows WHERE frame_end > frame_start)
+            THEN 'CPU_SCHEDULING'
+        END AS problem_component
+        FROM analysis
+        WHERE total_frames > 0
       )
       SELECT
-        -- 问题分类: APP / SYSTEM / MIXED
         CASE
-          WHEN (SELECT sf_jank FROM analysis) > (SELECT app_jank FROM analysis) * 2 THEN 'SYSTEM'
-          WHEN (SELECT app_jank FROM analysis) > (SELECT sf_jank FROM analysis) * 2 THEN 'APP'
-          WHEN (SELECT main_q3_pct FROM analysis) > 15 THEN 'SYSTEM'
-          WHEN (SELECT main_q4_pct FROM analysis) > 30 AND (SELECT binder_max_ms FROM analysis) > 5 THEN 'MIXED'
-          WHEN (SELECT slow_input_slices FROM analysis) > 0 THEN 'APP'
-          WHEN (SELECT app_jank FROM analysis) > 0 THEN 'APP'
+          WHEN problem_component = 'BINDER' THEN 'MIXED'
+          WHEN problem_component = 'INPUT_HANDLING' THEN 'APP'
+          WHEN problem_component IS NOT NULL THEN 'SYSTEM'
           ELSE 'UNKNOWN'
-        END as problem_category,
-        -- 问题组件
-        -- 注意：MAIN_THREAD_BLOCKING (休眠/阻塞) 与 MAIN_THREAD (耗时操作) 是互斥的
-        -- Q4 > 30% 表示主线程大部分时间在等待，问题是"阻塞"
-        -- 只有 Q4 <= 30% 且 avg_dur 超过当前 VSync 预算，才判定为"主线程耗时操作"
-        CASE
-          WHEN (SELECT sf_jank FROM analysis) > (SELECT app_jank FROM analysis) * 2 THEN 'SURFACE_FLINGER'
-          WHEN (SELECT main_q3_pct FROM analysis) > 15 THEN 'CPU_SCHEDULING'
-          WHEN (SELECT main_q4_pct FROM analysis) > 30 AND (SELECT binder_max_ms FROM analysis) > 5 THEN 'BINDER'
-          WHEN (SELECT main_q4_pct FROM analysis) > 30 THEN 'MAIN_THREAD_BLOCKING'
-          WHEN (SELECT slow_input_slices FROM analysis) > 0 THEN 'INPUT_HANDLING'
-          WHEN (SELECT render_q4_pct FROM analysis) > 50 THEN 'RENDER_THREAD'
-          WHEN (SELECT main_q2_pct FROM analysis) > 50 THEN 'CPU_AFFINITY'
-          WHEN (SELECT avg_dur_ms FROM analysis) > COALESCE((SELECT frame_budget_ms FROM analysis), 8.33)
-               AND COALESCE((SELECT main_q4_pct FROM analysis), 0) <= 30 THEN 'MAIN_THREAD'
-          ELSE 'UNKNOWN'
-        END as problem_component,
-        -- 置信度 (0-1)
-        CASE
-          WHEN (SELECT total_frames FROM analysis) < 10 THEN 0.3
-          WHEN (SELECT sf_jank FROM analysis) > (SELECT app_jank FROM analysis) * 2 THEN 0.9
-          WHEN (SELECT app_jank FROM analysis) > (SELECT sf_jank FROM analysis) * 2 THEN 0.85
-          WHEN (SELECT main_q3_pct FROM analysis) > 20 THEN 0.8
-          WHEN (SELECT main_q4_pct FROM analysis) > 40 THEN 0.8
-          WHEN (SELECT slow_input_slices FROM analysis) > 0 THEN 0.8
-          ELSE 0.6
-        END as confidence,
-        -- 根因总结
-        CASE
-          WHEN (SELECT sf_jank FROM analysis) > (SELECT app_jank FROM analysis) * 2 THEN
-            '系统级问题: SurfaceFlinger 处理异常，导致 ' || (SELECT sf_jank FROM analysis) || ' 帧掉帧'
-          WHEN (SELECT main_q3_pct FROM analysis) > 15 THEN
-            '系统级问题: CPU 调度拥堵，主线程 ' || (SELECT main_q3_pct FROM analysis) || '% 时间在等待调度'
-          WHEN (SELECT main_q4_pct FROM analysis) > 30 AND (SELECT binder_max_ms FROM analysis) > 5 THEN
-            '跨进程阻塞: Binder 调用最大耗时 ' || ROUND((SELECT binder_max_ms FROM analysis), 1) || 'ms'
-          WHEN (SELECT main_q4_pct FROM analysis) > 30 THEN
-            '主线程阻塞: ' || (SELECT main_q4_pct FROM analysis) || '% 时间在休眠/等待'
-          WHEN (SELECT slow_input_slices FROM analysis) > 0 THEN
-            '输入处理阻塞: ' || (SELECT slow_input_slices FROM analysis) || ' 个输入阶段 slice 超过帧预算阈值，最长相关 slice ' || ROUND((SELECT input_max_slice_ms FROM analysis), 1) || 'ms'
-          WHEN (SELECT render_q4_pct FROM analysis) > 50 THEN
-            'RenderThread 等待: ' || (SELECT render_q4_pct FROM analysis) || '% 时间在休眠'
-          WHEN (SELECT main_q2_pct FROM analysis) > 50 THEN
-            'CPU 亲和性问题: 主线程 ' || (SELECT main_q2_pct FROM analysis) || '% 时间运行在小核'
-          WHEN (SELECT app_jank FROM analysis) > 0 THEN
-            '应用级问题: ' || (SELECT app_jank FROM analysis) || ' 帧因应用原因掉帧，平均帧耗时 ' || ROUND((SELECT avg_dur_ms FROM analysis), 1) || 'ms'
-          ELSE
-            '分析数据不足，建议查看详细帧数据'
-        END as root_cause_summary,
-        -- 证据列表 (JSON 数组)
-        '[' ||
-          '"总帧数: ' || (SELECT total_frames FROM analysis) || '",' ||
-          '"App 掉帧: ' || (SELECT app_jank FROM analysis) || '",' ||
-          '"SF 掉帧: ' || (SELECT sf_jank FROM analysis) || '",' ||
-          '"主线程 Q3 (等待调度): ' || COALESCE((SELECT main_q3_pct FROM analysis), 0) || '%",' ||
-          '"主线程 Q4 (休眠阻塞): ' || COALESCE((SELECT main_q4_pct FROM analysis), 0) || '%",' ||
-          '"慢输入阶段 slice: ' || COALESCE((SELECT slow_input_slices FROM analysis), 0) || '",' ||
-          '"Binder 最大耗时: ' || COALESCE(ROUND((SELECT binder_max_ms FROM analysis), 1), 0) || 'ms"' ||
-        ']' as evidence,
-        -- 优化建议
-        CASE
-          WHEN (SELECT sf_jank FROM analysis) > (SELECT app_jank FROM analysis) * 2 THEN
-            '检查系统负载和 SurfaceFlinger 状态'
-          WHEN (SELECT main_q3_pct FROM analysis) > 15 THEN
-            '减少后台任务，考虑提高主线程优先级'
-          WHEN (SELECT main_q4_pct FROM analysis) > 30 AND (SELECT binder_max_ms FROM analysis) > 5 THEN
-            '优化 Binder 调用，考虑异步化或缓存'
-          WHEN (SELECT main_q4_pct FROM analysis) > 30 THEN
-            '检查主线程阻塞原因 (IO/锁/Binder)'
-          WHEN (SELECT slow_input_slices FROM analysis) > 0 THEN
-            '避免在 dispatchTouchEvent/onTouchEvent/onScrollChanged 中执行耗时同步逻辑，必要时拆分到后台或下一帧'
-          WHEN (SELECT render_q4_pct FROM analysis) > 50 THEN
-            '优化绘制流程，减少主线程耗时操作'
-          WHEN (SELECT main_q2_pct FROM analysis) > 50 THEN
-            '考虑使用 setThreadAffinity 或提高线程优先级'
-          ELSE
-            '查看详细帧分析，定位具体问题'
-        END as suggestion
+        END AS problem_category,
+        COALESCE(problem_component, 'UNKNOWN') AS problem_component,
+        NULL AS confidence,
+        CASE problem_component
+          WHEN 'SURFACE_FLINGER' THEN 'FrameTimeline 将 ' || sf_jank || ' 个晚呈现或丢弃帧标记为 SF 侧'
+          WHEN 'BINDER' THEN '主线程同步 Binder 与掉帧窗口重叠，最长 ' || ROUND(binder_overlap_ms, 1) || 'ms'
+          WHEN 'INPUT_HANDLING' THEN input_frames || '/' || affected_app_frames || ' 个 App 侧问题帧中有输入处理切片超过阶段预算'
+          WHEN 'CPU_SCHEDULING' THEN '窗口内观测到主线程等待调度占 ' || main_runnable_pct || '%'
+          ELSE '已检查 ' || total_frames || ' 帧，现有证据不足以归因'
+        END AS root_cause_summary,
+        json_array('总帧数: ' || total_frames, 'App 掉帧: ' || app_jank, 'SF 掉帧: ' || sf_jank) AS evidence,
+        '结合代表性问题帧确认关键路径' AS suggestion
+      FROM classification
     save_as: conclusion
     condition: "frame_timeline.data[0]?.has_frame_timeline === 1 && (perf_summary?.data?.[0]?.total_frames || 0) > 0 && enable_frame_details === true"
 
@@ -5716,7 +5596,7 @@ steps:
             THEN 'actual_frame_timeline_slice'
           WHEN '${buffer_tx_coverage.data[0].target_process_status|}' = 'not_found'
             THEN '目标包: ${package}'
-          ELSE '目标包 FrameTimeline / BufferTX 帧产出证据'
+          ELSE '目标包 FrameTimeline 帧证据'
         END as missing_table,
         CASE
           WHEN NOT EXISTS (
@@ -5726,7 +5606,7 @@ steps:
             THEN '请确保 trace 采集时启用了 Frame Timeline (需要 Android 12+ 且开启 Choreographer tracing)'
           WHEN '${buffer_tx_coverage.data[0].target_process_status|}' = 'not_found'
             THEN 'trace 未包含目标包进程；请确认包名，或在目标应用处于前台时重新采集。不能输出该目标的帧指标或任务结论'
-          ELSE '已找到 FrameTimeline 表，但目标包无可用帧行，且 BufferTX 帧产出证据不足；不能输出 FPS、掉帧率或帧根因；仍可读取实际主线程任务与状态证据'
+          ELSE '已找到 FrameTimeline 表，但目标包无可用帧行；BufferTX 仅能观测 SF 接收更新，不能恢复 FPS、掉帧率或帧根因；仍可读取实际主线程任务与状态证据'
         END as suggestion
       UNION ALL
       SELECT

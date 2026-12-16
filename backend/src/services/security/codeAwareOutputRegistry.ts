@@ -4,7 +4,6 @@
 
 import {createHash} from 'crypto';
 import {isPlainJsonObject} from '../../utils/isPlainJsonObject';
-import {FINAL_SEMANTIC_INPUT_BYTE_LIMIT} from '../finalSemanticLimits';
 
 import type {SanitizedRagResult} from '../rag/lookupResponseFilter';
 import {LLMEchoOutputStream, type CodeRef} from './llmEchoOutputFilter';
@@ -549,9 +548,6 @@ export function projectCodeAwareProtocolLiteral(sessionId: string | undefined, l
   return guard ? guard.projectProtocolLiteral(literal) : literal;
 }
 
-/** Input-role text from issued current reads or exact-bound native declarations; never arbitrary model text. */
-export const projectCodeAwareAuthorizedInputText = projectCodeAwareProtocolLiteral;
-
 /** Issues a complete text mapping after a bounded, field-aware security projection. */
 export function issueCodeAwareStructuredProjectionReceipt(input: string, text: string, replaced = false): CodeAwareTextProjectionReceipt {
   return textProjectionReceipt(input, text, replaced);
@@ -683,12 +679,6 @@ export function projectCodeAwareStructuredText<T>(
 ): {value: T; changed: boolean} {
   const {value: projected, changed} = projectStructuredText(sessionId, value, MAX_STRUCTURED_TEXT_ITEMS);
   return {value: projected, changed};
-}
-
-/** Semantic input retains its existing byte budget; ordinary output limits stay unchanged. */
-export function projectCodeAwareSemanticInputStructure<T>(sessionId: string | undefined, value: T):
-  {value: T; changed: boolean; limited: boolean} {
-  return projectStructuredText(sessionId, value, FINAL_SEMANTIC_INPUT_BYTE_LIMIT);
 }
 
 function projectStructuredText<T>(sessionId: string | undefined, value: T, maxItems: number):

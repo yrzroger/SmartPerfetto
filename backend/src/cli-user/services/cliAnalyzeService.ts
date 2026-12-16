@@ -43,8 +43,9 @@ import {
   type AnalysisRunPersistenceScope,
   type PersistedAnalysisRunStatus,
 } from '../../services/analysisRunStore';
-import {finalizeAnalysisResult, type ProvisionalAnalysisAnswer} from '../../services/finalizeAnalysisResult';
+import {finalizeAnalysisResult} from '../../services/finalizeAnalysisResult';
 import type {RuntimePerformanceReceiptV1} from '../../agentRuntime/runtimePerformance';
+import {assertRuntimeTaskWorkRemaining, createRuntimeAdmissionScope, type RuntimeAdmissionScope} from '../../agentRuntime/runtimeTaskDeadline';
 import type {RuntimeToolResultAuditReceiptV1} from '../../agentRuntime/runtimeToolResultAudit';
 import {resolveCapturedComparisonIdentity} from '../../services/comparisonAppendixService';
 import type {FinalResultQualityIssue} from '../../services/finalResultQualityGate';
@@ -60,15 +61,12 @@ import { SymbolResolver, type ResolvedSymbolCandidate } from '../../services/sym
 import { getTraceProcessorPath, TraceProcessorFactory } from '../../services/workingTraceProcessor';
 import { withConsoleLogToStderr } from '../io/stdio';
 import { installTraceProcessorPrebuilt } from './traceProcessorInstaller';
-import {
-  resolveAgentRuntimeSelection,
-  type BackendAgentRuntimeKind,
-} from '../../agentRuntime/runtimeSelection';
+import { resolveAgentRuntimeSelection } from '../../agentRuntime/runtimeSelection';
 import {
   getRuntimeDiagnosticModel,
   getRuntimeDiagnostics,
 } from '../../agentRuntime/runtimeDiagnostics';
-import { isProductionAgentRuntimeKind } from '../../agentRuntime/runtimeKinds';
+import { isProductionAgentRuntimeKind, type AgentRuntimeKind } from '../../agentRuntime/runtimeKinds';
 import {
   getSnapshotRuntimeKind,
   getSnapshotRuntimeProviderId,
@@ -118,7 +116,6 @@ import {
   projectOwnerAnalysisError,
   projectOwnerReportError,
   projectOwnerAnalysisResult,
-  projectOwnerProvisionalConclusion,
 } from '../../services/security/privateAnalysisProjection';
 import {
   analysisHasPrivateContext,
@@ -128,7 +125,6 @@ import {
 } from '../../services/security/analysisPrivateContext';
 import {withDurableLearningPermission} from '../../services/security/durableLearning';
 import {registerPrivateAnalysisQueryForEcho, sanitizeOwnerCodeAwareText} from '../../services/security/codeAwareOutputRegistry';
-import {finalReviewProgressUpdate} from '../../services/finalizationProgress';
 import {buildSkillRegistryAttribution} from '../../services/selfEvolution/skillFingerprint';
 import {getEffectiveRuntimeRegistrySnapshot} from '../../services/selfEvolution/effectiveRuntimeRegistryProvider';
 import {
@@ -174,14 +170,10 @@ function recordCliAnalysisRunState(
 }
 
 export interface RunTurnInput {
+  /** Optional total work deadline, measured from this service's run admission. */
+  taskTimeoutMs?: number;
   /** Cancels runtime execution and finalization until the turn is committed. */
   signal?: AbortSignal;
-  /**
-   * Ends only the semantic review of an answer already handed to
-   * onProvisionalAnswer: the review resolves `cancelled_by_user` and the turn
-   * still finalizes and returns for commit.
-   */
-  reviewStopSignal?: AbortSignal;
   tracePath?: string;
   traceId?: string;
   referenceTraceId?: string;
@@ -206,13 +198,6 @@ export interface RunTurnInput {
   /** Receives every StreamingUpdate from the orchestrator in real time. */
   onEvent: (update: StreamingUpdate) => void;
   /**
-   * The finished answer (owner-projected for private runs) while its semantic
-   * review still runs. Kept apart from onEvent so the ndjson event stream is
-   * unchanged; the verdict arrives with the committed turn. Only the text
-   * renderer passes it, so json/ndjson progress never reads "answer readable".
-   */
-  onProvisionalAnswer?: (answer: {conclusion: string}) => void;
-  /**
    * Fires once after `prepareSession` resolves, before `analyze()` starts
    * streaming events. Lets callers create the session folder + switch to
    * direct disk writes instead of buffering events in memory.
@@ -229,7 +214,7 @@ export interface RunTurnOutput {
   reportError?: string;
   model?: string;
   providerId?: string | null;
-  agentRuntimeKind?: BackendAgentRuntimeKind;
+  agentRuntimeKind?: AgentRuntimeKind;
   providerSnapshotHash?: string | null;
   /** Effective mode after defaults and feature-gate normalization. */
   codeAwareMode: CodeAwareMode;
@@ -333,6 +318,7 @@ async function awaitCliFinalizationOperation<T>(operation: Promise<T>, signal: A
 interface CliAnalysisRunOwner {
   runId: string;
   controller: AbortController;
+  admission?: RuntimeAdmissionScope;
   sessionId?: string;
   abortRuntime?: () => void;
 }
@@ -447,6 +433,7 @@ export class CliAnalyzeService {
 
   async runTurn(input: RunTurnInput): Promise<RunTurnOutput> {
     if (this.shuttingDown) throw new DOMException('CLI service is shutting down', 'AbortError');
+    const admittedAt = Date.now();
     const run: CliAnalysisRunOwner = {runId: randomUUID(), controller: new AbortController()};
     this.activeRuns.add(run);
     const abort = () => run.controller.abort(input.signal?.reason);
@@ -455,12 +442,21 @@ export class CliAnalyzeService {
     run.controller.signal.addEventListener('abort', abortRuntime, {once: true});
     if (input.signal?.aborted) abort();
     const release = () => {
+      run.admission?.dispose();
       input.signal?.removeEventListener('abort', abort);
       run.controller.signal.removeEventListener('abort', abortRuntime);
       this.activeRuns.delete(run);
       if (run.sessionId && this.currentSessionRuns.get(run.sessionId) === run) this.currentSessionRuns.delete(run.sessionId);
     };
     try {
+      run.admission = createRuntimeAdmissionScope({runId: run.runId, admittedAt,
+        taskTimeoutMs: input.taskTimeoutMs, ownerSignal: run.controller.signal,
+        assertCurrent: () => {
+          run.controller.signal.throwIfAborted();
+          if (!this.activeRuns.has(run) || (run.sessionId && this.currentSessionRuns.get(run.sessionId) !== run)) {
+            throw new DOMException('CLI run is no longer current', 'AbortError');
+          }
+        }});
       return await this.runOwnedTurn(input, run);
     } finally {
       release();
@@ -469,6 +465,7 @@ export class CliAnalyzeService {
 
   private async runOwnedTurn(input: RunTurnInput, run: CliAnalysisRunOwner): Promise<RunTurnOutput> {
     run.controller.signal.throwIfAborted();
+    assertRuntimeTaskWorkRemaining(run.admission?.task);
     // Resolve traceId: either passed in (we assume caller already loaded), or load now.
     let traceId = input.traceId;
     if (!traceId) {
@@ -477,6 +474,7 @@ export class CliAnalyzeService {
       }
       traceId = await this.loadTrace(input.tracePath);
       run.controller.signal.throwIfAborted();
+      assertRuntimeTaskWorkRemaining(run.admission?.task);
     }
 
     const knowledgeScope = resolveCodebaseScope();
@@ -608,12 +606,16 @@ export class CliAnalyzeService {
     // only a run that was actually opened.
     let openRunScope: AnalysisRunPersistenceScope | undefined;
     try {
+      assertRuntimeTaskWorkRemaining(run.admission?.task);
       traceProcessorLeases = await prepareAnalysisRunTraceProcessorLeases({
         service: getTraceProcessorService(), scope: resolvedScope, runId: run.runId, sessionId,
         currentTraceId: traceId, referenceTraceId: effectiveReferenceTraceId,
         signal: run.controller.signal, assertCurrent: assertActive,
         onInvalidated: error => run.controller.abort(error),
       });
+      // Keep the lease-owner signal separate from task work expiry. Preparation
+      // must settle before the existing finally releases its holders.
+      assertRuntimeTaskWorkRemaining(run.admission?.task);
       const turnOutput = await traceProcessorLeases.run(() => withRunManifestLifecycle(runManifestLifecycle, async () => {
         // Surface sessionId to the caller now, before analyze() starts emitting
         // events. Without this, callers must buffer events until runTurn resolves,
@@ -658,6 +660,7 @@ export class CliAnalyzeService {
           let runtimeOptions: AnalysisOptions = withDurableLearningPermission({
             providerId: session.providerId,
             runId: run.runId,
+            taskTimeoutMs: input.taskTimeoutMs,
             referenceTraceId: effectiveReferenceTraceId,
             analysisMode: requestedAnalysisMode,
             codeAwareMode: effectiveCodeAwareMode,
@@ -668,6 +671,7 @@ export class CliAnalyzeService {
             runManifestAttributionSink: runManifestLifecycle.builder,
             ...knowledgeScope,
           }, privateContext);
+          if (run.admission) runtimeOptions = run.admission.bind(runtimeOptions, sessionId);
           if (input.history?.length) {
             // Current source activation controls both the preview and later tool reads.
             const history = input.history.filter(turn => !turn.sourceDerived ||
@@ -683,12 +687,14 @@ export class CliAnalyzeService {
             }});
             runtimeOptions = withAnalysisHistoryReader(runtimeOptions, reader);
           }
+          assertRuntimeTaskWorkRemaining(run.admission?.task);
           result = await orchestrator.analyze(input.query, sessionId, traceId, runtimeOptions);
           context = takeFinalizationContext(result);
           orchestrator.off('update', handler);
           assertActive();
           if (context && context.runId !== run.runId) throw new Error('finalization_run_identity_mismatch');
-          const runtimeDeadlineMs = context?.deadlineMs ?? 0;
+          const runtimeDeadlineMs = Math.min(context?.deadlineMs ?? 0,
+            run.admission?.task?.facts.hardDeadlineAt ?? Number.POSITIVE_INFINITY);
           const allowMemoryPrefetch = context
             ? resolveRuntimeTurnPolicy(context.turnIntent, requestedAnalysisMode).allowMemoryPrefetch : false;
           if (allowMemoryPrefetch && Date.now() < runtimeDeadlineMs) {
@@ -714,30 +720,13 @@ export class CliAnalyzeService {
             : undefined;
           assertActive();
           contextTransferred = true;
-          const onProvisionalAnswer = input.onProvisionalAnswer;
-          const finalized = await finalizeAnalysisResult({result, context, query: input.query,
+          const finalized = await finalizeAnalysisResult({result, context, query: input.query, outputLanguage,
             owner: {runId: run.runId, signal: run.controller.signal,
               analysisContextFingerprint,
               isCurrent: () => this.currentSessionRuns.get(sessionId) === run && session.runSequence === ownedRunSequence,
               assertAuthorized: () => assertCurrentAnalysisContextAuthorization(effectiveInput, knowledgeScope, analysisContextFingerprint)},
-            dataEnvelopes: session.dataEnvelopes as DataEnvelope[], comparisonReportSection: session.comparisonReportSection,
+            dataEnvelopes: session.dataEnvelopes as DataEnvelope[],
             ...(comparisonIdentity ? {comparisonIdentity} : {}),
-            // The runtime update handler is already detached; report the review directly.
-            onProgress: event => {
-              try {
-                assertActive();
-                input.onEvent(finalReviewProgressUpdate(event, outputLanguage));
-              } catch (err) {
-                console.error('[CliAnalyzeService] onEvent handler threw:', (err as Error).message);
-              }
-            },
-            ...(input.reviewStopSignal ? {reviewStopSignal: input.reviewStopSignal} : {}),
-            // The finalizer treats a throwing observer as "not delivered".
-            ...(onProvisionalAnswer ? {onProvisionalAnswer: (answer: ProvisionalAnalysisAnswer) => {
-              assertActive();
-              onProvisionalAnswer({conclusion: projectOwnerProvisionalConclusion(privateKnowledge, sessionId,
-                answer.conclusion, outputLanguage)});
-            }} : {}),
           });
           assertActive();
           result = finalized.result;
@@ -1130,18 +1119,7 @@ async function runCliE2eFakeTurn(input: RunTurnInput, traceId: string): Promise<
         sourceUseDecision: codeAware.sourceUseDecision,
       }
     : undefined;
-  const claimSupport: NonNullable<AnalysisResult['claimSupport']> = [];
-  const claimVerificationResult: NonNullable<AnalysisResult['claimVerificationResult']> = {
-    schemaVersion: 'claim_verifier@1',
-    status: 'not_checked',
-    policy: 'record_only',
-    notCheckedReason: 'CLI E2E fake mode does not emit structured claims',
-    passed: false,
-    checkedClaimCount: 0,
-    unsupportedClaimCount: 0,
-    claimResults: [],
-    issues: [],
-  };
+  // Like a real new answer, the fake carries no declared claims and no claim verdict.
   const output: RunTurnOutput = {
     sessionId,
     traceId,
@@ -1159,8 +1137,6 @@ async function runCliE2eFakeTurn(input: RunTurnInput, traceId: string): Promise<
       conclusion: fakeConclusion,
       conclusionContract,
       sourceUseDecision: codeAware.sourceUseDecision,
-      claimSupport,
-      claimVerificationResult,
       identityResolutions: [],
       totalDurationMs,
     }),
@@ -1184,8 +1160,6 @@ async function runCliE2eFakeTurn(input: RunTurnInput, traceId: string): Promise<
         sourceUseDecision: codeAware.sourceUseDecision,
         sourceReferences: codeAware.codeReferences,
       } : {}),
-      claimSupport,
-      claimVerificationResult,
       identityResolutions: [],
       confidence: 1,
       rounds: 1,
@@ -1208,8 +1182,6 @@ async function runCliE2eFakeTurn(input: RunTurnInput, traceId: string): Promise<
       conclusion: durableResult.conclusion,
       conclusionContract: durableResult.conclusionContract,
       sourceUseDecision: durableResult.sourceUseDecision,
-      claimSupport: [],
-      claimVerificationResult: durableResult.claimVerificationResult,
       identityResolutions: [],
       totalDurationMs,
     }),
@@ -1294,8 +1266,6 @@ function buildCliE2eFakeReportHtml(input: {
   conclusion: string;
   conclusionContract?: unknown;
   sourceUseDecision?: SourceUseDecisionV1;
-  claimSupport?: AnalysisResult['claimSupport'];
-  claimVerificationResult?: AnalysisResult['claimVerificationResult'];
   identityResolutions?: AnalysisResult['identityResolutions'];
   totalDurationMs: number;
 }): string {
@@ -1323,8 +1293,6 @@ function buildCliE2eFakeReportHtml(input: {
       conclusion: input.conclusion,
       ...(input.conclusionContract ? {conclusionContract: input.conclusionContract} : {}),
       ...(sourceProvenance ? {sourceUseDecision: sourceProvenance.sourceUseDecision} : {}),
-      claimSupport: input.claimSupport,
-      claimVerificationResult: input.claimVerificationResult,
       identityResolutions: input.identityResolutions,
       confidence: 1,
       rounds: 1,

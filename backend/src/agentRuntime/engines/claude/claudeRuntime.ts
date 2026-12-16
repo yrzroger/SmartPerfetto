@@ -2,9 +2,12 @@
 // Copyright (C) 2024-2026 Gracker (Chris)
 // This file is part of SmartPerfetto. See LICENSE for details.
 
+import {withMemoryConsumption, assertMemoryConsumptionCurrent, bindMemoryResult} from '../../../services/memory/memoryGovernance';
+import {architectureForPackage, restoreArchitectureObservation} from '../../runtimeCache';
 import {resolveRuntimePerformanceRecorder} from '../../runtimePerformanceContext';
 
-import {collectSceneEvidenceForPrompt} from '../../sceneEntryEvidence';
+import {collectSceneEvidenceForPrompt, collectSelectedEvidenceForPrompt} from '../../sceneEntryEvidence';
+import {shouldCollectSelectedEvidenceFoundation} from '../../selectedEvidenceFoundation';
 import {snapshotSceneCoverageRegistry} from '../../../agent/scene/sceneCoveragePlan';
 import { EventEmitter } from 'events';
 import {randomUUID} from 'node:crypto';
@@ -13,21 +16,14 @@ import {createAnalysisTurnIntentResolver, type AnalysisTurnIntent} from '../../a
 import {resolveRunTurnPolicy, usesLightweightToolCatalog, type RuntimeTurnPolicy} from '../../runtimeTurnPolicy';
 import {conversationTraceAttachedOption, runAllowedTraces, runTraceIdentity} from '../../runtimeTraceAttachment';
 import {createRuntimeTurnCloseoutTape, resolveRuntimeTurnBudget} from '../../runtimeTurnCloseout';
-import {
-  candidateHasAnswerBody,
-  acceptNativeDeclarationCompletion,
-  buildNativeDeclarationCompletionPrompt,
-  nativeDeclarationBodyCanFitOutput,
-  requestNativeDeclarationCompletion,
-} from '../../runtimeConclusionProtocol';
+import {candidateHasAnswerBody} from '../../runtimeConclusionProtocol';
 import {createRuntimeAnalysisHistoryReader, renderAnalysisHistoryContext} from '../../analysisHistory';
 import type {RuntimeToolObserver} from '../../runtimeToolObserver';
-import {claudeEffortForPurpose, runClaudeIntentTransport} from './claudeIntentTransport';
+import {runClaudeIntentTransport} from './claudeIntentTransport';
 import {admitDeliveryCall, deliveryCallFailsOpen} from '../../../services/runtimeCallStats';
 import {
   attachFinalizationContext,
   attachRunDeliveryRecord,
-  reportReviewUsesRemainingBudget,
   sourceUseFinalizationFields,
   type RuntimeFinalizationContextInput,
 } from '../../analysisFinalizationContext';
@@ -39,6 +35,7 @@ import {SYSTEM_PROMPT_DYNAMIC_BOUNDARY, type HookCallback, type Options as Claud
 import {AnalysisContextAuthorizationChangedError} from '../../../services/resolvedAnalysisContext';
 import {claudeSdkQuery as sdkQuery} from './claudeSdkQuery';
 import {createRuntimeRunAuthorization, throwIfRunAuthorizationRevoked, type RunAuthorizationCheck} from '../../runAuthorizationFence';
+import {ensureRuntimeAdmission, assertRuntimeTaskWorkRemaining, RuntimeTaskDeadlineExceededError} from '../../runtimeTaskDeadline';
 import {
   commitEvaluationExposureSince,
   currentEvaluationInjectionContract,
@@ -59,6 +56,7 @@ import type { AnalysisResult, AnalysisOptions, IOrchestrator } from '../../../ag
 import type { ArchitectureInfo } from '../../../agent/detectors/types';
 
 import { createClaudeMcpServer, loadLearnedSqlFixPairs, MCP_NAME_PREFIX } from '../../../agentv3/claudeMcpServer';
+import {createClaudeSdkMcpServer} from './claudeSdkTools';
 import {
   buildSystemPromptParts,
 } from '../../../agentv3/claudeSystemPrompt';
@@ -91,7 +89,7 @@ import {
   type ClaudeAgentConfig,
 } from './claudeConfig';
 import type { FocusAppDetectionResult } from '../../../agentv3/focusAppDetector';
-import { formatFocusAppTargetProgress, resolveFocusAppTarget } from '../../focusAppTarget';
+import { formatFocusAppTargetProgress, isAmbiguousFocusTarget, resolveFocusAppTarget } from '../../focusAppTarget';
 import { registerFocusAppEvidence } from '../../focusAppEvidence';
 import type {SceneType} from '../../../agentv3/sceneClassifier';
 import { buildComplexityClassifierInput } from '../../../agentv3/queryComplexityContext';
@@ -130,8 +128,8 @@ import {projectToolResultForExternalSurface} from '../../../services/rag/toolRes
 import {finalizeOwnerSourceAwareAnalysisResultWithProjection} from '../../../services/codebase/sourceClaimVerifier';
 import {diagnosticLogIdentity} from '../../../utils/logger';
 import { runSnapshots } from '../../../agentv3/selfImprove/strategyFingerprint';
-import {generateCorrectionPrompt} from './claudeVerifier';
-import {assessRuntimeDraft, chooseRuntimeDraftRecovery} from '../../runtimeDraftDiagnostics';
+import {generateCorrectionPrompt} from '../../runtimeConclusionVerifier';
+import {assessRuntimeDraft} from '../../runtimeDraftDiagnostics';
 import {isRuntimeCandidateAdmitted} from '../../runtimeCandidateAdmission';
 import { getProductionEngineCapabilities } from '../../runtimeDescriptors';
 import type { EngineCapabilities } from '../../runtimeDescriptorTypes';
@@ -190,7 +188,6 @@ import {
   providerScopeFromAnalysisOptions,
   quickStopReasonFromTermination,
   resolveQuickTurnBudget,
-  setLruCacheEntry,
   toProtocolHypothesis as toRuntimeProtocolHypothesis,
 } from '../../runtimeCommon';
 import {
@@ -200,6 +197,7 @@ import {
 import type { RuntimeSelection } from '../../runtimeSelection';
 import {
   createRuntimePerformanceRun,
+  recordRuntimeModelExecutionPolicy,
   runtimeModelCallInputBytesBucket,
   runtimeOutcomeFromError,
   type RuntimePerformanceOutcome,
@@ -537,6 +535,16 @@ function sdkQueryWithRetry(
   };
 }
 
+/** Run-local resources prepared before stateful focus detection. */
+interface ClaudeSelectedFoundation {
+  skillExecutor: ReturnType<typeof createSkillExecutor>;
+  effectiveSkillRegistry: ReturnType<typeof resolveEffectiveSkillRegistryForRuntime>;
+  sceneCoverageRegistry: ReturnType<typeof snapshotSceneCoverageRegistry> | undefined;
+  artifactStore: ArtifactStore;
+  selected: Awaited<ReturnType<typeof collectSelectedEvidenceForPrompt>>;
+  canInvokeTool: () => boolean;
+}
+
 /**
  * Claude Agent SDK runtime for SmartPerfetto.
  * Claude SDK orchestrator implementation behind the shared IOrchestrator contract.
@@ -545,7 +553,7 @@ function sdkQueryWithRetry(
 export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
   private traceProcessorService: TraceProcessorService;
   private config: ClaudeAgentConfig;
-  /** Cache architecture detection results per traceId (deterministic per trace). */
+  /** Cache the last package-scoped detector observation per trace. */
   private architectureCache: Map<string, ArchitectureInfo> = new Map();
   /** Per-session artifact stores — persist across turns within a session. */
   private artifactStores: Map<string, ArtifactStore> = new Map();
@@ -582,7 +590,7 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
 
   /** Restore a cached architecture detection result (e.g., from session persistence). */
   restoreArchitectureCache(traceId: string, architecture: ArchitectureInfo): void {
-    setLruCacheEntry(this.architectureCache, traceId, architecture);
+    restoreArchitectureObservation(this.architectureCache, traceId, architecture);
   }
 
   /** Get cached architecture for a traceId (used for persistence). */
@@ -596,11 +604,26 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
     traceId: string,
     options: AnalysisOptions = {},
   ): Promise<AnalysisResult> {
+    return withMemoryConsumption(options, async () => {
+      const result = await this.analyzeWithMemory(query, sessionId, traceId, options);
+      assertMemoryConsumptionCurrent();
+      return bindMemoryResult(result);
+    });
+  }
+
+  private async analyzeWithMemory(
+    query: string,
+    sessionId: string,
+    traceId: string,
+    options: AnalysisOptions = {},
+  ): Promise<AnalysisResult> {
+    const admittedAt = Date.now();
+    const runId = options.runId ?? options.runManifestAttributionSink?.identity.runId ?? randomUUID();
     const executionLease = this.executionGuard.begin({
       runtime: CLAUDE_AGENT_RUNTIME_KIND,
       sessionId,
       referenceTraceId: options.referenceTraceId,
-      runId: options.runId,
+      runId,
     });
     const runtimePerformance = createRuntimePerformanceRun(
       options.runManifestAttributionSink,
@@ -612,7 +635,6 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
     const allFindings: Finding[][] = [];
     let conclusionText = '';
     let rounds = 0;
-    const runId = options.runId ?? options.runManifestAttributionSink?.identity.runId ?? randomUUID();
     let turnIntent: AnalysisTurnIntent | undefined;
     let attemptNumber = 0;
     let answerDraft: AnswerDraftStream | undefined;
@@ -650,7 +672,7 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
       });
     };
     let finalizationSetup: {
-      input: Omit<RuntimeFinalizationContextInput, 'deliveryContext' | 'sourceUse' | 'evidenceReadView' | 'protocolProjection'>;
+      input: Omit<RuntimeFinalizationContextInput, 'deliveryContext' | 'sourceUse' | 'evidenceReadView'>;
       ownerKey: string;
     } | undefined;
     // One run deadline for every run. Scene dispatch may extend it on progress, like the OpenAI
@@ -658,23 +680,17 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
     // runs set max = base, which leaves both reserves at zero and the deadline fixed.
     let runDeadline: ProgressAwareRunDeadline | undefined;
     let closeoutDeadlineAt: number | undefined;
-    const attachAcceptedFinalization = (result: AnalysisResult, deliveryContext: AnalysisDeliveryContext, allowSemantic: boolean,
-      protocolProjection?: RuntimeFinalizationContextInput['protocolProjection']) => {
+    const attachAcceptedFinalization = (result: AnalysisResult, deliveryContext: AnalysisDeliveryContext) => {
       if (!finalizationSetup || attemptNumber === 0 ||
           (!hasAcceptedSdkFinal() && !acceptedRawBody?.trim())) return;
       const store = this.artifactStores.get(sessionId);
       const allowedTraces = runAllowedTraces(finalizationSetup.input.traceIdentity);
-      const semanticCall = allowSemantic && result.completion?.status === 'completed' &&
-        result.outputOrigin === 'sdk_final' && result.conclusion.trim().length > 0;
-      const intent = finalizationSetup.input.turnIntent;
       attachFinalizationContext(result, {
-        ...finalizationSetup.input, deliveryContext, protocolProjection,
-        ...(runDeadline ? {deadlineMs: runDeadline.finalizationDeadlineAt(Date.now(), closeoutDeadlineAt, {
-          useRemainingBudget: reportReviewUsesRemainingBudget({semanticCall, turnIntent: intent, result})})} : {}),
+        ...finalizationSetup.input, deliveryContext,
+        ...(runDeadline ? {deadlineMs: runDeadline.finalizationDeadlineAt(Date.now(), closeoutDeadlineAt)} : {}),
         ...sourceUseFinalizationFields(sourceUse),
         evidenceReadView: store?.createEvidenceReadView({allowedTraces, ownerKey: finalizationSetup.ownerKey,
           currentRunId: finalizationSetup.input.runId}),
-        dispatchText: semanticCall ? finalizationSetup.input.dispatchText : undefined,
       });
     };
     const projectAcceptedCandidate = (rawBody: string, failed = false) => {
@@ -709,9 +725,24 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
       dispose: () => void;
       getPlan: () => AnalysisPlanV3 | null;
     } | undefined;
+    let admission: ReturnType<typeof ensureRuntimeAdmission<AnalysisOptions>> | undefined;
 
     try {
       executionLease.throwIfAborted();
+      admission = ensureRuntimeAdmission(options, {runId, sessionId, admittedAt,
+        assertCurrent: () => executionLease.throwIfAborted(), ownerSignal: executionLease.signal});
+      options = admission.options;
+      const task = admission.admission.task;
+      const budgetStartedAt = admission.admission.facts.admittedAt;
+      let workDeadlineAt = task?.facts.hardDeadlineAt ?? Infinity;
+      const workSignal = task ? AbortSignal.any([executionLease.signal, task.deadlineSignal]) : executionLease.signal;
+      const assertWorkRemaining = () => {
+        executionLease.throwIfAborted();
+        assertRuntimeTaskWorkRemaining(task);
+        if (Date.now() >= workDeadlineAt) throw new RuntimeTaskDeadlineExceededError();
+      };
+      assertWorkRemaining();
+      const observePolicy = (receipt: unknown) => recordRuntimeModelExecutionPolicy(options.runManifestAttributionSink, receipt);
       const sessionContext = sessionContextManager.getOrCreate(sessionId, traceId);
       const previousTurns = sessionContext.getAllTurns?.() || [];
       // Checked before every SDK dispatch, by the CLI's own hooks before the
@@ -722,8 +753,11 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
       // Every SDK options object this run dispatches with: classifier, main, correction, closeout and review.
       const withAuthorizationHooks = (sdkOptions: ClaudeSdkOptions | undefined): ClaudeSdkOptions =>
         ({...sdkOptions, hooks: mergeClaudeHooks(sdkOptions?.hooks, authorizationHooks)});
-      const authorizedSdk = async () => ({query: (input: Parameters<typeof sdkQuery>[0]) =>
-        sdkQuery({...input, options: withAuthorizationHooks(input.options)})});
+      const authorizedSdk = async () => ({query: (input: Parameters<typeof sdkQuery>[0]) => {
+        assertAuthorized();
+        assertWorkRemaining();
+        return sdkQuery({...input, options: withAuthorizationHooks(input.options)});
+      }});
       const analysisHistoryReader = createRuntimeAnalysisHistoryReader({
         options, sessionId, traceId,
         getTurns: () => sessionContext.getAnalysisHistory(),
@@ -734,6 +768,13 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
       const resolvedConfig = options.outputLanguage ? {...configured, outputLanguage: options.outputLanguage} : configured;
       outputLanguage = resolvedConfig.outputLanguage;
       const sdkEnv = createSdkEnv(options.providerId, providerScope);
+      const quickBudgetConfig = createQuickConfig(resolvedConfig, sdkEnv);
+      const sceneProduct = resolveSceneProductScope(options, {runId, sessionId, traceId});
+      workDeadlineAt = Math.min(workDeadlineAt, budgetStartedAt + Math.max(
+        quickBudgetConfig.quickPathPerTurnMs * quickBudgetConfig.maxTurns,
+        resolveFullRequestTimeoutMs(resolvedConfig.fullPathPerTurnMs, resolvedConfig.maxTurns, resolvedConfig.fullRequestTimeoutMs),
+        sceneProduct ? resolvedConfig.maxRunTimeoutMs : 0));
+      assertWorkRemaining();
       const intentResolver = createAnalysisTurnIntentResolver({
         productRun: {options, runId, sessionId, traceId},
         context: buildComplexityClassifierInput({
@@ -742,19 +783,20 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
           history: analysisHistoryReader.getTurns(),
           requestedMode: options.analysisMode ?? 'auto',
         }),
-        signal: executionLease.signal,
-        deadlineMs: Date.now() + resolvedConfig.classifierTimeoutMs,
+        signal: workSignal,
+        deadlineMs: Math.min(workDeadlineAt, Date.now() + resolvedConfig.classifierTimeoutMs),
+        modelCallAttribution: {model: resolvedConfig.lightModel, providerOrigin: sdkEnv.ANTHROPIC_BASE_URL},
         // Classification needs no deliberation (claudeEffortForPurpose).
         dispatch: input => runClaudeIntentTransport({
           ...input, config: resolvedConfig, sdkEnv,
           sdkBinaryOptions: getSdkBinaryOption(sdkEnv),
           loadSdk: authorizedSdk, purpose: 'classification',
+          onExecutionPolicy: observePolicy,
         }),
       });
       turnIntent = await intentResolver.resolve();
-      executionLease.throwIfAborted();
+      assertWorkRemaining();
       const turnPolicy = resolveRunTurnPolicy(turnIntent, options);
-      const quickBudgetConfig = createQuickConfig(resolvedConfig, sdkEnv);
       // A failed light-model classifier must not send the main answer back to
       // that same unavailable model. Provider identity remains pinned.
       const runtimeConfig = turnPolicy.budgetMode === 'quick' ? {
@@ -792,12 +834,14 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
       const requestBudgetMs = quickBudgetMode ? requestPerTurnMs * runtimeConfig.maxTurns
         : resolveFullRequestTimeoutMs(requestPerTurnMs, runtimeConfig.maxTurns, runtimeConfig.fullRequestTimeoutMs);
       const deadline = runDeadline = createProgressAwareRunDeadline({baseBudgetMs: requestBudgetMs, perTurnMs: requestPerTurnMs,
-        maxRunMs: resolveSceneProductScope(options, {runId, sessionId, traceId}) ? runtimeConfig.maxRunTimeoutMs : requestBudgetMs});
+        maxRunMs: sceneProduct ? runtimeConfig.maxRunTimeoutMs : requestBudgetMs,
+        now: budgetStartedAt, hardDeadlineAt: task?.facts.hardDeadlineAt});
+      workDeadlineAt = deadline.hardDeadlineAt;
+      assertWorkRemaining();
       const extensible = deadline.hardDeadlineAt > deadline.startedAt + deadline.baseBudgetMs;
       // Latest end of any model call, keeping the finalization reserve after it.
       const requestDeadline = deadline.hardDeadlineAt - deadline.finalizationReserveMs;
       const finalizationEnv = Object.freeze({...sdkEnv});
-      const finalizationModel = resolvedConfig.model;
       const finalizationBinaryOptions = Object.freeze({...getSdkBinaryOption(finalizationEnv)});
       finalizationSetup = {
         ownerKey: analysisDeliveryFingerprint({runId, sessionId,
@@ -805,26 +849,46 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
           scopes: analysisRunSpec.scopes, authorizedTools: analysisRunSpec.tools}),
         input: {
           runId, sessionId, deadlineMs: requestDeadline, turnIntent,
-          selection: analysisRunSpec.selection,
           providerQuery: {text: analysisRunSpec.query.text, analysisContextFingerprint: options.analysisContextFingerprint},
           strategyRegistry: intentResolver.strategyRegistry,
           traceIdentity: runTraceIdentity(traceId, options),
-          deliveryCall: {providerOrigin: finalizationEnv.ANTHROPIC_BASE_URL, model: finalizationModel},
-          dispatchText: async input => {
-            const directory = await fs.promises.mkdtemp(path.join(tmpdir(), 'smartperfetto-claude-review-'));
-            try {
-              return await runClaudeIntentTransport({...input,
-                config: {lightModel: finalizationModel, cwd: directory}, sdkEnv: finalizationEnv,
-                sdkBinaryOptions: finalizationBinaryOptions, loadSdk: authorizedSdk, purpose: 'review'});
-            } finally {
-              await fs.promises.rm(directory, {recursive: true, force: true});
-            }
-          },
         },
       };
+      const selectionContext = analysisRunSpec.selection.present ? analysisRunSpec.selection.context : undefined;
+      let selectedFoundation: ClaudeSelectedFoundation | undefined;
+      const selectedInput = {turnIntent, policy: turnPolicy, strategyRegistry: intentResolver.strategyRegistry,
+        selectionContext, referenceTraceId: options.referenceTraceId,
+        tracePairContext: options.tracePairContext, conversationTraceAttached: conversationTraceAttachedOption(options)};
+      if (shouldCollectSelectedEvidenceFoundation(selectedInput)) {
+        assertWorkRemaining();
+        const phase = runtimePerformance.startPhase('skill_registry');
+        try {
+          await ensureSkillRegistryInitialized();
+          assertWorkRemaining();
+          phase.end('ok');
+        } catch (error) {phase.end(runtimeOutcomeFromError(error, executionLease.signal)); throw error;}
+        const skillExecutor = createSkillExecutor(this.traceProcessorService);
+        const effectiveSkillRegistry = resolveEffectiveSkillRegistryForRuntime(skillRegistry);
+        const sceneCoverageRegistry = resolveSceneProductScope(options, {sessionId, traceId, runId: options.runId ?? ''})
+          ? snapshotSceneCoverageRegistry(effectiveSkillRegistry, intentResolver.strategyRegistry, turnIntent.sceneId) : undefined;
+        skillExecutor.registerSkills(sceneCoverageRegistry ? [...sceneCoverageRegistry.skills] : effectiveSkillRegistry.getAllSkills());
+        skillExecutor.setFragmentRegistry(sceneCoverageRegistry ? new Map(sceneCoverageRegistry.fragments) : effectiveSkillRegistry.getFragmentCache());
+        const artifactStore = resolveRuntimeEvidenceStore(options, {sessionId, traceId},
+          () => this.artifactStores.get(sessionId) ?? new ArtifactStore());
+        this.artifactStores.set(sessionId, artifactStore);
+        const canInvokeTool = () => acquisition.open && runActivity.active && !executionLease.signal.aborted &&
+          !workSignal.aborted && Date.now() < deadline.hardDeadlineAt;
+        const selected = await collectSelectedEvidenceForPrompt({...selectedInput, runId, traceId,
+          skillRegistry: effectiveSkillRegistry, skillExecutor, traceProcessorService: this.traceProcessorService,
+          artifactStore, userPackageName: options.packageName, outputLanguage: runtimeConfig.outputLanguage,
+          canInvokeTool, executionLease: {signal: AbortSignal.any([executionLease.signal, workSignal])},
+          runAuthorization: authorization, deadlineMs: deadline.hardDeadlineAt, runtimePerformance});
+        assertWorkRemaining();
+        selectedFoundation = {skillExecutor, effectiveSkillRegistry, sceneCoverageRegistry, artifactStore, selected, canInvokeTool};
+      }
       const focusResult = await detectRunFocusApps({
         traceProcessorService: this.traceProcessorService, traceId, preflight: turnPolicy.preflight,
-        selectionContext: options.selectionContext,
+        selectionContext,
         measure: async detect => {
           const phase = runtimePerformance.startPhase('focus');
           try {
@@ -837,11 +901,11 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
           }
         },
       });
-      executionLease.throwIfAborted();
+      assertWorkRemaining();
 
       const ctx = await this.prepareAnalysisContext(query, sessionId, traceId, options, {
         runId,
-        focusResult,
+        focusResult, selectedFoundation,
         sessionContext,
         previousTurns,
         sceneType,
@@ -854,11 +918,11 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
           if (event.phase === 'completed') deadline.recordProgress();
           return closeoutTape.observe(event);
         },
-        analysisHistoryReader, acquisition, runAuthorization: authorization,
+        analysisHistoryReader, acquisition, runAuthorization: authorization, assertWorkRemaining, workSignal,
         sceneDeadlineMs: deadline.hardDeadlineAt, scenePacing: deadline,
       });
       sourceUse = ctx.sourceUse;
-      executionLease.throwIfAborted();
+      assertWorkRemaining();
       const privateAnalysisContext = analysisHasPrivateContext(options);
 
       // Display-only draft: the bridge revokes it at each main-agent
@@ -960,6 +1024,7 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
         }
 
         assertAuthorized();
+        assertWorkRemaining();
         if (Date.now() >= requestDeadline) {
           acceptedTerminal = {status: 'incomplete', reason: 'timeout'};
           throw new Error('Claude request budget expired before SDK dispatch');
@@ -990,11 +1055,12 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
             emitUpdate: (update) => this.emitUpdate(update),
             outputLanguage: outputLanguage,
           runtimePerformance,
-          signal: executionLease.signal,
+          signal: workSignal,
           recordSdkStartPhase: true,
           runtimeReceiptState: sdkRuntimeReceiptState,
           onAttempt: () => {
             assertAuthorized();
+            assertWorkRemaining();
             // The previous attempt's unfinished text is not this attempt's answer.
             discardPendingAnswer();
             attemptStreamOffset = getAccumulatedAnswer().length;
@@ -1534,6 +1600,8 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
         message: now => `Analysis safety timeout after ${Math.round((now - deadline.startedAt) / 1000)}s`,
         onTimeout: onRequestTimeout,
       });
+      task?.deadlineSignal.addEventListener('abort', onRequestTimeout, {once: true});
+      if (task?.deadlineSignal.aborted) onRequestTimeout();
 
       let onAbort: (() => void) | undefined;
       const abortPromise = new Promise<never>((_, reject) => {
@@ -1564,6 +1632,7 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
       } finally {
         if (onAbort) executionLease.signal.removeEventListener('abort', onAbort);
         requestTimeout.clear();
+        task?.deadlineSignal.removeEventListener('abort', onRequestTimeout);
         providerIdleTimeout.clear();
         for (const timer of activeSubAgentTimers.values()) clearTimeout(timer);
         activeSubAgentTimers.clear();
@@ -1626,12 +1695,14 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
             assertAuthorized();
             closeoutDeadlineAt = deadline.deliveryReserveMs > 0 ? Date.now() + deadline.deliveryWindowMs() : undefined;
             const summary = await runClaudeIntentTransport({
-              prompt, systemPrompt: ctx.systemPrompt, signal: executionLease.signal,
+              prompt, systemPrompt: ctx.systemPrompt, signal: workSignal,
               deadlineMs: closeoutDeadlineAt ?? requestDeadline, outputByteLimit: 128 * 1024,
               config: {lightModel: runtimeConfig.model, cwd: directory},
+              purpose: 'continuation', onExecutionPolicy: observePolicy,
               sdkEnv: finalizationEnv, sdkBinaryOptions: finalizationBinaryOptions,
               loadSdk: async () => ({query: input => {
                 assertAuthorized();
+                assertWorkRemaining();
                 return sdkQuery({...input, options: withAuthorizationHooks({
                   ...input.options, ...(remainingBudgetUsd === undefined ? {} : {maxBudgetUsd: remainingBudgetUsd}),
                 })});
@@ -1703,46 +1774,23 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
         executionLease.throwIfAborted();
         const remainingTurns = runtimeConfig.maxTurns - observedRunTurns();
         const nativeCandidate = acceptedRawBody ?? conclusionText;
-        const declarationNeed = requestNativeDeclarationCompletion({
-          intent: turnIntent,
-          completion: projectedCandidate.deliveryContext.completion ?? {status: 'unknown'},
-          candidate: nativeCandidate,
-          remainingDeliveryTurns: remainingTurns > 0 ? turnBudget.deliveryTurns : 0,
-          repairInvalid: true,
-        });
-        const declarationRequest = declarationNeed &&
-          nativeDeclarationBodyCanFitOutput(declarationNeed.originalBody, 128 * 1024) &&
-          (remainingBudgetUsd === undefined || remainingBudgetUsd > 0) ? declarationNeed : undefined;
-        // Which gate closed is otherwise unrecoverable after the run: the candidate
-        // carrying the declaration is private and never persisted.
-        if (!declarationRequest) {
-          console.log(`[ClaudeRuntime] declaration repair skipped: need=${declarationNeed?.reason ?? 'none'} ` +
-            `completion=${projectedCandidate.deliveryContext.completion?.status ?? 'unknown'} turns=${remainingTurns} ` +
-            `fits=${nativeDeclarationBodyCanFitOutput(declarationNeed?.originalBody ?? nativeCandidate, 128 * 1024)} ` +
-            `budget=${remainingBudgetUsd === undefined ? 'unbounded' : remainingBudgetUsd > 0 ? 'available' : 'exhausted'}`);
-        }
-        const recovery = chooseRuntimeDraftRecovery({
-          declarationNeed, declarationRequest, recoverableIssues: draft.recoverableIssues,
-        });
-        const correctionPrompt = recovery && (recovery.kind === 'declaration'
-          ? buildNativeDeclarationCompletionPrompt({request: recovery.request, intent: turnIntent, outputLanguage})
-          : generateCorrectionPrompt(recovery.issues, conclusionText, outputLanguage));
-        const correctionPurpose = recovery?.kind === 'declaration' ? 'declaration_repair' : 'continuation';
+        // One delivery turn, one correction: only recoverable issues get it.
+        const correctionPrompt = draft.recoverableIssues.length > 0 &&
+          generateCorrectionPrompt(draft.recoverableIssues, conclusionText, outputLanguage);
         const correctionInputBytes = Buffer.byteLength(correctionPrompt || '') + Buffer.byteLength(ctx.systemPrompt);
-        if (recovery && correctionPrompt &&
+        if (correctionPrompt &&
             projectedCandidate.deliveryContext.completion?.status === 'completed' &&
             remainingTurns > 0 && Date.now() < requestDeadline &&
             admitDeliveryCall(resolveRuntimePerformanceRecorder(options.runManifestAttributionSink), {
-              providerOrigin: sdkEnv.ANTHROPIC_BASE_URL, model: runtimeConfig.model, purpose: correctionPurpose,
+              providerOrigin: sdkEnv.ANTHROPIC_BASE_URL, model: runtimeConfig.model, purpose: 'continuation',
               inputBytes: correctionInputBytes, remainingMs: requestDeadline - Date.now(),
               failOpen: deliveryCallFailsOpen(turnIntent,
-                {bodyMissing: correctionPurpose === 'continuation' && !candidateHasAnswerBody(nativeCandidate)})})) {
+                {bodyMissing: !candidateHasAnswerBody(nativeCandidate)})})) {
           assertAuthorized();
           answerDraft?.reset();
           const correctionAttemptId = `${runId}:correction:1`;
           const correctionCall = runtimePerformance.startModelCall({
-            purpose: correctionPurpose,
-            ...(recovery.kind === 'declaration' ? {trigger: recovery.request.reason} : {}),
+            purpose: 'continuation',
             model: runtimeConfig.model, providerOrigin: sdkEnv.ANTHROPIC_BASE_URL,
             inputBytesBucket: runtimeModelCallInputBytesBucket(correctionInputBytes),
           });
@@ -1754,11 +1802,10 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
               includePartialMessages: true, settingSources: [], tools: [], allowedTools: [],
               mcpServers: {}, strictMcpConfig: true, persistSession: false,
               ...resolveClaudeSdkPermissionOptions(), cwd: runtimeConfig.cwd,
-              ...(declarationRequest && remainingBudgetUsd !== undefined ? {maxBudgetUsd: remainingBudgetUsd} : {}),
-              effort: recovery.kind === 'declaration' ? claudeEffortForPurpose('declaration_repair') : ctx.effectiveEffort,
+              effort: ctx.effectiveEffort,
               env: sdkEnv,
             }),
-          }, {maxRetries: 0, signal: executionLease.signal, runtimePerformance});
+          }, {maxRetries: 0, signal: workSignal, runtimePerformance});
           const unregister = this.registerAbortHandle(sessionId, {abort: close});
           const turnsBeforeCorrection = observedRunTurns();
           let correctionWorkObserved = false;
@@ -1766,8 +1813,7 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
           let correctionActive = true;
           let correctionTimedOut = false;
           let timeout: ReturnType<typeof setTimeout> | undefined;
-          // A declaration for dozens of claims takes a slow provider minutes; the
-          // run's delivery deadline bounds this call, as it bounds every runtime's.
+          // The run's delivery deadline bounds this call, as it bounds every runtime's.
           const timeoutPromise = new Promise<void>(resolve => {
             timeout = setTimeout(() => {correctionTimedOut = true; close(); resolve();},
               Math.max(1, requestDeadline - Date.now()));
@@ -1795,13 +1841,7 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
                   (message as any).result.trim()) {
                 const candidateText = (message as any).result as string;
                 assertAuthorized();
-                // A declaration completion delivers the original body with its new declaration.
-                const acceptedText = declarationRequest ? acceptNativeDeclarationCompletion({
-                  request: declarationRequest, completion: terminal, candidate: candidateText,
-                  outputByteLimit: 128 * 1024,
-                }) : candidateText;
-                if (!acceptedText) return;
-                conclusionText = acceptedText.trim();
+                conclusionText = candidateText.trim();
                 acceptedAttemptId = correctionAttemptId;
                 acceptedTerminal = terminal;
                 acceptedOrigin = 'sdk_final';
@@ -1818,7 +1858,7 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
             correctionActive = false;
             // The receipt's closed outcomes have no timeout; the log line names it.
             correctionCall.end({outcome: correctionTimedOut || executionLease.signal.aborted ? 'cancelled' : 'error'});
-            console.log(`[ClaudeRuntime] correction ended: kind=${recovery.kind} outcome=${correctionTimedOut ? 'timeout'
+            console.log(`[ClaudeRuntime] correction ended: outcome=${correctionTimedOut ? 'timeout'
               : acceptedAttemptId === correctionAttemptId ? 'accepted'
                 : correctionTerminal === 'completed' ? 'rejected' : correctionTerminal === 'failed' ? 'failed' : 'no_result'}`);
             rounds = turnsBeforeCorrection + Math.max(correctionReportedTurns, correctionWorkObserved ? 1 : 0);
@@ -1858,7 +1898,7 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
           complexity: 'complex',
           followUpType: ctx.previousTurns.length > 0 ? 'extend' : 'initial',
         },
-        {
+        bindMemoryResult({
           agentId: 'claude-agent',
           success: finalAnalysisResult.success,
           findings: finalAnalysisResult.findings,
@@ -1871,7 +1911,7 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
           analysisContextFingerprint: options.analysisContextFingerprint,
           terminationReason: finalAnalysisResult.terminationReason,
           terminationMessage: finalAnalysisResult.terminationMessage,
-        },
+        }),
         finalAnalysisResult.findings,
       );
 
@@ -1920,7 +1960,7 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
           .catch(err => console.warn('[ClaudeRuntime] Negative pattern save failed:', diagnosticLogIdentity((err as Error).message)));
       }
 
-      attachAcceptedFinalization(finalAnalysisResult, deliveryContext, !executionLease.signal.aborted, projectedCandidate.protocolProjection);
+      attachAcceptedFinalization(finalAnalysisResult, deliveryContext);
       return finalAnalysisResult;
     } catch (error) {
       runtimePerformanceOutcome = runtimeOutcomeFromError(
@@ -1928,6 +1968,8 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
         executionLease.signal,
       );
       throwIfRunAuthorizationRevoked(executionLease.signal);
+      const deadlineExceeded = error instanceof RuntimeTaskDeadlineExceededError ||
+        admission?.admission.task?.deadlineSignal.aborted === true;
       const rawErrorMessage = (error as Error).message || 'Unknown error';
       const errMsg = explainClaudeRuntimeError(
         rawErrorMessage,
@@ -1942,6 +1984,7 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
       if (acceptedRawBody === undefined) acceptedOrigin = body ? 'assistant_stream' : 'runtime_fallback';
       acceptedTerminal = executionLease.signal.aborted
         ? {status: 'cancelled', reason: 'cancelled'}
+        : deadlineExceeded ? (acceptedTerminal.status === 'completed' ? acceptedTerminal : {status: 'incomplete', reason: 'timeout'})
         : acceptedTerminal.status === 'incomplete' ? acceptedTerminal
           : {status: 'failed', reason: quotaExceeded ? 'budget_limit' : 'provider_error'};
       const safeErrorMessage = sanitizeOwnerCodeAwareStructuredTextWithReceipt(sessionId, errMsg).text;
@@ -1954,7 +1997,7 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
       // their receipt to the conclusion candidate.
       failedResult.terminationMessage = safeErrorMessage;
       attachQuickReceipt(failedResult);
-      attachAcceptedFinalization(failedResult, failedProjection.deliveryContext, false, failedProjection.protocolProjection);
+      attachAcceptedFinalization(failedResult, failedProjection.deliveryContext);
       // A failure before an accepted answer has no context; what was delivered still counts.
       attachRunDeliveryRecord(failedResult, {runId, sessionId, knowledgeUse: sourceUse?.getKnowledgeUse?.()});
       return failedResult;
@@ -1962,6 +2005,7 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
       const finalizationPhase = runtimePerformance.startPhase('finalization');
       runActivity.active = false;
       try {
+        admission?.disposeOwned();
         interruptionRecoveryState?.dispose();
         this.activeAnalyses.delete(sessionId);
         runSnapshots.release(sessionId);
@@ -2150,7 +2194,7 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
     }
 
     if (snapshot.architecture) {
-      setLruCacheEntry(this.architectureCache, traceId, snapshot.architecture);
+      this.restoreArchitectureCache(traceId, snapshot.architecture);
     }
   }
 
@@ -2199,6 +2243,7 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
     options: AnalysisOptions,
     precomputed: {
       runId?: string;
+      selectedFoundation?: ClaudeSelectedFoundation;
       turnIntent: AnalysisTurnIntent;
       turnPolicy: RuntimeTurnPolicy;
       strategyRegistry: ReadonlyStrategyRegistrySnapshot;
@@ -2216,11 +2261,16 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
       analysisHistoryReader?: ReturnType<typeof createRuntimeAnalysisHistoryReader>;
       acquisition?: {open: boolean};
       runAuthorization?: RunAuthorizationCheck;
+      assertWorkRemaining?: () => void;
+      workSignal?: AbortSignal;
       sceneDeadlineMs?: number;
       scenePacing?: ScenePacingInputs;
     },
   ) {
     const {turnIntent, turnPolicy, strategyRegistry} = precomputed;
+    const selectionContext = precomputed.analysisRunSpec
+      ? precomputed.analysisRunSpec.selection.present ? precomputed.analysisRunSpec.selection.context : undefined
+      : options.selectionContext;
     const providerScope = precomputed?.analysisRunSpec?.scopes.provider
       ?? providerScopeFromAnalysisOptions(options);
     const knowledgeScope = precomputed?.analysisRunSpec?.scopes.knowledge
@@ -2255,9 +2305,14 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
       await Promise.allSettled(startedPreflights);
     };
     const throwIfPreflightAborted = async (): Promise<void> => {
-      if (!executionLease?.signal.aborted) return;
-      await settleStartedPreflights();
-      executionLease.throwIfAborted();
+      try {
+        executionLease?.throwIfAborted();
+        precomputed.assertWorkRemaining?.();
+      } catch (error) {
+        await settleStartedPreflights();
+        executionLease?.throwIfAborted();
+        throw error;
+      }
     };
     const runPreflightPhase = <T>(
       phaseName: Parameters<RuntimePerformanceRun['startPhase']>[0],
@@ -2267,7 +2322,9 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
       return schedulePreflight(async () => {
         try {
           executionLease?.throwIfAborted();
+          precomputed.assertWorkRemaining?.();
           const value = await work();
+          precomputed.assertWorkRemaining?.();
           phase?.end(executionLease?.signal.aborted ? 'cancelled' : 'ok');
           return value;
         } catch (err) {
@@ -2276,7 +2333,7 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
         }
       });
     };
-    const skillRegistryReady = runPreflightPhase('skill_registry', async () => {
+    const skillRegistryReady = precomputed.selectedFoundation ? Promise.resolve() : runPreflightPhase('skill_registry', async () => {
       await ensureSkillRegistryInitialized();
     });
     const knowledgeBaseContextPromise = turnPolicy.allowMemoryPrefetch ? runPreflightPhase('knowledge', async () => {
@@ -2315,7 +2372,7 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
     }
 
     // Phase 1: Skill executor setup
-    const skillExecutor = createSkillExecutor(this.traceProcessorService);
+    const skillExecutor = precomputed.selectedFoundation?.skillExecutor ?? createSkillExecutor(this.traceProcessorService);
 
     // Phase 2.8: Comparison context (dual-trace mode)
     const referenceTraceId = options.referenceTraceId;
@@ -2340,15 +2397,15 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
         currentTraceId: traceId,
         referenceTraceId,
         ...(options.tracePairContext ? {tracePairContext: options.tracePairContext} : {}),
-        detectReferenceArchitecture: async id => {
-          const cached = getLruCacheEntry(this.architectureCache, id);
+        detectReferenceArchitecture: async (id, pkg) => {
+          const cached = architectureForPackage(this.architectureCache, id, pkg);
           if (cached) return cached;
           const detected = await createArchitectureDetector().detect({
             traceId: id,
             traceProcessorService: this.traceProcessorService,
-            packageName: undefined,
+            packageName: pkg,
           }) ?? undefined;
-          if (detected) setLruCacheEntry(this.architectureCache, id, detected);
+          if (detected) this.restoreArchitectureCache(id, detected);
           return detected;
         },
         onCapabilityQueryError: (side, error) => {
@@ -2367,9 +2424,11 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
       : Promise.resolve(buildRuntimeTracePairIdentityContext({referenceTraceId,
           tracePairContext: options.tracePairContext}));
 
-    // Phase 2: Architecture detection (LRU cached per traceId)
-    const architecturePromise = turnPolicy.preflight !== 'none' ? runPreflightPhase('architecture', async () => {
-      let architecture = getLruCacheEntry(this.architectureCache, traceId);
+    const ambiguousTarget = isAmbiguousFocusTarget(focusTarget);
+    if (ambiguousTarget) this.architectureCache.delete(traceId);
+    const cachedArchitecture = architectureForPackage(this.architectureCache, traceId, effectivePackageName);
+    const architecturePromise = !ambiguousTarget && turnPolicy.preflight !== 'none' ? runPreflightPhase('architecture', async () => {
+      let architecture = cachedArchitecture;
       if (!architecture) {
         try {
           const detector = createArchitectureDetector();
@@ -2379,15 +2438,17 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
             packageName: effectivePackageName,
           });
           if (architecture) {
-            setLruCacheEntry(this.architectureCache, traceId, architecture);
+            this.restoreArchitectureCache(traceId, architecture);
           }
-          this.emitUpdate({ type: 'architecture_detected', content: { architecture }, timestamp: Date.now() });
+          if (architecture && architecture.type !== 'UNKNOWN') {
+            this.emitUpdate({ type: 'architecture_detected', content: { architecture }, timestamp: Date.now() });
+          }
         } catch (err) {
           console.warn('[ClaudeRuntime] Architecture detection failed:', diagnosticLogIdentity((err as Error).message));
         }
       }
       return architecture;
-    }) : Promise.resolve(getLruCacheEntry(this.architectureCache, traceId));
+    }) : Promise.resolve(cachedArchitecture);
 
     // Phase 2.9: Trace data completeness probe (identity-safe shared cache)
     const traceCompletenessPromise = turnPolicy.preflight !== 'none' ? runPreflightPhase('completeness', async () => {
@@ -2417,8 +2478,10 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
       ]);
       await skillRegistryReady;
     } catch (error) {
+      // All started work must settle before the run's guard can be released,
+      // including an admission deadline without owner cancellation.
+      await settleStartedPreflights();
       if (executionLease?.signal.aborted) {
-        await settleStartedPreflights();
         executionLease.throwIfAborted();
       }
       throw error;
@@ -2445,9 +2508,9 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
     });
 
     // Phase 6: Session-scoped artifact store + analysis notes
-    const artifactStore = resolveRuntimeEvidenceStore(options, {sessionId, traceId},
+    const artifactStore = precomputed.selectedFoundation?.artifactStore ?? resolveRuntimeEvidenceStore(options, {sessionId, traceId},
       () => this.artifactStores.get(sessionId) ?? new ArtifactStore());
-    this.artifactStores.set(sessionId, artifactStore);
+    if (!precomputed.selectedFoundation) this.artifactStores.set(sessionId, artifactStore);
     // The detector's primary app becomes citable current-run evidence.
     const citedFocusTarget = registerFocusAppEvidence({store: artifactStore, traceId, focusResult, focusTarget});
     // Notes restored from SessionStateSnapshot on resume — no separate disk I/O.
@@ -2504,30 +2567,35 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
     // Phase 8: MCP server with all session-scoped state
     // P2-G1: Destructure to get both server and auto-derived allowedTools
     await skillRegistryReady;
-    const effectiveSkillRegistry =
+    const effectiveSkillRegistry = precomputed.selectedFoundation?.effectiveSkillRegistry ??
       resolveEffectiveSkillRegistryForRuntime(skillRegistry);
-    const sceneCoverageRegistry = resolveSceneProductScope(options, {sessionId, traceId, runId: options.runId ?? ''})
-      ? snapshotSceneCoverageRegistry(effectiveSkillRegistry, strategyRegistry, turnIntent.sceneId) : undefined;
-    skillExecutor.registerSkills(sceneCoverageRegistry ? [...sceneCoverageRegistry.skills] : effectiveSkillRegistry.getAllSkills());
-    skillExecutor.setFragmentRegistry(
-      sceneCoverageRegistry ? new Map(sceneCoverageRegistry.fragments) : effectiveSkillRegistry.getFragmentCache(),
-    );
+    const sceneCoverageRegistry = precomputed.selectedFoundation ? precomputed.selectedFoundation.sceneCoverageRegistry :
+      resolveSceneProductScope(options, {sessionId, traceId, runId: options.runId ?? ''})
+        ? snapshotSceneCoverageRegistry(effectiveSkillRegistry, strategyRegistry, turnIntent.sceneId) : undefined;
+    if (!precomputed.selectedFoundation) {
+      skillExecutor.registerSkills(sceneCoverageRegistry ? [...sceneCoverageRegistry.skills] : effectiveSkillRegistry.getAllSkills());
+      skillExecutor.setFragmentRegistry(
+        sceneCoverageRegistry ? new Map(sceneCoverageRegistry.fragments) : effectiveSkillRegistry.getFragmentCache(),
+      );
+    }
     const notesBudget = createRuntimeSkillNotesBudget(turnPolicy.budgetMode === 'quick');
-    const canInvokeTool = () => precomputed.acquisition?.open !== false &&
-      precomputed.runActivity?.active !== false && !executionLease?.signal.aborted;
+    const canInvokeTool = precomputed.selectedFoundation?.canInvokeTool ?? (() => precomputed.acquisition?.open !== false &&
+      precomputed.runActivity?.active !== false && !executionLease?.signal.aborted && !precomputed.workSignal?.aborted &&
+      (precomputed.sceneDeadlineMs === undefined || Date.now() < precomputed.sceneDeadlineMs));
     // Product-owned scene entry evidence settles before any acquisition-capable MCP server exists.
-    const sceneEvidence = await collectSceneEvidenceForPrompt({runId: precomputed.runId, traceId, turnIntent,
-      referenceTraceId: options.referenceTraceId, conversationTraceAttached: conversationTraceAttachedOption(options),
+    const selected = precomputed.selectedFoundation?.selected;
+    const sceneEvidence = selected?.handled ? selected.data : await collectSceneEvidenceForPrompt({runId: precomputed.runId, traceId, turnIntent,
+      referenceTraceId: options.referenceTraceId, tracePairContext: options.tracePairContext, conversationTraceAttached: conversationTraceAttachedOption(options),
       policy: turnPolicy, strategyRegistry, skillRegistry: effectiveSkillRegistry, skillExecutor,
       traceProcessorService: this.traceProcessorService, artifactStore, focusTarget, userPackageName: options.packageName,
-      selectionContext: options.selectionContext, outputLanguage: runtimeConfig.outputLanguage, canInvokeTool,
+      selectionContext, outputLanguage: runtimeConfig.outputLanguage, canInvokeTool,
       executionLease, runAuthorization: precomputed.runAuthorization, deadlineMs: precomputed.sceneDeadlineMs,
       runtimePerformance});
     executionLease?.throwIfAborted();
     const sceneRunContext = await activateSceneRuntime(options, {sessionId, traceId, runId: options.runId ?? '',
       deadlineMs: precomputed.sceneDeadlineMs ?? 0, traceProcessorService: this.traceProcessorService,
-      artifactStore, sceneCoverageRegistry, signal: executionLease?.signal, canInvokeTool, pacing: precomputed.scenePacing});
-    const { server: mcpServer, allowedTools, toolDefinitions, sourceUse, sourceAuthorization } = createClaudeMcpServer({
+      artifactStore, sceneCoverageRegistry, signal: precomputed.workSignal ?? executionLease?.signal, canInvokeTool, pacing: precomputed.scenePacing});
+    const { allowedTools, toolDefinitions, sourceUse, sourceAuthorization } = createClaudeMcpServer({
       sceneRunContext,
       runId: precomputed.runId,
       toolObserver: precomputed.toolObserver,
@@ -2576,6 +2644,7 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
       sourceDepthDecision: runtimeSourceDepth(turnPolicy, options),
       analysisContextFingerprint: options.analysisContextFingerprint,
     });
+    const mcpServer = createClaudeSdkMcpServer(toolDefinitions);
 
     // Phase 9: (removed — skillCatalog was populated but never used in prompt;
     //           Claude uses list_skills MCP tool on demand instead)
@@ -2603,7 +2672,7 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
     const sqlErrorFixPairs = sqlErrors
       .filter((e: any) => e.fixedSql)
       .slice(-3)
-      .map((e: any) => ({ errorSql: e.errorSql, errorMessage: e.errorMessage, fixedSql: e.fixedSql }));
+      .map((e: any) => ({ errorSql: e.errorSql, errorMessage: e.errorMessage, fixedSql: e.fixedSql, memoryAuthority: e.memoryAuthority ?? e.learningAdmission?.memoryAuthority, sourceRunIds: e.sourceRunIds ?? (e.learningAdmission ? [e.learningAdmission.runId] : undefined) }));
 
     // Phase 13: System prompt assembly
     const traceInfo = this.traceProcessorService.getTrace?.(traceId);
@@ -2624,7 +2693,7 @@ export class ClaudeRuntime extends EventEmitter implements IOrchestrator {
       patternContext,
       negativePatternContext,
       caseBackgroundContext,
-      selectionContext: options.selectionContext,
+      selectionContext,
       comparison: comparisonContext,
       traceCompleteness,
       traceOs: traceInfo?.traceOs,

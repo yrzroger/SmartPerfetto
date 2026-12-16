@@ -35,8 +35,11 @@ import {
   type SkillRunOutcome,
   type SkillRunRefusal,
 } from '../agentv3/skillRunCore';
+import {skillResultNoteTargets, type SkillResultNoteDraft, type SkillResultNoteMemory,
+  type SkillResultNotes} from '../agentv3/skillResultSemanticNotes';
 import {summarizeToolCallInput} from '../agentv3/toolCallSummary';
-import type {SelectionContext} from '../agentv3/types';
+import {withFactRules, type SkillResultFacts} from '../services/evidence/investigationFacts';
+import type {SelectionContext, TracePairContext} from '../agentv3/types';
 import type {ReadonlyStrategyRegistrySnapshot} from '../services/selfEvolution/effectiveRuntimeRegistryContext';
 import {AnalysisContextAuthorizationChangedError} from '../services/resolvedAnalysisContext';
 import type {SkillRegistryView} from '../services/skillEngine/skillAnalysisAdapter';
@@ -51,7 +54,9 @@ import {
   type EntrySkillBinding,
   type SceneEntryNotRunReason,
   type StrategyEntrySkill,
+  type StrategyEntrySkillEvidenceFirst,
 } from '../types/sceneEntryEvidence';
+import {parseFlagValue} from '../utils/envFlag';
 import type {AnalysisTurnIntent} from './analysisTurnIntent';
 import type {FocusAppTarget} from './focusAppTarget';
 import type {RunAuthorizationCheck} from './runAuthorizationFence';
@@ -60,6 +65,8 @@ import {runWithinRuntimeToolInvocation} from './runtimeToolInvocationContext';
 import {createRuntimeToolResult} from './runtimeToolResult';
 import {withRunAuthorizationOnly, type RuntimeToolResult, type SharedToolSpec} from './runtimeToolSpec';
 import type {RuntimeTurnPolicy} from './runtimeTurnPolicy';
+import {acquireSelectedEvidenceFoundation, shouldCollectSelectedEvidenceFoundation,
+  type SelectedFoundationResult} from './selectedEvidenceFoundation';
 
 /** Total hard limit of one attempt, from its start to settling. */
 export const SCENE_ENTRY_TIMEOUT_MS = 20_000;
@@ -72,18 +79,29 @@ const MAX_CANDIDATES = 5;
 /** `invoke_skill`'s registration: the request scope must admit it for the product to acquire. */
 export const ENTRY_SKILL_TOOL_ACCESS = {exposure: 'public', evidenceEffect: 'acquire'} as const;
 
+/** Lets a strategy's `evidence_first` widen when the entry Skill runs; off unless set to a true value. */
+const EVIDENCE_FIRST_ENV = 'SMARTPERFETTO_EVIDENCE_FIRST';
+
+export function evidenceFirstEnabled(env: Record<string, string | undefined>): boolean {
+  return parseFlagValue(env[EVIDENCE_FIRST_ENV]) === true;
+}
+
 export interface SceneEntryEvidenceInput {
   /** The run id the MCP registry would bind; observations and captures join under it. */
   runId?: string;
   traceId: string;
   /** The run's reference trace, when it compares two traces. */
   referenceTraceId?: string;
+  /** Presence makes a selected event's pane ambiguous, even without a reference id. */
+  tracePairContext?: TracePairContext;
   /**
    * The MCP server's `conversationTraceAttached`: false for a conversation with
    * no mounted trace, whose registry registers no acquisition tool at all.
    */
   conversationTraceAttached?: boolean;
   turnIntent: AnalysisTurnIntent;
+  /** Honour the strategy's `evidence_first`; absent keeps the scene-wide, target-bound behaviour. */
+  evidenceFirst?: boolean;
   policy: Pick<RuntimeTurnPolicy, 'allowNewEvidence'>;
   strategyRegistry: ReadonlyStrategyRegistrySnapshot;
   skillRegistry: SkillRegistryView;
@@ -102,6 +120,8 @@ export interface SceneEntryEvidenceInput {
   /** Absolute run deadline (epoch ms), when the runtime has one. */
   deadlineMs?: number;
   timeoutMs?: number;
+  /** Pi's memory of producer notes; absent, the segment carries none. */
+  skillResultNotes?: SkillResultNoteMemory;
 }
 
 export interface SceneEvidenceCandidate {
@@ -133,31 +153,55 @@ export interface SceneEntryEvidenceOutcome {
   /** The verified target the Skill ran for. */
   identity?: {packageName?: string; processName?: string; upid?: number};
   candidates?: SceneEvidenceCandidate[];
+  /** No target resolved, so the Skill covered every process. */
+  allProcesses?: true;
   /** Overview artifacts, in display order. */
   artifacts: SceneEvidenceArtifact[];
   /** Every artifact the run wrote; ids are contiguous because the commit is synchronous. */
   artifactIdRange?: {first: string; last: string};
   keyCells: SceneEvidenceCell[];
   summaryCells: SceneEvidenceCell[];
+  /** Fired rules with a stable id; only an executor that emits them produces any. */
+  facts?: SkillResultFacts;
+  /** Producer notes for the overview artifacts, emitted only once the segment carries them. */
+  resultNotes?: SkillResultNoteDraft;
   artifactCount: number;
   captureCount: number;
   durationMs: number;
 }
 
 /** What the `scene_evidence` segment carries; JSON, at most SCENE_EVIDENCE_MAX_BYTES. */
-export interface SceneEvidencePromptData {
+export interface SceneWideEvidencePromptData {
   status: 'ran' | 'not_run';
   skillId: string;
   reason?: SceneEntryNotRunReason;
   identity?: SceneEntryEvidenceOutcome['identity'];
   candidates?: SceneEvidenceCandidate[];
+  /** Named in the data itself: either scene evidence template may carry it. */
+  targetScope?: 'all_processes';
   artifactIdRange?: {first: string; last: string};
   artifacts?: SceneEvidenceArtifact[];
   omittedArtifactCount?: number;
   /** Cells as tuples in `fields` order; `key` cells before `summary` cells. */
   cells?: {fields: typeof SCENE_EVIDENCE_CELL_FIELDS; key: SceneEvidenceCellTuple[]; summary: SceneEvidenceCellTuple[]};
   omittedCellCount?: number;
+  /** Producer notes for the overview artifacts (skillResultSemanticNotes). */
+  resultNotes?: SkillResultNotes;
+  /** Fired rules and their bound producer values; never their conclusion text. */
+  facts?: SkillResultFacts;
 }
+
+export interface SelectedEvidencePromptData {
+  kind: 'selected_foundation';
+  native: SelectedFoundationResult['native'];
+  metric: Omit<SelectedFoundationResult['metric'], 'cells' | 'omittedCellCount' | 'artifacts'>;
+  identity?: SelectedFoundationResult['identity'];
+  artifacts?: SelectedFoundationResult['metric']['artifacts'];
+  cells?: {fields: typeof SCENE_EVIDENCE_CELL_FIELDS; selected: SceneEvidenceCellTuple[]};
+  omittedArtifactCount: number;
+  omittedCellCount: number;
+}
+export type SceneEvidencePromptData = SceneWideEvidencePromptData | SelectedEvidencePromptData;
 
 export const SCENE_EVIDENCE_CELL_FIELDS = ['artifactId', 'rowIndex', 'column', 'value', 'unit'] as const;
 export type SceneEvidenceCellTuple = [string, number, string, unknown, string | null];
@@ -194,10 +238,12 @@ function identityRefusal(identity: IdentityResolutionV1 | undefined, processBoun
 }
 
 /** Resolve the declared bindings for this run; undefined means the target is unknown. */
-function boundParams(entry: StrategyEntrySkill, input: SceneEntryEvidenceInput):
-  {params: Record<string, string>; processBound: boolean} | undefined {
+function boundParams(entry: StrategyEntrySkill, input: SceneEntryEvidenceInput,
+  whenTargetAbsent?: StrategyEntrySkillEvidenceFirst['whenTargetAbsent']):
+  {params: Record<string, string>; processBound: boolean; allProcesses: boolean} | undefined {
   const params: Record<string, string> = {};
   let processBound = false;
+  let allProcesses = false;
   const area = input.selectionContext?.kind === 'area' ? input.selectionContext : undefined;
   for (const [name, binding] of Object.entries(entry.params) as Array<[string, EntrySkillBinding]>) {
     if (ENTRY_SKILL_PROCESS_BINDINGS.includes(binding)) {
@@ -207,7 +253,11 @@ function boundParams(entry: StrategyEntrySkill, input: SceneEntryEvidenceInput):
         // The same threshold that makes a detection citable (registerFocusAppEvidence).
         : target.packageName && (target.source === 'user' || target.confidence === 'high' || target.confidence === 'medium')
           ? target.packageName : undefined;
-      if (!packageName) return undefined;
+      if (!packageName) {
+        if (whenTargetAbsent !== 'omit') return undefined;
+        allProcesses = true;
+        continue;
+      }
       params[name] = packageName;
       processBound = true;
     } else if (ENTRY_SKILL_START_BINDINGS.includes(binding)) {
@@ -217,7 +267,7 @@ function boundParams(entry: StrategyEntrySkill, input: SceneEntryEvidenceInput):
       if (binding === 'selection_end' && area) params[name] = String(area.endNs);
     }
   }
-  return {params, processBound};
+  return {params, processBound, allProcesses};
 }
 
 function refusalReason(refusal: SkillRunRefusal): SceneEntryNotRunReason {
@@ -294,8 +344,11 @@ export async function acquireSceneEntryEvidence(input: SceneEntryEvidenceInput):
   const notRun = (reason: SceneEntryNotRunReason, extra: Partial<SceneEntryEvidenceOutcome> = {}) =>
     finish(emptyOutcome('not_run', {reason, ...extra}));
 
-  // 1. Request scope, decided as the registry decides it for invoke_skill.
-  if (intent.scope !== 'scene_wide') return notRun('not_scene_wide');
+  // 1. Request scope: scene-wide, or a bounded investigation its strategy declares.
+  const evidenceFirst = input.evidenceFirst ? entry.evidenceFirst : undefined;
+  // A bounded question acquires only as an investigation over the whole trace: a selection keeps its own path.
+  if (intent.scope !== 'scene_wide' && !(evidenceFirst?.scopes.includes(intent.scope)
+    && intent.taskKind === 'investigation' && !input.selectionContext)) return notRun('not_scene_wide');
   // The entry Skill reads the current trace only; a comparison reads both sides
   // through its own tools, and its prompt has no budget for one-sided overview
   // cells. A run with a reference trace carries that comparison context whatever
@@ -324,13 +377,14 @@ export async function acquireSceneEntryEvidence(input: SceneEntryEvidenceInput):
     if (entrySkillExecutabilityErrors(entry, input.skillRegistry.getSkill(entry.id)).length) {
       return notRun('capability_missing');
     }
-    const bound = boundParams(entry, input);
+    const bound = boundParams(entry, input, evidenceFirst?.whenTargetAbsent);
     if (!bound) return notRun('target_unresolved');
 
     const deps = {
       traceId: input.traceId, traceProcessorService: input.traceProcessorService, skillExecutor: input.skillExecutor,
       artifactStore: input.artifactStore, outputLanguage: input.outputLanguage,
-      packageName: input.focusTarget.packageName, focusTarget: input.focusTarget,
+      // Omitted means every process: the focus package must not come back as the Skill's default.
+      packageName: bound.allProcesses ? undefined : input.focusTarget.packageName, focusTarget: input.focusTarget,
     };
     const requested = {skillId: entry.id, params: bound.params};
     const toolCallId = `scene-entry:${entry.id}:${summarizeToolCallInput('invoke_skill', requested).paramsHash || evidenceHash(requested)}`;
@@ -450,9 +504,17 @@ export async function acquireSceneEntryEvidence(input: SceneEntryEvidenceInput):
     }
     const target = result.identity?.target;
     const process = result.identity?.processes?.[0];
+    const overview = collectOverview(outcome);
+    const overviewIds = new Set(overview.artifacts.map(artifact => artifact.artifactId));
+    const resultNotes = input.skillResultNotes?.draft(skillResultNoteTargets(outcome.result.displayResults,
+      outcome.artifactIdsByDisplayIndex.map(id => id && overviewIds.has(id) ? id : undefined),
+      outcome.modelDisplayProjections, id => input.skillRegistry.getSkill(id)).filter(target => target.artifactId));
     return finish({
       ...emptyOutcome('ran'),
-      ...collectOverview(outcome),
+      ...overview,
+      ...(bound.allProcesses ? {allProcesses: true as const} : {}),
+      ...(outcome.facts ? {facts: outcome.facts} : {}),
+      ...(resultNotes?.notes ? {resultNotes} : {}),
       ...counts,
       ...(result.identity ? {identity: {
         ...(target?.packageName ? {packageName: target.packageName} : {}),
@@ -476,7 +538,7 @@ function byteLength(data: SceneEvidencePromptData): number {
  * end, keeping ① and ②, and only then the trailing locators. Undefined when the
  * run declared nothing or asked for nothing the model needs to know about.
  */
-export function buildSceneEvidencePromptData(outcome: SceneEntryEvidenceOutcome | undefined): SceneEvidencePromptData | undefined {
+export function buildSceneEvidencePromptData(outcome: SceneEntryEvidenceOutcome | undefined): SceneWideEvidencePromptData | undefined {
   if (!outcome?.skillId || (outcome.reason && SILENT_REASONS.has(outcome.reason))) return undefined;
   if (outcome.status === 'not_run') {
     return {status: 'not_run', skillId: outcome.skillId, reason: outcome.reason,
@@ -488,18 +550,26 @@ export function buildSceneEvidencePromptData(outcome: SceneEntryEvidenceOutcome 
   let key = outcome.keyCells.slice(0, SCENE_EVIDENCE_MAX_CELLS).map(tuple);
   let summary = outcome.summaryCells.slice(0, SCENE_EVIDENCE_MAX_CELLS - key.length).map(tuple);
   let artifacts = [...outcome.artifacts];
-  const build = (): SceneEvidencePromptData => ({
+  let resultNotes = outcome.resultNotes?.notes;
+  let factRules = outcome.facts?.rules ?? [];
+  const build = (): SceneWideEvidencePromptData => ({
     status: 'ran', skillId: outcome.skillId!,
+    ...(outcome.allProcesses ? {targetScope: 'all_processes' as const} : {}),
     ...(outcome.identity ? {identity: outcome.identity} : {}),
     ...(outcome.artifactIdRange ? {artifactIdRange: outcome.artifactIdRange} : {}),
     artifacts,
     ...(outcome.artifacts.length > artifacts.length ? {omittedArtifactCount: outcome.artifacts.length - artifacts.length} : {}),
     ...(key.length + summary.length ? {cells: {fields: SCENE_EVIDENCE_CELL_FIELDS, key, summary}} : {}),
     ...(total > key.length + summary.length ? {omittedCellCount: total - key.length - summary.length} : {}),
+    ...(resultNotes ? {resultNotes} : {}),
+    ...(outcome.facts ? {facts: withFactRules(outcome.facts, factRules)} : {}),
   });
-  while (summary.length && byteLength(build()) > SCENE_EVIDENCE_MAX_BYTES) summary = summary.slice(0, -1);
-  while (key.length && byteLength(build()) > SCENE_EVIDENCE_MAX_BYTES) key = key.slice(0, -1);
-  while (artifacts.length && byteLength(build()) > SCENE_EVIDENCE_MAX_BYTES) artifacts = artifacts.slice(0, -1);
+  const over = () => byteLength(build()) > SCENE_EVIDENCE_MAX_BYTES;
+  while (summary.length && over()) summary = summary.slice(0, -1);
+  if (resultNotes && over()) resultNotes = undefined;
+  while (key.length && over()) key = key.slice(0, -1);
+  while (factRules.length && over()) factRules = factRules.slice(0, -1);
+  while (artifacts.length && over()) artifacts = artifacts.slice(0, -1);
   return build();
 }
 
@@ -507,7 +577,39 @@ export function buildSceneEvidencePromptData(outcome: SceneEntryEvidenceOutcome 
 export async function collectSceneEvidenceForPrompt(
   input: SceneEntryEvidenceInput,
 ): Promise<SceneEvidencePromptData | undefined> {
-  return buildSceneEvidencePromptData(await acquireSceneEntryEvidence(input));
+  const outcome = await acquireSceneEntryEvidence(input);
+  const data = buildSceneEvidencePromptData(outcome);
+  // Notes the bound dropped stay owed to the model's own later call.
+  if (data?.resultNotes) outcome.resultNotes?.commit();
+  return data;
+}
+
+/** A handled failure is still handled: never reacquire after stateful prefetch. */
+export async function collectSelectedEvidenceForPrompt(
+  input: Omit<SceneEntryEvidenceInput, 'focusTarget'>,
+): Promise<{handled: true; data: SceneEvidencePromptData | undefined} | {handled: false}> {
+  if (!shouldCollectSelectedEvidenceFoundation(input)) return {handled: false};
+  if (!isToolAllowedForScope(ENTRY_SKILL_TOOL_ACCESS,
+    {sessionId: '', hasCodebaseAccess: false, allowNewEvidence: input.policy.allowNewEvidence})) {
+    return {handled: true, data: undefined};
+  }
+  const outcome = await acquireSelectedEvidenceFoundation({...input, timeoutMs: input.timeoutMs ?? SCENE_ENTRY_TIMEOUT_MS});
+  const {artifacts: allArtifacts, cells: allCells, omittedCellCount, ...metric} = outcome.metric;
+  // Identity, window and availability precede values; all display layers share this budget.
+  const priority = {identity: 0, window: 1, status: 2, value: 3, coverage: 4, denominator: 5};
+  let selected: SceneEvidenceCellTuple[] = [...allCells].sort((a, b) => priority[a.role] - priority[b.role])
+    .slice(0, SCENE_EVIDENCE_MAX_CELLS - (outcome.native.status === 'captured' ? 4 : 0)).map(cell => [cell.artifactId, cell.rowIndex, cell.column, cell.value, cell.unit ?? null]);
+  let artifacts = [...allArtifacts];
+  const build = (): SelectedEvidencePromptData => ({kind: 'selected_foundation', native: outcome.native, metric,
+    ...(outcome.identity ? {identity: outcome.identity} : {}),
+    ...(artifacts.length ? {artifacts} : {}),
+    ...(selected.length ? {cells: {fields: SCENE_EVIDENCE_CELL_FIELDS, selected}} : {}),
+    omittedArtifactCount: allArtifacts.length - artifacts.length,
+    omittedCellCount: omittedCellCount + allCells.length - selected.length});
+  while (selected.length && byteLength(build()) > SCENE_EVIDENCE_MAX_BYTES) selected.pop();
+  while (artifacts.length && byteLength(build()) > SCENE_EVIDENCE_MAX_BYTES) artifacts.pop();
+  // Private metadata is never truncated into an apparently valid locator.
+  return {handled: true, data: byteLength(build()) <= SCENE_EVIDENCE_MAX_BYTES ? build() : undefined};
 }
 
 /**

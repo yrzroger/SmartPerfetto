@@ -21,7 +21,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as yaml from 'js-yaml';
-import type {AnalysisReportRequirementCondition} from '../types/analysisDelivery';
 import {canonicalContentHash} from '../services/selfEvolution/canonicalJson';
 import {
   currentEffectiveRuntimeRegistrySnapshot,
@@ -29,10 +28,12 @@ import {
 } from '../services/selfEvolution/effectiveRuntimeRegistryContext';
 import {currentRunManifestAttributionSink} from '../services/selfEvolution/runManifestLifecycle';
 import type {RunManifestScope} from '../types/selfEvolution';
-import {INVESTIGATION_CONDITION_OPERATORS, type AnalysisInvestigationContract,
-  type AnalysisInvestigationRequirement} from '../types/analysisInvestigation';
+import {INVESTIGATION_CONDITION_OPERATORS, INVESTIGATION_ENTRY_BINDINGS, type AnalysisInvestigationContract,
+  type AnalysisInvestigationRequirement, type AnalysisInvestigationEntryAcquisition,
+  type InvestigationEntryBinding} from '../types/analysisInvestigation';
 import {ENTRY_SKILL_BINDINGS, ENTRY_SKILL_END_BINDINGS, ENTRY_SKILL_PROCESS_BINDINGS, ENTRY_SKILL_START_BINDINGS,
-  type EntrySkillBinding, type StrategyEntrySkill} from '../types/sceneEntryEvidence';
+  type EntrySkillBinding, type EntrySkillEvidenceFirstScope, type StrategyEntrySkill, type StrategyEntrySkillEvidenceFirst,
+  ENTRY_SKILL_EVIDENCE_FIRST_SCOPES} from '../types/sceneEntryEvidence';
 
 /** On-demand strategy detail section parsed from Markdown comment blocks. */
 export interface StrategyDetailSection {
@@ -47,17 +48,20 @@ export interface StrategyDetailSection {
   default: boolean;
 }
 
+type AnalysisReportRequirementCondition =
+  | {kind: 'semantic'; description: string}
+  | {kind: 'unresolved'; reason: 'legacy_trigger_patterns' | 'invalid_condition'};
+
 /**
- * Scene-owned final report contract. Strategies declare these as data so
- * runtime quality gates can enforce scene completeness without adding
- * TypeScript branches for every analysis scenario.
+ * Scene-owned final report contract. Strategies declare these as data; the
+ * system prompt states them as report guidance. No gate assesses coverage.
  */
 export interface FinalReportContractRequirement {
   id: string;
   label: string;
   description?: string;
   condition?: AnalysisReportRequirementCondition;
-  /** @deprecated Historical configuration only; semantic review decides applicability. */
+  /** @deprecated Historical configuration only; never decides applicability. */
   triggerPatterns: string[];
   /** @deprecated Historical configuration only; never proves semantic coverage. */
   patterns: string[];
@@ -155,6 +159,11 @@ const STRATEGY_DETAIL_RE = /<!--\s*strategy-detail\b([^>]*)-->\s*([\s\S]*?)\s*<!
 const DEV_MODE = process.env.NODE_ENV !== 'production';
 
 let baseCache: Map<string, StrategyDefinition> | null = null;
+
+/** Strategy text with LF line endings, so a CRLF checkout parses and fingerprints like any other. */
+function readStrategyText(filePath: string): string {
+  return fs.readFileSync(filePath, 'utf-8').replace(/\r\n/g, '\n');
+}
 
 /**
  * An `append_phase_hints` operation persisted in a Self-Evolution overlay
@@ -362,7 +371,7 @@ function withRequirementTag<T>(run: () => T, raw: unknown): T {
 }
 
 function parseInvestigationRequirement(value: unknown): AnalysisInvestigationRequirement {
-  if (!isRecord(value) || !hasOnlyKeys(value, ['id', 'domain', 'description', 'required', 'condition', 'evidence_metrics'])
+  if (!isRecord(value) || !hasOnlyKeys(value, ['id', 'domain', 'description', 'required', 'condition', 'evidence_metrics', 'entry_acquisition'])
     || !nonEmptyString(value.id) || !/^[a-z][a-z0-9_]*$/.test(value.id)
     || !nonEmptyString(value.domain) || !nonEmptyString(value.description)
     || (value.required !== undefined && typeof value.required !== 'boolean')) {
@@ -403,9 +412,30 @@ function parseInvestigationRequirement(value: unknown): AnalysisInvestigationReq
     evidenceMetrics = value.evidence_metrics.map(metric => metric.trim());
     if (new Set(evidenceMetrics).size !== evidenceMetrics.length) throw new Error('strategy_duplicate_investigation_metric');
   }
+  const entryAcquisition = parseInvestigationEntryAcquisition(value.entry_acquisition, evidenceMetrics);
   return {id: value.id, domain: value.domain.trim(), description: value.description.trim(),
     required: value.required !== false, ...(condition ? {condition} : {}),
-    ...(evidenceMetrics ? {evidenceMetrics} : {})};
+    ...(evidenceMetrics ? {evidenceMetrics} : {}), ...(entryAcquisition ? {entryAcquisition} : {})};
+}
+
+function parseInvestigationEntryAcquisition(value: unknown, evidenceMetrics?: readonly string[]):
+  AnalysisInvestigationEntryAcquisition | undefined {
+  if (value === undefined) return undefined;
+  const invalid = () => new Error('strategy_invalid_entry_acquisition');
+  if (!isRecord(value) || !hasOnlyKeys(value, ['schema_version', 'metric_id', 'subject_binding', 'params']) ||
+      value.schema_version !== 1 || !nonEmptyString(value.metric_id) ||
+      !evidenceMetrics?.includes(value.metric_id.trim()) || value.subject_binding !== 'selected_thread_interval' ||
+      !isRecord(value.params)) throw invalid();
+  const params: Record<string, InvestigationEntryBinding> = {};
+  for (const [name, binding] of Object.entries(value.params)) {
+    if (!ENTRY_SKILL_NAME_RE.test(name) || name.trim() !== name || typeof binding !== 'string' ||
+        !(INVESTIGATION_ENTRY_BINDINGS as readonly string[]).includes(binding)) throw invalid();
+    params[name] = binding as InvestigationEntryBinding;
+  }
+  const bindings = Object.values(params);
+  if (bindings.length !== INVESTIGATION_ENTRY_BINDINGS.length ||
+      INVESTIGATION_ENTRY_BINDINGS.some(binding => bindings.filter(value => value === binding).length !== 1)) throw invalid();
+  return {schemaVersion: 1, metricId: value.metric_id.trim(), subjectBinding: 'selected_thread_interval', params};
 }
 
 /** Strict configuration parser shared by runtime loading and strategy validation. */
@@ -425,6 +455,9 @@ export function parseInvestigationProfiles(value: unknown): InvestigationProfile
       withRequirementTag(() => parseInvestigationRequirement(requirement), requirement));
     if (new Set(requirements.map(requirement => requirement.id)).size !== requirements.length) {
       throw new Error('strategy_duplicate_investigation_requirement');
+    }
+    if (requirements.filter(requirement => requirement.entryAcquisition).length > 1) {
+      throw new Error('strategy_multiple_entry_acquisitions');
     }
     profiles.set(id, {version: entry.version as number, requirements});
   }
@@ -472,6 +505,9 @@ export function parseInvestigationContract(value: unknown, profiles: Investigati
   }
   localRequirements.forEach(append);
   if (!requirements.size) throw new Error('strategy_empty_investigation_contract');
+  if ([...requirements.values()].filter(requirement => requirement.entryAcquisition).length > 1) {
+    throw new Error('strategy_multiple_entry_acquisitions');
+  }
   return {schemaVersion: 1, profileRefs, requirements: [...requirements.values()]};
 }
 
@@ -485,7 +521,7 @@ const ENTRY_SKILL_NAME_RE = /^[a-z][a-z0-9_]*$/;
  */
 export function parseEntrySkill(value: unknown): StrategyEntrySkill | undefined {
   if (value === undefined) return undefined;
-  if (!isRecord(value) || !hasOnlyKeys(value, ['id', 'params']) || !nonEmptyString(value.id)
+  if (!isRecord(value) || !hasOnlyKeys(value, ['id', 'params', 'evidence_first']) || !nonEmptyString(value.id)
     || !ENTRY_SKILL_NAME_RE.test(value.id.trim())) {
     throw new Error('strategy_invalid_entry_skill');
   }
@@ -503,7 +539,22 @@ export function parseEntrySkill(value: unknown): StrategyEntrySkill | undefined 
   for (const kind of [ENTRY_SKILL_PROCESS_BINDINGS, ENTRY_SKILL_START_BINDINGS, ENTRY_SKILL_END_BINDINGS]) {
     if (bound.filter(binding => kind.includes(binding)).length > 1) throw new Error('strategy_invalid_entry_skill');
   }
-  return {id: value.id.trim(), params};
+  const evidenceFirst = parseEntrySkillEvidenceFirst(value.evidence_first);
+  return {id: value.id.trim(), params, ...(evidenceFirst ? {evidenceFirst} : {})};
+}
+
+function parseEntrySkillEvidenceFirst(value: unknown): StrategyEntrySkillEvidenceFirst | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value) || !hasOnlyKeys(value, ['scopes', 'when_target_absent'])) throw new Error('strategy_invalid_entry_skill');
+  const scopes = value.scopes ?? [];
+  if (!Array.isArray(scopes) || new Set(scopes).size !== scopes.length
+    || !scopes.every(scope => (ENTRY_SKILL_EVIDENCE_FIRST_SCOPES as readonly unknown[]).includes(scope))) {
+    throw new Error('strategy_invalid_entry_skill');
+  }
+  const whenTargetAbsent = value.when_target_absent;
+  if (whenTargetAbsent !== undefined && whenTargetAbsent !== 'omit') throw new Error('strategy_invalid_entry_skill');
+  if (!scopes.length && whenTargetAbsent === undefined) throw new Error('strategy_invalid_entry_skill');
+  return {scopes: scopes as EntrySkillEvidenceFirstScope[], ...(whenTargetAbsent ? {whenTargetAbsent} : {})};
 }
 
 /** The author-designated default detail section, if any (the first one marked `default`). */
@@ -514,7 +565,7 @@ export function defaultStrategyDetail(
 }
 
 function parseStrategyFile(filePath: string, investigationProfiles: InvestigationProfiles): StrategyDefinition | null {
-  const raw = fs.readFileSync(filePath, 'utf-8');
+  const raw = readStrategyText(filePath);
   const match = raw.match(FRONTMATTER_RE);
   if (!match) return null;
 
@@ -614,10 +665,14 @@ function cloneStrategyDefinition(definition: StrategyDefinition): StrategyDefini
         ...requirement,
         ...(requirement.condition ? {condition: {...requirement.condition}} : {}),
         ...(requirement.evidenceMetrics ? {evidenceMetrics: [...requirement.evidenceMetrics]} : {}),
+        ...(requirement.entryAcquisition ? {entryAcquisition: {...requirement.entryAcquisition,
+          params: {...requirement.entryAcquisition.params}}} : {}),
       })),
     }} : {}),
     ...(definition.entrySkill
-      ? {entrySkill: {id: definition.entrySkill.id, params: {...definition.entrySkill.params}}} : {}),
+      ? {entrySkill: {id: definition.entrySkill.id, params: {...definition.entrySkill.params},
+        ...(definition.entrySkill.evidenceFirst ? {evidenceFirst: {...definition.entrySkill.evidenceFirst,
+          scopes: [...definition.entrySkill.evidenceFirst.scopes]}} : {})}} : {}),
     finalReportContract: definition.finalReportContract
       ? {
           requiredSections:
@@ -663,7 +718,7 @@ function baseStrategies(): Map<string, StrategyDefinition> {
 
   const loaded = new Map<string, StrategyDefinition>();
   const investigationProfiles = withStrategyParseContext(() => parseInvestigationProfiles(yaml.load(
-    fs.readFileSync(path.join(STRATEGIES_DIR, 'investigation-profiles.yaml'), 'utf8'),
+    readStrategyText(path.join(STRATEGIES_DIR, 'investigation-profiles.yaml')),
   )), path.join(STRATEGIES_DIR, 'investigation-profiles.yaml'));
   const files = fs.readdirSync(STRATEGIES_DIR)
     .filter(file => file.endsWith('.strategy.md'))
@@ -1006,6 +1061,11 @@ export function getRegisteredScenes(): StrategyDefinition[] {
     .filter(def => def.strategyKind !== 'contract_only');
 }
 
+/** A registered scene's strategy-owned `effort`; undefined for an unregistered scene. */
+export function sceneEffort(sceneType: string): string | undefined {
+  return getRegisteredScenes().find(scene => scene.scene === sceneType)?.effort;
+}
+
 /**
  * Get the scene-owned final report completeness contract. Returns null for
  * scenes that have no declarative contract yet.
@@ -1071,7 +1131,7 @@ export function loadPromptTemplate(name: string): string | undefined {
   const filePath = path.join(STRATEGIES_DIR, `${name}.template.md`);
   if (!fs.existsSync(filePath)) return undefined;
 
-  const content = fs.readFileSync(filePath, 'utf-8').trim();
+  const content = readStrategyText(filePath).trim();
   templateCache.set(name, content);
   currentRunManifestAttributionSink()?.recordPromptTemplate(
     name,
@@ -1096,7 +1156,7 @@ export function loadStrategyRegistry<T>(name: string): T | undefined {
   if (registryCache.has(name) && !DEV_MODE) return registryCache.get(name) as T;
   const filePath = path.join(STRATEGIES_DIR, `${name}.registry.yaml`);
   if (!fs.existsSync(filePath)) return undefined;
-  const parsed = yaml.load(fs.readFileSync(filePath, 'utf-8')) as T;
+  const parsed = yaml.load(readStrategyText(filePath)) as T;
   registryCache.set(name, parsed);
   return parsed;
 }
@@ -1115,9 +1175,21 @@ export function loadStrategyYaml<T>(
   }
   const filePath = path.join(STRATEGIES_DIR, `${name}.yaml`);
   if (!fs.existsSync(filePath)) return undefined;
-  const parsed = parse(yaml.load(fs.readFileSync(filePath, 'utf-8')));
+  const parsed = parse(yaml.load(readStrategyText(filePath)));
   registryCache.set(cacheKey, parsed);
   return parsed;
+}
+
+/** A required prompt template's text; `loaded` checks text a caller already holds. */
+export function requirePromptSegment(templateName: string, loaded?: string): string {
+  const content = loaded === undefined ? loadPromptSegment(templateName) : stripPromptComments(loaded);
+  if (!content) throw new Error(`Required prompt template is missing or empty: ${templateName}`);
+  return content;
+}
+
+/** The JSON a prompt carries structured data in: its context label, then the data. */
+export function promptDataEnvelope(context: string, data: unknown): string {
+  return JSON.stringify({context, data});
 }
 
 /**

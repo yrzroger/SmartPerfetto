@@ -1,6 +1,20 @@
 // backend/src/services/providerManager/connectionTester.ts
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import {
+  PI_AGENT_CORE_MODEL_UNAVAILABLE_ENV,
+  parsePiAgentCoreModelConfig,
+  piModelUnavailableHint,
+  routeUsesAwsCredentialChain,
+  readPiAgentCoreModelConfig,
+} from '../../agentRuntime/engines/pi/piAgentCoreConfig';
+import {createPiAgentCoreProviderRuntime} from '../../agentRuntime/engines/pi/piAgentCoreProvider';
+import {runPiIntentTransport} from '../../agentRuntime/engines/pi/piIntentTransport';
+import {mergeIsolatedProviderEnv} from './envIsolation';
+import {firstNonBlank} from './providerTypes';
+import {getProviderService} from './index';
+
+const PI_CONNECTION_TEST_TIMEOUT_MS = 30_000;
 import type { OpenAIProtocol, ProviderConfig, TestResult } from './types';
 import {
   normalizeBedrockModelId,
@@ -53,20 +67,14 @@ export async function testProviderConnection(provider: ProviderConfig): Promise<
 }
 
 async function runTest(provider: ProviderConfig): Promise<Omit<TestResult, 'latencyMs'>> {
-  if (provider.type === 'bedrock') return testBedrock(provider);
-  if (provider.type === 'vertex') return testVertex(provider);
-  if (provider.type === 'ollama') return testOllama(provider);
-
   const runtime = resolveProviderAgentRuntime(provider);
   if (runtime === 'pi-agent-core') {
     return testPiAgentCore(provider);
   }
-  if (runtime === 'opencode') {
-    return testOpenCode(provider);
-  }
-  if (runtime === 'qoder-agent-sdk') {
-    return testQoder(provider);
-  }
+  // The Claude/OpenAI engines' own probes, reachable only through the hidden legacy opt-in.
+  if (provider.type === 'bedrock') return testBedrock(provider);
+  if (provider.type === 'vertex') return testVertex(provider);
+  if (provider.type === 'ollama') return testOllama(provider);
   if (runtime === 'openai-agents-sdk') {
     return testOpenAICompatible(provider);
   }
@@ -74,83 +82,59 @@ async function runTest(provider: ProviderConfig): Promise<Omit<TestResult, 'late
 }
 
 function getClaudeBaseUrl(provider: ProviderConfig, defaultBaseUrl: string): string {
-  return provider.connection.claudeBaseUrl || provider.connection.baseUrl || defaultBaseUrl;
+  return firstNonBlank(provider.connection.claudeBaseUrl, provider.connection.baseUrl) ?? defaultBaseUrl;
 }
 
 function getOpenAIBaseUrl(provider: ProviderConfig, defaultBaseUrl: string): string {
-  return provider.connection.openaiBaseUrl || provider.connection.baseUrl || defaultBaseUrl;
+  return firstNonBlank(provider.connection.openaiBaseUrl, provider.connection.baseUrl) ?? defaultBaseUrl;
 }
 
 function getOpenAIApiKey(provider: ProviderConfig): string | undefined {
   return provider.connection.openaiApiKey || provider.connection.apiKey;
 }
 
-function testPiAgentCore(provider: ProviderConfig): Omit<TestResult, 'latencyMs'> {
-  if (provider.type !== 'custom') {
-    return { success: false, error: 'Pi Agent Core runtime is only supported for custom providers' };
-  }
-  const rawModel = provider.connection.piAgentCoreModelJson?.trim();
-  if (!rawModel) {
-    return { success: false, error: 'Pi Agent Core model JSON is required' };
-  }
+/**
+ * A provider without its own model JSON: one real, tool-free request through
+ * the Pi path analysis will use (the provider's Pi env, the catalog or
+ * synthesized model it resolves to, its credential form and reasoning default).
+ */
+async function testPiProviderRequest(provider: ProviderConfig): Promise<Omit<TestResult, 'latencyMs'>> {
   try {
-    const parsed = JSON.parse(rawModel);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return { success: false, error: 'Pi Agent Core model JSON must be an object' };
+    const env = mergeIsolatedProviderEnv(process.env, getProviderService().getEnvForProviderConfig(provider));
+    const config = readPiAgentCoreModelConfig(env);
+    if (!config) {
+      const unavailable = env[PI_AGENT_CORE_MODEL_UNAVAILABLE_ENV];
+      return { success: false, error: unavailable
+        ? piModelUnavailableHint(unavailable)
+        : 'Pi Agent Core model is not configured' };
     }
-  } catch {
-    return { success: false, error: 'Pi Agent Core model JSON is invalid' };
+    const result = await runPiIntentTransport({
+      prompt: 'Reply with OK.', systemPrompt: '', deadlineMs: Date.now() + PI_CONNECTION_TEST_TIMEOUT_MS,
+      outputByteLimit: 1024, providerRuntime: await createPiAgentCoreProviderRuntime(config, env), purpose: 'review',
+    });
+    return result.status === 'ok'
+      ? { success: true, modelVerified: true }
+      : { success: false, error: `Pi Agent Core request failed: ${result.reason}` };
+  } catch (error) {
+    return { success: false, error: (error as Error).message };
+  }
+}
+
+async function testPiAgentCore(provider: ProviderConfig): Promise<Omit<TestResult, 'latencyMs'>> {
+  const rawModel = provider.connection.piAgentCoreModelJson?.trim();
+  // Every provider type resolves a Pi model; an explicit model JSON is the user's own override.
+  if (!rawModel) return testPiProviderRequest(provider);
+  try {
+    if (routeUsesAwsCredentialChain(parsePiAgentCoreModelConfig(rawModel).route)) {
+      return { success: false, error: piModelUnavailableHint('model_json_credential_chain') };
+    }
+  } catch (error) {
+    return { success: false, error: `Pi Agent Core model JSON is invalid: ${(error as Error).message}` };
   }
   return {
     success: true,
     modelVerified: false,
     error: 'Pi Agent Core provider configuration is syntactically valid; runtime smoke runs during analysis.',
-  };
-}
-
-function testOpenCode(provider: ProviderConfig): Omit<TestResult, 'latencyMs'> {
-  if (provider.type !== 'custom') {
-    return { success: false, error: 'OpenCode runtime is only supported for custom providers' };
-  }
-  const rawModel = provider.connection.openCodeModelJson?.trim();
-  if (rawModel) {
-    try {
-      const parsed = JSON.parse(rawModel);
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        return { success: false, error: 'OpenCode model JSON must be an object' };
-      }
-    } catch {
-      return { success: false, error: 'OpenCode model JSON is invalid' };
-    }
-    return {
-      success: true,
-      modelVerified: false,
-      error: 'OpenCode provider configuration is syntactically valid; runtime smoke runs during analysis.',
-    };
-  }
-  if (!getOpenAIBaseUrl(provider, '')) {
-    return { success: false, error: 'OpenCode requires an OpenAI-compatible Base URL or OpenCode model JSON' };
-  }
-  if (!provider.models.primary) {
-    return { success: false, error: 'OpenCode requires a primary model' };
-  }
-  return {
-    success: true,
-    modelVerified: false,
-    error: 'OpenCode will use the OpenAI-compatible provider fields through its server runtime.',
-  };
-}
-
-function testQoder(provider: ProviderConfig): Omit<TestResult, 'latencyMs'> {
-  if (provider.type !== 'custom') {
-    return { success: false, error: 'Qoder Agent SDK runtime is only supported for custom providers' };
-  }
-  return {
-    success: true,
-    modelVerified: false,
-    error: provider.connection.qoderAccessToken?.trim() || provider.connection.qoderCliPath?.trim()
-      ? 'Qoder provider configuration is syntactically valid; SDK and authentication smoke checks run during analysis.'
-      : 'Qoder provider configuration is syntactically valid; analysis will verify the installed SDK and local qodercli login.',
   };
 }
 
@@ -198,7 +182,7 @@ async function testAnthropic(provider: ProviderConfig): Promise<Omit<TestResult,
 
 async function testBedrock(provider: ProviderConfig): Promise<Omit<TestResult, 'latencyMs'>> {
   const region = provider.connection.awsRegion || 'us-east-1';
-  const baseUrl = provider.connection.baseUrl ||
+  const baseUrl = firstNonBlank(provider.connection.baseUrl) ??
     `https://bedrock-runtime.${region}.amazonaws.com`;
 
   if (provider.connection.awsBearerToken) {

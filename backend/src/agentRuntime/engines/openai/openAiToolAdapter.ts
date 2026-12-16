@@ -6,27 +6,14 @@ import { tool, type Tool } from '@openai/agents';
 import type { McpToolDefinition } from '../../../agentv3/mcpToolRegistry';
 import {
   createJsonSchemaFromZodRawShape,
+  deduplicateNullableSchemaDescriptions,
   normalizeRuntimeToolArgs,
   normalizeRuntimeToolExtra,
-  sharedToolSpecFromClaudeSdkTool,
   stringifyRuntimeToolResult,
-  type SharedToolSpec,
 } from '../../runtimeToolSpec';
 import { isTraceProcessorQueryCancelledError } from '../../../services/traceProcessorCancellation';
-
-function getSharedToolSpec(definition: McpToolDefinition): SharedToolSpec {
-  if (definition.shared) return definition.shared;
-  try {
-    return sharedToolSpecFromClaudeSdkTool(
-      definition.name,
-      definition.tool,
-      definition.exposure,
-      {summary: definition.summary, requires: definition.requires},
-    );
-  } catch {
-    throw new Error(`Cannot adapt MCP tool ${definition.name}: unsupported SDK descriptor shape`);
-  }
-}
+import {projectRuntimeToolEventPayload} from '../../../services/security/runtimeToolEventProjection';
+import {withEvaluationToolHandoff} from '../../../services/selfEvolution/evaluationInjectionContext';
 
 /**
  * The identity of one tool call. The SDK's Chat Completions converter stamps
@@ -49,7 +36,7 @@ function extractOpenAIToolCallId(details: unknown): string | undefined {
 }
 
 /**
- * Adapts SmartPerfetto's existing in-process Claude MCP tool registry to
+ * Adapts SmartPerfetto's shared MCP tool registry to
  * OpenAI Agents SDK function tools. The SmartPerfetto tool contract remains
  * the single source of truth; only the SDK adapter changes.
  */
@@ -57,13 +44,13 @@ export function createOpenAIToolsFromMcpDefinitions(
   definitions: readonly McpToolDefinition[],
 ): Tool[] {
   return definitions.map((definition) => {
-    const shared = getSharedToolSpec(definition);
-    return tool({
+    const {shared} = definition;
+    const adapted = tool({
       name: definition.name,
       description: shared.description,
       parameters: createJsonSchemaFromZodRawShape(shared.inputSchema) as any,
       strict: true,
-      execute: async (args, runContext, details) => {
+      execute: async (args, runContext, details) => withEvaluationToolHandoff(async handoff => {
         const normalizedArgs = normalizeRuntimeToolArgs(args, shared.inputSchema) as Record<string, unknown>;
         const contextSignal = (runContext?.context as { signal?: AbortSignal } | undefined)?.signal;
         const signal = details?.signal || contextSignal;
@@ -73,11 +60,16 @@ export function createOpenAIToolsFromMcpDefinitions(
           signal,
           toolCallId,
         }));
-        return stringifyRuntimeToolResult(result);
-      },
+        const text = stringifyRuntimeToolResult(result);
+        handoff.commit(text);
+        return text;
+      }),
       errorFunction: (_context, error) => {
         if (isTraceProcessorQueryCancelledError(error)) {
           throw error;
+        }
+        if (shared.role === 'final_candidate_submission') {
+          return stringifyRuntimeToolResult(projectRuntimeToolEventPayload(shared.role, {error, result: {isError: true}}).result);
         }
         const message = error instanceof Error ? error.message : String(error);
         return JSON.stringify({
@@ -87,5 +79,8 @@ export function createOpenAIToolsFromMcpDefinitions(
         });
       },
     });
+    // SDK has now produced its strict schema. Preserve its parser/handler and
+    // the shared source schema; only the provider-facing annotations differ.
+    return {...adapted, parameters: deduplicateNullableSchemaDescriptions(adapted.parameters)};
   });
 }

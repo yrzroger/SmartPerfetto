@@ -4,11 +4,14 @@
 
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import express from 'express';
+import {attachIssuedAssistantEntryFixture} from '../../../tests/helpers/finalEntryFixture';
+import {installCurrentRealmStructuredCloneForTest} from '../../../tests/helpers/openAiRuntimeFixture';
 import {EventEmitter} from 'events';
 import {attachFinalizationContext, takeFinalizationContext, type RuntimeFinalizationContext} from '../../agentRuntime/analysisFinalizationContext';
 import {buildStrategyRegistrySnapshotFromDefinitions} from '../../agentv3/strategyLoader';
 import {analysisDeliveryFingerprint} from '../../types/analysisDelivery';
 import {createDataEnvelope} from '../../types/dataContract';
+import {RunSupplementChannel} from '../../agentRuntime/runSupplementChannel';
 import {ArtifactStore} from '../../agentv3/artifactStore';
 import type {IdentityResolutionV1} from '../../types/identityContract';
 import {captureEvidenceTable} from '../../services/evidence/evidenceCapture';
@@ -55,7 +58,9 @@ import { ENTERPRISE_DATA_DIR_ENV, writeTraceMetadata } from '../../services/trac
 import agentRoutes, {agentRoutesCancellationTestSeam} from '../agentRoutes';
 import {NO_PRIVATE_CONTEXT, resolveAnalysisPrivateContext} from '../../services/security/analysisPrivateContext';
 import {resolveDurableLearningPermission} from '../../services/security/durableLearning';
+import {createRuntimeAdmissionScope, readRuntimeAdmission} from '../../agentRuntime/runtimeTaskDeadline';
 import {createLoopbackServerFixture} from '../../../tests/helpers/loopbackServer';
+import {OPENCODE_RUNTIME_KIND} from '../../agentRuntime/runtimeKinds';
 
 const loopbackServers = createLoopbackServerFixture();
 
@@ -66,7 +71,7 @@ const envKeys = [
   ENTERPRISE_DB_PATH_ENV,
   ENTERPRISE_DATA_DIR_ENV,
   'UPLOAD_DIR',
-  'SMARTPERFETTO_AGENT_RUNTIME',
+  'SMARTPERFETTO_LEGACY_AGENT_RUNTIME',
   'SMARTPERFETTO_AI_ENABLED',
 ] as const;
 const originalEnv = new Map(envKeys.map((key) => [key, process.env[key]]));
@@ -125,6 +130,81 @@ afterEach(async () => {
   restoreEnvironment();
 });
 
+describe('POST summarize current analysis', () => {
+  const sessionId = 'summary-session';
+  const runId = 'summary-run';
+  beforeEach(() => {
+    delete process.env.SMARTPERFETTO_API_KEY;
+    process.env.SMARTPERFETTO_SSO_TRUSTED_HEADERS = 'true';
+    process.env[ENTERPRISE_FEATURE_FLAG_ENV] = 'false';
+  });
+  afterEach(() => {agentRoutesCancellationTestSeam.deleteSession(sessionId);});
+
+  function fixture() {
+    const requestSummary = jest.fn((_sessionId: string, _runId: string) => true);
+    const abortSession = jest.fn();
+    const run = {runId, requestId: 'summary-request', sequence: 1, query: 'current evidence',
+      startedAt: Date.now(), status: 'running', privateContext: NO_PRIVATE_CONTEXT};
+    const session = {sessionId, status: 'running', traceId: 'summary-trace',
+      createdAt: Date.now(), lastActivityAt: Date.now(), activeRun: run, lastRun: run,
+      runSequence: 1, runRegistry: {[runId]: run}, sseClients: [], sseEventSeq: 0, sseEventBuffer: [],
+      tenantId: 'tenant-a', workspaceId: 'workspace-a', userId: 'analyst-user',
+      orchestrator: {requestSummary, abortSession}, logger: {info: jest.fn(), warn: jest.fn(), error: jest.fn()},
+    } as any;
+    agentRoutesCancellationTestSeam.setSession(sessionId, session);
+    return {session, run, requestSummary, abortSession};
+  }
+
+  it('accepts repeated summary requests without cancelling or completing the active run', async () => {
+    const f = fixture(); const app = await makeApp();
+    for (let i = 0; i < 2; i++) {
+      const response = await analystHeaders(request(app).post(`/api/agent/v1/${sessionId}/summarize`)).send({runId});
+      expect(response.status).toBe(200);
+      expect(response.body).toEqual({success: true, sessionId, runId, outcome: 'accepted'});
+    }
+    expect(f.requestSummary).toHaveBeenCalledTimes(2);
+    expect(f.requestSummary).toHaveBeenLastCalledWith(sessionId, runId);
+    expect(f.abortSession).not.toHaveBeenCalled();
+    expect(f.session.status).toBe('running');
+    expect(f.session.sseEventBuffer).toEqual([]);
+  });
+
+  it.each([
+    ['missing', 400, 'RUN_ID_REQUIRED'], ['unknown', 404, 'RUN_NOT_FOUND'],
+    ['superseded', 409, 'RUN_NOT_ACTIVE'], ['completed', 409, 'RUN_NOT_SUMMARIZABLE'],
+    ['cancel_pending', 409, 'RUN_NOT_SUMMARIZABLE'], ['unsupported', 409, 'SUMMARY_UNSUPPORTED'],
+    ['closeout', 409, 'RUN_NOT_SUMMARIZABLE'],
+  ] as const)('rejects %s without touching another run or cancelling', async (scenario, status, code) => {
+    const f = fixture(); const app = await makeApp();
+    if (scenario === 'superseded') f.session.activeRun = {...f.run, runId: 'successor'};
+    if (scenario === 'completed') f.run.status = 'completed';
+    if (scenario === 'cancel_pending') f.session.cancellationInFlightRunId = runId;
+    if (scenario === 'unsupported') delete f.session.orchestrator.requestSummary;
+    if (scenario === 'closeout') f.requestSummary.mockReturnValue(false);
+    const response = await analystHeaders(request(app).post(`/api/agent/v1/${sessionId}/summarize`))
+      .send(scenario === 'missing' ? {} : {runId: scenario === 'unknown' ? 'foreign-run' : runId});
+    expect(response.status).toBe(status);
+    expect(response.body.code).toBe(code);
+    expect(f.requestSummary).toHaveBeenCalledTimes(scenario === 'closeout' ? 1 : 0);
+    expect(f.abortSession).not.toHaveBeenCalled();
+    expect(f.session.sseEventBuffer).toEqual([]);
+  });
+
+  it.each(['user', 'tenant', 'workspace', 'permission'] as const)('enforces %s access before runtime control', async boundary => {
+    const f = fixture(); const app = await makeApp();
+    let call = analystHeaders(request(app).post(`/api/agent/v1/${sessionId}/summarize`));
+    if (boundary === 'user') call = call.set('X-SmartPerfetto-SSO-User-Id', 'other-user');
+    if (boundary === 'tenant') call = call.set('X-SmartPerfetto-SSO-Tenant-Id', 'other-tenant');
+    if (boundary === 'workspace') call = call.set('X-SmartPerfetto-SSO-Workspace-Id', 'other-workspace');
+    if (boundary === 'permission') call = call.set('X-SmartPerfetto-SSO-Roles', 'viewer')
+      .set('X-SmartPerfetto-SSO-Scopes', 'trace:read,report:read');
+    const response = await call.send({runId});
+    expect(response.status).toBe(boundary === 'permission' ? 403 : 404);
+    expect(f.requestSummary).not.toHaveBeenCalled();
+    expect(f.abortSession).not.toHaveBeenCalled();
+  });
+});
+
 describe('agent analyze cancellation races', () => {
   it.each([false, true])('persists local admitted parents and final history without enterprise journaling (rejectParents=%s)', async rejectParents => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'smartperfetto-local-history-'));
@@ -140,7 +220,7 @@ describe('agent analyze cancellation races', () => {
       process.env[ENTERPRISE_DB_PATH_ENV] = path.join(tmpDir, 'enterprise.sqlite');
       process.env[ENTERPRISE_DATA_DIR_ENV] = path.join(tmpDir, 'data');
       process.env.UPLOAD_DIR = path.join(tmpDir, 'uploads');
-      process.env.SMARTPERFETTO_AGENT_RUNTIME = 'claude-agent-sdk';
+      process.env.SMARTPERFETTO_LEGACY_AGENT_RUNTIME = 'claude-agent-sdk';
       process.env.SMARTPERFETTO_AI_ENABLED = 'true';
       db = openEnterpriseDb();
       db.prepare(`INSERT INTO organizations (id, name, status, plan, created_at, updated_at)
@@ -282,7 +362,7 @@ describe('agent analyze cancellation races', () => {
       process.env[ENTERPRISE_DB_PATH_ENV] = path.join(tmpDir, 'enterprise.sqlite');
       process.env[ENTERPRISE_DATA_DIR_ENV] = path.join(tmpDir, 'data');
       process.env.UPLOAD_DIR = path.join(tmpDir, 'uploads');
-      process.env.SMARTPERFETTO_AGENT_RUNTIME = 'claude-agent-sdk';
+      process.env.SMARTPERFETTO_LEGACY_AGENT_RUNTIME = 'claude-agent-sdk';
       process.env.SMARTPERFETTO_AI_ENABLED = 'true';
       const service = new TraceProcessorService(process.env.UPLOAD_DIR);
       const trace = service.registerStoredTrace({id: traceId, filename: `${traceId}.trace`, size: 23, filePath: tracePath});
@@ -407,11 +487,9 @@ describe('agent analyze cancellation races', () => {
     }
   });
 
-  describe('deliver first, verify after', () => {
-    beforeEach(() => agentRoutesCancellationTestSeam.setReviewStopWatchdogMs(25));
+  describe('answer delivery and stop', () => {
     afterEach(async () => {
       await loopbackServers.close();
-      agentRoutesCancellationTestSeam.setReviewStopWatchdogMs(15_000);
     });
     const selection = {codeAwareMode: 'off' as const};
     const scope = {tenantId: 'tenant-a', workspaceId: 'workspace-a', userId: 'analyst-user'};
@@ -433,230 +511,27 @@ describe('agent analyze cancellation races', () => {
       return {session, runId, run, finalizationRun, abortSession};
     };
 
-    it('broadcasts the provisional answer and then stops only the review on cancel', async () => {
-      process.env[ENTERPRISE_FEATURE_FLAG_ENV] = 'true';
-      const persist = jest.spyOn(agentEventStore, 'persistSerializedAgentEvent').mockImplementation(() => undefined as never);
-      const {session, runId, run, finalizationRun, abortSession} = liveSession('session-provisional-review-stop');
-      try {
-        agentRoutesCancellationTestSeam.broadcastAnswer(session, 'Trace 时长为 12.3 秒。', finalizationRun, 'zh-CN', {provisional: true});
-        expect(finalizationRun.stop.provisionalDelivered).toBe(true);
-        const conclusion = session.sseEventBuffer.find((event: any) => event.eventType === 'conclusion');
-        expect(JSON.parse(conclusion.eventData)).toMatchObject({type: 'conclusion', runId,
-          data: {conclusion: 'Trace 时长为 12.3 秒。', provisional: true, verification: 'pending'}});
-        expect(persist.mock.calls.map(call => (call[1] as {eventType: string}).eventType)).toContain('conclusion');
 
-        const result = await agentRoutesCancellationTestSeam.cancelSessionRun(session.sessionId, runId);
-        expect(result).toMatchObject({outcome: 'review_stop_requested', runStatus: 'running'});
-        expect(finalizationRun.stop.signal.aborted).toBe(true);
-        // The run is not cancelled: it keeps ownership, finalizes and persists its verdict.
-        expect(finalizationRun.controller.signal.aborted).toBe(false);
-        expect(finalizationRun.owner.isCurrent()).toBe(true);
-        expect(session.status).toBe('running');
-        expect(run.status).toBe('running');
-        expect(session.cancellationInFlightRunId).toBeUndefined();
-        expect(abortSession).not.toHaveBeenCalled();
-        expect(session.sseEventBuffer.map((event: any) => event.eventType)).not.toContain('analysis_cancelled');
-      } finally {
-        finalizationRun.release();
-        agentRoutesCancellationTestSeam.deleteSession(session.sessionId);
-      }
-    });
 
-    it('wires the provisional answer and a review-only stop through analyze, cancel and persisted history', async () => {
-      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'smartperfetto-provisional-http-'));
-      let sessionId: string | undefined;
-      let db: ReturnType<typeof openEnterpriseDb> | undefined;
-      try {
-        const traceId = 'provisional-http-trace';
-        const tracePath = path.join(tmpDir, 'provisional.trace');
-        await fs.writeFile(tracePath, 'fixture trace');
-        delete process.env.SMARTPERFETTO_API_KEY;
-        process.env.SMARTPERFETTO_SSO_TRUSTED_HEADERS = 'true';
-        process.env[ENTERPRISE_FEATURE_FLAG_ENV] = 'false';
-        process.env[ENTERPRISE_DB_PATH_ENV] = path.join(tmpDir, 'enterprise.sqlite');
-        process.env[ENTERPRISE_DATA_DIR_ENV] = path.join(tmpDir, 'data');
-        process.env.UPLOAD_DIR = path.join(tmpDir, 'uploads');
-        process.env.SMARTPERFETTO_AGENT_RUNTIME = 'claude-agent-sdk';
-        process.env.SMARTPERFETTO_AI_ENABLED = 'true';
-        db = openEnterpriseDb();
-        db.prepare(`INSERT INTO organizations (id, name, status, plan, created_at, updated_at)
-          VALUES ('tenant-a', 'Tenant A', 'active', 'enterprise', 100, 100)`).run();
-        db.prepare(`INSERT INTO users (id, tenant_id, email, display_name, idp_subject, created_at, updated_at)
-          VALUES ('analyst-user', 'tenant-a', 'analyst@example.test', 'Analyst', 'idp-a', 100, 100)`).run();
-        const service = new TraceProcessorService(process.env.UPLOAD_DIR);
-        const trace = service.registerStoredTrace({id: traceId, filename: 'provisional.trace', size: 13, filePath: tracePath});
-        await writeTraceMetadata({id: traceId, filename: trace.filename, size: trace.size,
-          uploadedAt: new Date().toISOString(), status: 'ready', path: tracePath,
-          tenantId: 'tenant-a', workspaceId: 'workspace-a', userId: 'analyst-user'});
-        jest.spyOn(service, 'getOrLoadTrace').mockResolvedValue(trace);
-        jest.spyOn(service, 'ensureProcessorForLease').mockImplementation(async id => readyProcessor(id));
-        jest.spyOn(service, 'runWithLease').mockImplementation(async (_context, callback) => callback());
-        jest.spyOn(service, 'runWithLeases').mockImplementation(async (_contexts, callback) => callback());
-        jest.spyOn(service, 'cleanupLeaseProcessor').mockReturnValue(true);
-        setTraceProcessorServiceForTests(service);
-        const body = 'Trace duration is 12.3 s.';
-        jest.spyOn(ClaudeRuntime.prototype, 'analyze').mockImplementation(async (_query, id, _traceId, options) => ({
-          sessionId: id!, success: true, findings: [], hypotheses: [], conclusion: body, confidence: 1,
-          rounds: 1, totalDurationMs: 1, completion: {schemaVersion: 1, runtimeKind: 'claude-agent-sdk',
-            status: 'completed', runId: options!.runId!, attemptId: 'attempt', candidateRef: 'candidate',
-            conclusionFingerprint: analysisDeliveryFingerprint(body)}}));
-        jest.spyOn(ClaudeRuntime.prototype, 'cleanupSession').mockImplementation(() => undefined);
-        let provisionalSent!: () => void;
-        const provisional = new Promise<void>(resolve => {provisionalSent = resolve;});
-        const finalize = jest.spyOn(finalization, 'finalizeAnalysisResult').mockImplementation(async input => {
-          input.owner.assertAuthorized();
-          input.onProvisionalAnswer?.({conclusion: input.result.conclusion});
-          provisionalSent();
-          const stop = input.reviewStopSignal!;
-          await new Promise(resolve => stop.aborted ? resolve(undefined) : stop.addEventListener('abort', resolve, {once: true}));
-          input.owner.signal.throwIfAborted();
-          input.context?.dispose();
-          return {result: {...input.result, claimVerificationResult: {schemaVersion: 'claim_verifier@2', policy: 'record_only',
-            status: 'not_checked', passed: false, checkedClaimCount: 0, unsupportedClaimCount: 0, claimResults: [],
-            issues: [], notCheckedReason: 'cancelled_by_user'}}};
-        });
-        const app = await makeApp();
-        const response = await analystHeaders(request(app).post('/api/agent/v1/analyze')).send({traceId, query: 'trace 时长'});
-        if (response.status !== 200) throw new Error(JSON.stringify(response.body));
-        sessionId = response.body.sessionId;
-        const runId = response.body.runId;
-        await provisional;
-        expect(finalize.mock.calls[0][0]).toEqual(expect.objectContaining({reviewStopSignal: expect.any(Object),
-          onProvisionalAnswer: expect.any(Function)}));
-        const stopped = await analystHeaders(request(app).post(`/api/agent/v1/${sessionId}/cancel`)).send({runId});
-        expect(stopped.status).toBe(200);
-        expect(stopped.body).toMatchObject({success: true, runId, status: 'review_stop_requested', runStatus: 'running'});
-        let status: request.Response | undefined;
-        for (let attempt = 0; attempt < 100; attempt++) {
-          status = await analystHeaders(request(app).get(`/api/agent/v1/${sessionId}/status`));
-          if (['completed', 'failed', 'cancelled'].includes(status.body.status)) break;
-          await new Promise(resolve => setTimeout(resolve, 10));
-        }
-        expect(status!.body.status).toBe('completed');
-        const turns = new AnalysisHistoryStore(db).list({tenantId: 'tenant-a', workspaceId: 'workspace-a',
-          userId: 'analyst-user', sessionId: sessionId!, traceId, runId});
-        expect(turns).toHaveLength(1);
-        expect(turns[0]).toMatchObject({answer: body});
-      } finally {
-        if (sessionId) { agentRoutesCancellationTestSeam.deleteSession(sessionId); sessionContextManager.remove(sessionId); }
-        getTraceProcessorLeaseStore().close(); setTraceProcessorLeaseStoreForTests(null);
-        resetAnalysisHistoryStoreForTests(); resetAnalysisRunStoreForTests(); resetAgentEventStoreForTests();
-        db?.close();
-        await fs.rm(tmpDir, {recursive: true, force: true});
-      }
-    });
 
-    it('keeps the read body as an unverified partial turn when a force stop outlives the watchdog', async () => {
-      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'smartperfetto-provisional-fallback-http-'));
-      let sessionId: string | undefined;
-      let db: ReturnType<typeof openEnterpriseDb> | undefined;
-      try {
-        const traceId = 'provisional-http-trace';
-        const tracePath = path.join(tmpDir, 'provisional.trace');
-        await fs.writeFile(tracePath, 'fixture trace');
-        delete process.env.SMARTPERFETTO_API_KEY;
-        process.env.SMARTPERFETTO_SSO_TRUSTED_HEADERS = 'true';
-        process.env[ENTERPRISE_FEATURE_FLAG_ENV] = 'false';
-        process.env[ENTERPRISE_DB_PATH_ENV] = path.join(tmpDir, 'enterprise.sqlite');
-        process.env[ENTERPRISE_DATA_DIR_ENV] = path.join(tmpDir, 'data');
-        process.env.UPLOAD_DIR = path.join(tmpDir, 'uploads');
-        process.env.SMARTPERFETTO_AGENT_RUNTIME = 'claude-agent-sdk';
-        process.env.SMARTPERFETTO_AI_ENABLED = 'true';
-        db = openEnterpriseDb();
-        db.prepare(`INSERT INTO organizations (id, name, status, plan, created_at, updated_at)
-          VALUES ('tenant-a', 'Tenant A', 'active', 'enterprise', 100, 100)`).run();
-        db.prepare(`INSERT INTO users (id, tenant_id, email, display_name, idp_subject, created_at, updated_at)
-          VALUES ('analyst-user', 'tenant-a', 'analyst@example.test', 'Analyst', 'idp-a', 100, 100)`).run();
-        const service = new TraceProcessorService(process.env.UPLOAD_DIR);
-        const trace = service.registerStoredTrace({id: traceId, filename: 'provisional.trace', size: 13, filePath: tracePath});
-        await writeTraceMetadata({id: traceId, filename: trace.filename, size: trace.size,
-          uploadedAt: new Date().toISOString(), status: 'ready', path: tracePath,
-          tenantId: 'tenant-a', workspaceId: 'workspace-a', userId: 'analyst-user'});
-        jest.spyOn(service, 'getOrLoadTrace').mockResolvedValue(trace);
-        jest.spyOn(service, 'ensureProcessorForLease').mockImplementation(async id => readyProcessor(id));
-        jest.spyOn(service, 'runWithLease').mockImplementation(async (_context, callback) => callback());
-        jest.spyOn(service, 'runWithLeases').mockImplementation(async (_contexts, callback) => callback());
-        jest.spyOn(service, 'cleanupLeaseProcessor').mockReturnValue(true);
-        setTraceProcessorServiceForTests(service);
-        const body = 'Trace duration is 12.3 s.';
-        jest.spyOn(ClaudeRuntime.prototype, 'analyze').mockImplementation(async (_query, id, _traceId, options) => ({
-          sessionId: id!, success: true, findings: [], hypotheses: [], conclusion: body, confidence: 1,
-          rounds: 1, totalDurationMs: 1, completion: {schemaVersion: 1, runtimeKind: 'claude-agent-sdk',
-            status: 'completed', runId: options!.runId!, attemptId: 'attempt', candidateRef: 'candidate',
-            conclusionFingerprint: analysisDeliveryFingerprint(body)}}));
-        jest.spyOn(ClaudeRuntime.prototype, 'cleanupSession').mockImplementation(() => undefined);
-        let provisionalSent!: () => void;
-        const provisional = new Promise<void>(resolve => {provisionalSent = resolve;});
-        const finalize = jest.spyOn(finalization, 'finalizeAnalysisResult').mockImplementation(async input => {
-          input.owner.assertAuthorized();
-          input.onProvisionalAnswer?.({conclusion: input.result.conclusion});
-          provisionalSent();
-          // A finalization that ignores the review stop and never settles on its own.
-          const owner = input.owner.signal;
-          await new Promise(resolve => owner.aborted ? resolve(undefined) : owner.addEventListener('abort', resolve, {once: true}));
-          input.context?.dispose();
-          throw owner.reason;
-        });
-        const app = await makeApp();
-        const response = await analystHeaders(request(app).post('/api/agent/v1/analyze')).send({traceId, query: 'trace 时长'});
-        if (response.status !== 200) throw new Error(JSON.stringify(response.body));
-        sessionId = response.body.sessionId;
-        const runId = response.body.runId;
-        await provisional;
-        expect(finalize.mock.calls[0][0]).toEqual(expect.objectContaining({reviewStopSignal: expect.any(Object),
-          onProvisionalAnswer: expect.any(Function)}));
-        const stopped = await analystHeaders(request(app).post(`/api/agent/v1/${sessionId}/cancel`)).send({runId});
-        expect(stopped.body).toMatchObject({success: true, runId, status: 'review_stop_requested', runStatus: 'running'});
-        const forced = await analystHeaders(request(app).post(`/api/agent/v1/${sessionId}/cancel`)).send({runId});
-        expect(forced.status).toBe(200);
-        expect(forced.body).toMatchObject({success: true, runId, status: 'completed', outcome: 'review_not_finished'});
-        expect(finalize.mock.calls[0][0].owner.signal.aborted).toBe(true);
-        let status: request.Response | undefined;
-        for (let attempt = 0; attempt < 100; attempt++) {
-          status = await analystHeaders(request(app).get(`/api/agent/v1/${sessionId}/status`));
-          if (['completed', 'failed', 'cancelled'].includes(status.body.status)) break;
-          await new Promise(resolve => setTimeout(resolve, 10));
-        }
-        expect(status!.body.status).toBe('completed');
-        const turns = new AnalysisHistoryStore(db).list({tenantId: 'tenant-a', workspaceId: 'workspace-a',
-          userId: 'analyst-user', sessionId: sessionId!, traceId, runId});
-        expect(turns).toHaveLength(1);
-        expect(turns[0]).toMatchObject({answer: body, partial: true, completionStatus: 'incomplete',
-          terminationReason: 'review_not_finished'});
-        const events = (agentRoutesCancellationTestSeam.getSession(sessionId!) as any).sseEventBuffer as any[];
-        const types = events.map(event => event.eventType);
-        expect(types).toContain('analysis_completed');
-        expect(types).not.toContain('analysis_cancelled');
-        expect(types).not.toContain('error');
-      } finally {
-        if (sessionId) { agentRoutesCancellationTestSeam.deleteSession(sessionId); sessionContextManager.remove(sessionId); }
-        getTraceProcessorLeaseStore().close(); setTraceProcessorLeaseStoreForTests(null);
-        resetAnalysisHistoryStoreForTests(); resetAnalysisRunStoreForTests(); resetAgentEventStoreForTests();
-        db?.close();
-        await fs.rm(tmpDir, {recursive: true, force: true});
-      }
-    });
-
-    it('broadcasts the final answer without a pending cue when no review was dispatched', () => {
+    it('broadcasts the finalized answer once with no pending cue', () => {
       const {session, runId, finalizationRun} = liveSession('session-finalized-no-review');
       try {
         expect(agentRoutesCancellationTestSeam.broadcastAnswer(session, 'Trace 时长为 12.3 秒。',
-          finalizationRun, 'zh-CN', {provisional: false})).toBe(true);
+          finalizationRun, 'zh-CN')).toBe(true);
         const conclusion = session.sseEventBuffer.find((event: any) => event.eventType === 'conclusion');
         const data = JSON.parse(conclusion.eventData);
         expect(data).toMatchObject({type: 'conclusion', runId, data: {conclusion: 'Trace 时长为 12.3 秒。'}});
         expect(data.data).not.toHaveProperty('provisional');
         expect(data.data).not.toHaveProperty('verification');
-        // Not a provisional answer: a stop is still the full cancel.
-        expect(finalizationRun.stop.provisionalDelivered).toBe(false);
-        expect(agentRoutesCancellationTestSeam.broadcastAnswer(session, '  ', finalizationRun, 'en', {provisional: false})).toBe(false);
+        expect(agentRoutesCancellationTestSeam.broadcastAnswer(session, '  ', finalizationRun, 'en')).toBe(false);
       } finally {
         finalizationRun.release();
         agentRoutesCancellationTestSeam.deleteSession(session.sessionId);
       }
     });
 
-    it('sends the final answer before report generation when finalization dispatched no review', async () => {
+    it('sends the finalized answer before report generation', async () => {
       const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'smartperfetto-no-review-http-'));
       let sessionId: string | undefined;
       let db: ReturnType<typeof openEnterpriseDb> | undefined;
@@ -670,7 +545,7 @@ describe('agent analyze cancellation races', () => {
         process.env[ENTERPRISE_DB_PATH_ENV] = path.join(tmpDir, 'enterprise.sqlite');
         process.env[ENTERPRISE_DATA_DIR_ENV] = path.join(tmpDir, 'data');
         process.env.UPLOAD_DIR = path.join(tmpDir, 'uploads');
-        process.env.SMARTPERFETTO_AGENT_RUNTIME = 'claude-agent-sdk';
+        process.env.SMARTPERFETTO_LEGACY_AGENT_RUNTIME = 'claude-agent-sdk';
         process.env.SMARTPERFETTO_AI_ENABLED = 'true';
         db = openEnterpriseDb();
         db.prepare(`INSERT INTO organizations (id, name, status, plan, created_at, updated_at)
@@ -697,9 +572,7 @@ describe('agent analyze cancellation races', () => {
         jest.spyOn(ClaudeRuntime.prototype, 'cleanupSession').mockImplementation(() => undefined);
         const finalize = jest.spyOn(finalization, 'finalizeAnalysisResult').mockImplementation(async input => {
           input.context?.dispose();
-          return {result: {...input.result, claimVerificationResult: {schemaVersion: 'claim_verifier@2', policy: 'record_only',
-            status: 'partial', passed: false, checkedClaimCount: 0, unsupportedClaimCount: 0, claimResults: [],
-            issues: [], notCheckedReason: 'not_required'}}};
+          return {result: input.result};
         });
         const app = await makeApp();
         const response = await analystHeaders(request(app).post('/api/agent/v1/analyze')).send({traceId, query: 'trace 时长'});
@@ -730,114 +603,18 @@ describe('agent analyze cancellation races', () => {
       }
     });
 
-    it('keeps the first stop review-only and lets a force stop fall back to a cancel without a fallback body', async () => {
-        const {session, runId, finalizationRun, abortSession} = liveSession('session-provisional-force-stop');
-        try {
-          agentRoutesCancellationTestSeam.broadcastAnswer(session, 'body', finalizationRun, 'en', {provisional: true});
-          // The first stop is review-only whatever the review's state (a finished
-          // review keeps its verdict and the turn persists); only the next is a force stop.
-          await expect(agentRoutesCancellationTestSeam.cancelSessionRun(session.sessionId, runId))
-            .resolves.toMatchObject({outcome: 'review_stop_requested'});
-          expect(finalizationRun.controller.signal.aborted).toBe(false);
-          // The force stop first waits (up to the watchdog) for the run to commit.
-          const forced = await agentRoutesCancellationTestSeam.cancelSessionRun(session.sessionId, runId);
-          expect(forced).toMatchObject({outcome: 'cancelled', runStatus: 'cancelled'});
-          expect(finalizationRun.controller.signal.aborted).toBe(true);
-          expect(abortSession).toHaveBeenCalled();
-          expect(session.sseEventBuffer.map((event: any) => event.eventType)).toEqual(
-            ['conclusion', 'analysis_cancelled', 'end']);
-        } finally {
-          finalizationRun.release();
-          agentRoutesCancellationTestSeam.deleteSession(session.sessionId);
-        }
-      });
-
-    it('lets a finalized commit that lands during a force stop win over the stop', async () => {
-      agentRoutesCancellationTestSeam.setReviewStopWatchdogMs(5_000);
-      const {session, runId, run, finalizationRun, abortSession} = liveSession('session-provisional-force-commit');
-      try {
-        agentRoutesCancellationTestSeam.broadcastAnswer(session, 'body', finalizationRun, 'en', {provisional: true});
-        await agentRoutesCancellationTestSeam.cancelSessionRun(session.sessionId, runId);
-        const forced = agentRoutesCancellationTestSeam.cancelSessionRun(session.sessionId, runId);
-        // The review finished just before the save: the run claims and commits its turn.
-        expect(finalizationRun.claimTerminal('finalized')).toBe(true);
-        (run as {status: string}).status = 'completed';
-        session.status = 'completed';
-        finalizationRun.release();
-        await expect(forced).resolves.toMatchObject({outcome: 'committed', runStatus: 'completed'});
-        expect(finalizationRun.controller.signal.aborted).toBe(false);
-        expect(abortSession).not.toHaveBeenCalled();
-        expect(session.sseEventBuffer.map((event: any) => event.eventType)).not.toContain('analysis_cancelled');
-      } finally {
-        finalizationRun.release();
-        agentRoutesCancellationTestSeam.deleteSession(session.sessionId);
-      }
-    });
-
-    it('runs the fallback commit once when the watchdog elapses after a review-only stop', async () => {
-      const {session, runId, run, finalizationRun, abortSession} = liveSession('session-provisional-watchdog');
-      // Stands in for the executing run's commit (covered end to end over HTTP below).
-      const commit = jest.fn(() => {
-        if (!finalizationRun.claimTerminal('review_not_finished')) return false;
-        (run as {status: string}).status = 'completed';
-        session.status = 'completed';
-        return true;
-      });
-      finalizationRun.commitReviewNotFinished = commit;
-      try {
-        agentRoutesCancellationTestSeam.broadcastAnswer(session, 'body', finalizationRun, 'en', {provisional: true});
-        await agentRoutesCancellationTestSeam.cancelSessionRun(session.sessionId, runId);
-        await new Promise(resolve => setTimeout(resolve, 60));
-        expect(commit).toHaveBeenCalledTimes(1);
-        expect(finalizationRun.terminal).toBe('review_not_finished');
-        await expect(agentRoutesCancellationTestSeam.cancelSessionRun(session.sessionId, runId))
-          .resolves.toMatchObject({outcome: 'run_not_cancellable', runStatus: 'completed'});
-        expect(abortSession).not.toHaveBeenCalled();
-      } finally {
-        finalizationRun.release();
-        agentRoutesCancellationTestSeam.deleteSession(session.sessionId);
-      }
-    });
-
-    it.each([
-      ['private knowledge', {codeAwareMode: 'provider_send', codebaseIds: ['app-source']}, false],
-      ['revoked authorization', {}, true],
-    ] as const)('keeps the body live-only for %s: the watchdog becomes the full cancel', async (_label, extra, revoke) => {
-      const {session, runId, finalizationRun, abortSession} = liveSession(`session-provisional-excluded-${revoke}`, extra);
-      const commit = jest.fn(() => true);
-      finalizationRun.commitReviewNotFinished = commit;
-      try {
-        agentRoutesCancellationTestSeam.broadcastAnswer(session, 'body', finalizationRun, 'en', {provisional: true});
-        await agentRoutesCancellationTestSeam.cancelSessionRun(session.sessionId, runId);
-        if (revoke) {
-          jest.spyOn(contextAuthorization, 'assertCurrentAnalysisContextAuthorization').mockImplementation(() => {
-            throw new contextAuthorization.AnalysisContextAuthorizationChangedError();
-          });
-        }
-        await new Promise(resolve => setTimeout(resolve, 60));
-        expect(commit).not.toHaveBeenCalled();
-        expect(finalizationRun.controller.signal.aborted).toBe(true);
-        expect(abortSession).toHaveBeenCalled();
-        expect(session.status).toBe('cancelled');
-      } finally {
-        finalizationRun.release();
-        agentRoutesCancellationTestSeam.deleteSession(session.sessionId);
-      }
-    });
-
-    it('does not deliver a provisional answer for a deleted or superseded session', () => {
+    it('does not deliver an answer for a deleted or superseded session', () => {
       const {session, finalizationRun} = liveSession('session-provisional-deleted');
       try {
         agentRoutesCancellationTestSeam.deleteSession(session.sessionId);
-        expect(agentRoutesCancellationTestSeam.broadcastAnswer(session, 'body', finalizationRun, 'en', {provisional: true})).toBe(false);
-        expect(finalizationRun.stop.provisionalDelivered).toBe(false);
+        expect(agentRoutesCancellationTestSeam.broadcastAnswer(session, 'body', finalizationRun, 'en')).toBe(false);
         expect(session.sseEventBuffer).toEqual([]);
       } finally {
         finalizationRun.release();
       }
     });
 
-    it('keeps full cancellation before the provisional answer', async () => {
+    it('treats a stop as the full cancel', async () => {
       const {session, runId, finalizationRun, abortSession} = liveSession('session-provisional-full-cancel');
       try {
         const result = await agentRoutesCancellationTestSeam.cancelSessionRun(session.sessionId, runId);
@@ -851,16 +628,16 @@ describe('agent analyze cancellation races', () => {
       }
     });
 
-    it('keeps a private provisional answer live-only and owner-projected', () => {
+    it('keeps a private answer live-only and owner-projected', () => {
       process.env[ENTERPRISE_FEATURE_FLAG_ENV] = 'true';
       const persist = jest.spyOn(agentEventStore, 'persistSerializedAgentEvent').mockImplementation(() => undefined as never);
       const {session, finalizationRun} = liveSession('session-provisional-private',
         {codeAwareMode: 'provider_send', codebaseIds: ['app-source']});
       try {
         const body = 'The source marker explains the wait.';
-        agentRoutesCancellationTestSeam.broadcastAnswer(session, body, finalizationRun, 'en', {provisional: true});
+        agentRoutesCancellationTestSeam.broadcastAnswer(session, body, finalizationRun, 'en');
         const conclusion = session.sseEventBuffer.find((event: any) => event.eventType === 'conclusion');
-        expect(JSON.parse(conclusion.eventData).data).toEqual({provisional: true, verification: 'pending',
+        expect(JSON.parse(conclusion.eventData).data).toEqual({
           conclusion: projectOwnerConclusion({sessionId: session.sessionId, conclusion: body, success: true, language: 'en'})});
         expect(persist).not.toHaveBeenCalled();
       } finally {
@@ -869,12 +646,11 @@ describe('agent analyze cancellation races', () => {
       }
     });
 
-    it('ignores a provisional answer for a run that no longer owns the session', () => {
+    it('ignores an answer for a run that no longer owns the session', () => {
       const {session, finalizationRun} = liveSession('session-provisional-stale');
       try {
         session.activeRun = {...session.activeRun, runId: `${session.sessionId}:2`};
-        agentRoutesCancellationTestSeam.broadcastAnswer(session, 'late body', finalizationRun, 'en', {provisional: true});
-        expect(finalizationRun.stop.provisionalDelivered).toBe(false);
+        expect(agentRoutesCancellationTestSeam.broadcastAnswer(session, 'late body', finalizationRun, 'en')).toBe(false);
         expect(session.sseEventBuffer).toEqual([]);
       } finally {
         finalizationRun.release();
@@ -898,7 +674,7 @@ describe('agent analyze cancellation races', () => {
       process.env[ENTERPRISE_DB_PATH_ENV] = path.join(tmpDir, 'enterprise.sqlite');
       process.env[ENTERPRISE_DATA_DIR_ENV] = path.join(tmpDir, 'data');
       process.env.UPLOAD_DIR = path.join(tmpDir, 'uploads');
-      process.env.SMARTPERFETTO_AGENT_RUNTIME = 'claude-agent-sdk';
+      process.env.SMARTPERFETTO_LEGACY_AGENT_RUNTIME = 'claude-agent-sdk';
       process.env.SMARTPERFETTO_AI_ENABLED = 'true';
 
       await writeTraceMetadata({
@@ -1006,7 +782,7 @@ describe('agent analyze cancellation races', () => {
       process.env[ENTERPRISE_DB_PATH_ENV] = path.join(tmpDir, 'enterprise.sqlite');
       process.env[ENTERPRISE_DATA_DIR_ENV] = path.join(tmpDir, 'data');
       process.env.UPLOAD_DIR = path.join(tmpDir, 'uploads');
-      process.env.SMARTPERFETTO_AGENT_RUNTIME = 'claude-agent-sdk';
+      process.env.SMARTPERFETTO_LEGACY_AGENT_RUNTIME = 'claude-agent-sdk';
       process.env.SMARTPERFETTO_AI_ENABLED = 'true';
 
       await writeTraceMetadata({
@@ -1225,7 +1001,7 @@ describe('agent analyze cancellation races', () => {
       process.env[ENTERPRISE_DB_PATH_ENV] = path.join(tmpDir, 'enterprise.sqlite');
       process.env[ENTERPRISE_DATA_DIR_ENV] = path.join(tmpDir, 'data');
       process.env.UPLOAD_DIR = path.join(tmpDir, 'uploads');
-      process.env.SMARTPERFETTO_AGENT_RUNTIME = 'claude-agent-sdk';
+      process.env.SMARTPERFETTO_LEGACY_AGENT_RUNTIME = 'claude-agent-sdk';
       process.env.SMARTPERFETTO_AI_ENABLED = 'true';
 
       for (const id of [traceId, referenceTraceId]) {
@@ -1416,6 +1192,78 @@ describe('HTTP shared finalization ownership', () => {
     return {session, native, runId, analyze, orchestrator, attach};
   }
 
+  it.each([undefined, 60_000])('forwards the issued admission through the real HTTP options whitelist (timeout=%s)', async taskTimeoutMs => {
+    const id = 'http-issued-task-deadline';
+    const f = fixture(id);
+    const admittedAt = Date.now() - 5000;
+    f.session.activeRun.startedAt = admittedAt;
+    const scope = createRuntimeAdmissionScope({runId: f.runId, admittedAt, taskTimeoutMs, assertCurrent() {}});
+    const expected = readRuntimeAdmission(scope.bind({}, id), {runId: f.runId, sessionId: id});
+    f.attach({deadlineMs: scope.task?.facts.hardDeadlineAt});
+    let received: ReturnType<typeof readRuntimeAdmission>;
+    f.analyze.mockImplementation(async (_query, _session, _trace, options) => {
+      received = readRuntimeAdmission(options!, {runId: f.runId, sessionId: id});
+      return f.native;
+    });
+    jest.spyOn(finalization, 'finalizeAnalysisResult').mockImplementation(async input => {
+      expect(input.owner.signal.aborted).toBe(false);
+      expect(input.result.conclusion).toBe('exact\r\nbody');
+      input.owner.assertAuthorized();
+      input.context?.dispose();
+      return {result: input.result};
+    });
+    try {
+      await agentRoutesCancellationTestSeam.runAgentDrivenAnalysis(id, 'fact', 'trace-a', scope.bind({
+        runContext: f.session.activeRun, generateTracks: false, taskTimeoutMs: 600_000,
+      }, id));
+      expect(received).toBe(expected);
+      expect(received?.facts.admittedAt).toBe(admittedAt);
+      expect(received?.task?.facts.hardDeadlineAt).toBe(taskTimeoutMs === undefined ? undefined : admittedAt + 60_000);
+      expect(f.orchestrator.abortSession).not.toHaveBeenCalled();
+      // The route borrows the application-owned scope; only its owner disposes it.
+      expect(readRuntimeAdmission(scope.bind({}, id), {runId: f.runId, sessionId: id})).toBe(expected);
+    } finally {scope.dispose(); agentRoutesCancellationTestSeam.deleteSession(id);}
+  });
+
+  it.each([false, true])('forwards the run supplement sidecar through the explicit option chain and records delivered supplements (private=%s)', async isPrivate => {
+    const id = `http-run-supplement-${isPrivate}`;
+    const f = fixture(id);
+    if (isPrivate) {
+      f.session.activeRun.privateContext = {codebase: true, knowledge: false};
+      f.session.lastRun = f.session.activeRun;
+      f.session.runRegistry[f.runId] = f.session.activeRun;
+    }
+    f.attach({});
+    const channel = new RunSupplementChannel({runId: f.runId});
+    channel.bindClassifier(async () => ({disposition: 'in_place'}));
+    let steeredId = '';
+    channel.bindSteerTarget({steer: delivery => { steeredId = delivery.id; }, clear: () => undefined});
+    f.analyze.mockImplementation(async (_query, _session, _trace, options) => {
+      expect(options?.runSupplementChannel).toBe(channel);
+      channel.submit({idempotencyKey: 'a', text: 'note the binder'});
+      await new Promise(resolve => setImmediate(resolve));
+      channel.markDelivered(steeredId);
+      channel.assignRequestIndex(2);
+      return f.native;
+    });
+    let finalizedResult: AnalysisResult | undefined;
+    jest.spyOn(finalization, 'finalizeAnalysisResult').mockImplementation(async input => {
+      input.context?.dispose();
+      finalizedResult = input.result;
+      return {result: input.result};
+    });
+    try {
+      await agentRoutesCancellationTestSeam.runAgentDrivenAnalysis(id, 'fact', 'trace-a', {
+        runContext: f.session.activeRun, generateTracks: false, runSupplementChannel: channel,
+      });
+      expect(finalizedResult?.conclusion).toBe('exact\r\nbody');
+      const records = f.session.result?.runSupplements ?? finalizedResult?.runSupplements;
+      expect(records).toEqual([expect.objectContaining({deliveredRequestIndex: 2})]);
+      if (isPrivate) expect(records?.[0].text).toBeUndefined();
+      else expect(records?.[0].text).toBe('note the binder');
+    } finally { agentRoutesCancellationTestSeam.deleteSession(id); }
+  });
+
   it.each(['existing_only', 'unavailable', 'missing_context', 'expired'] as const)(
     'takes the exact result once and skips all hidden acquisition for %s', async mode => {
       const id = `http-native-${mode}`;
@@ -1565,7 +1413,7 @@ describe('HTTP shared finalization ownership', () => {
     it('streams no draft for a runtime without the reset contract', async () => {
       const id = 'http-draft-incapable';
       try {
-        const {writes} = await runWithDrafts(id, {runtimeKind: 'opencode'});
+        const {writes} = await runWithDrafts(id, {runtimeKind: OPENCODE_RUNTIME_KIND});
         expect(drafts(writes)).toEqual([]);
       } finally {agentRoutesCancellationTestSeam.deleteSession(id);}
     });
@@ -1772,4 +1620,61 @@ describe('HTTP shared finalization ownership', () => {
       expect(f.session.conclusionHistory).toEqual([]);
     } finally {agentRoutesCancellationTestSeam.deleteSession(id);}
   });
+  describe('issued HTTP handoff', () => {
+    let restoreClone: (() => void) | undefined;
+    beforeEach(() => {restoreClone = installCurrentRealmStructuredCloneForTest();});
+    afterEach(() => {restoreClone?.(); restoreClone = undefined;});
+
+    it('takes the candidate once through the real HTTP runner and shared finalizer, then persists only public output', async () => {
+      const id = 'http-native-object', f = fixture(id);
+      f.session.runtimeKind = 'openai-agents-sdk'; f.native.success = true; f.native.conclusion = 'Which interval should I inspect?';
+      let issued!: ReturnType<typeof attachIssuedAssistantEntryFixture>;
+      const registry = buildStrategyRegistrySnapshotFromDefinitions({definitions: [], overlayGeneration: 'http-native-object'});
+      f.analyze.mockImplementation(async () => {
+        issued = attachIssuedAssistantEntryFixture({result: f.native, runId: f.runId, registry, traceId: 'trace-a', authorizationFingerprint: 'fixed-auth'});
+        return f.native;
+      });
+      const actual = finalization.finalizeAnalysisResult;
+      const finalize = jest.spyOn(finalization, 'finalizeAnalysisResult').mockImplementation(async input => {
+        expect(input.result).toBe(f.native); expect(takeFinalizationContext(f.native)).toBeUndefined();
+        expect(input.context?.deliveryContext).toMatchObject({outputOrigin: 'sdk_final'});
+        return actual(input);
+      });
+      try {
+        await agentRoutesCancellationTestSeam.runAgentDrivenAnalysis(id, 'Inspect', 'trace-a', {runContext: f.session.activeRun, generateTracks: false});
+        expect(f.analyze).toHaveBeenCalledTimes(1); expect(finalize).toHaveBeenCalledTimes(1);
+        expect(f.session.result).toMatchObject({conclusion: 'Which interval should I inspect?', outputOrigin: 'sdk_final', completion: {status: 'completed'}});
+        expect(persistence.persistAgentTurn).toHaveBeenCalledTimes(1);
+        expect(persistence.persistAgentTurn).toHaveBeenCalledWith(expect.objectContaining({result: expect.objectContaining({outputOrigin: 'sdk_final'})}));
+        expect(() => finalize.mock.calls[0][0].context!.runId).toThrow('disposed');
+        expect(JSON.stringify(f.session.result)).not.toMatch(/rawArguments|nativeDocument|privateNativeDocument|referenceDictionary|semanticFrames|partSpans|quoteBindings|documentJson/);
+        const persisted = jest.mocked(persistence.persistAgentTurn).mock.calls[0][0];
+        expect(JSON.stringify(persisted.result)).not.toMatch(/rawArguments|nativeDocument|privateNativeDocument|referenceDictionary|semanticFrames|partSpans|quoteBindings|documentJson/);
+      } finally {issued?.cleanup(); agentRoutesCancellationTestSeam.deleteSession(id);}
+    });
+
+    it('disposes a late native result after HTTP cancellation without invoking finalization or overwriting output', async () => {
+      const id = 'http-native-object-late', f = fixture(id);
+      f.session.runtimeKind = 'openai-agents-sdk'; f.native.success = true; f.native.conclusion = 'Late clarification?';
+      let issued!: ReturnType<typeof attachIssuedAssistantEntryFixture>;
+      let entered!: () => void, release!: () => void;
+      const started = new Promise<void>(resolve => {entered = resolve;}), finish = new Promise<void>(resolve => {release = resolve;});
+      const registry = buildStrategyRegistrySnapshotFromDefinitions({definitions: [], overlayGeneration: 'http-native-object-late'});
+      f.analyze.mockImplementation(async () => {
+        issued = attachIssuedAssistantEntryFixture({result: f.native, runId: f.runId, registry, traceId: 'trace-a', authorizationFingerprint: 'fixed-auth'});
+        entered(); await finish; return f.native;
+      });
+      const finalize = jest.spyOn(finalization, 'finalizeAnalysisResult');
+      const pending = agentRoutesCancellationTestSeam.runAgentDrivenAnalysis(id, 'Inspect', 'trace-a', {runContext: f.session.activeRun, generateTracks: false});
+      try {
+        await started; await agentRoutesCancellationTestSeam.cancelSessionRun(id, f.runId, 'cancel native');
+        release(); await pending;
+        expect(finalize).not.toHaveBeenCalled(); expect(persistence.persistAgentTurn).not.toHaveBeenCalled();
+        expect(f.session.result).toBeUndefined(); expect(f.session.conclusionHistory).toEqual([]);
+        expect(takeFinalizationContext(f.native)).toBeUndefined();
+        expect(f.analyze).toHaveBeenCalledTimes(1);
+      } finally {release(); await pending.catch(() => undefined); issued?.cleanup(); agentRoutesCancellationTestSeam.deleteSession(id);}
+    });
+  });
+
 });

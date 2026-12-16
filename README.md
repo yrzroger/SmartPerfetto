@@ -79,10 +79,9 @@ Register the public Android Internals Wiki (or your own team documents) as a doc
   knowledge base is background, never a substitute for current-trace evidence.
   See [Private Knowledge](docs/getting-started/private-knowledge.en.md) and
   [Android Internals Knowledge](docs/getting-started/android-internals-knowledge.en.md).
-- Delivers first, verifies after: the Claude and OpenAI runtimes stream the
-  answer as a draft while it is written. A finished answer remains readable
-  while an eligible, budgeted no-tool review checks it. Stopping that review
-  keeps the answer; full and forced stops have separate semantics.
+- Streams the answer as it is written: a live draft that the finished answer
+  replaces as soon as the run completes, with no extra review call after it.
+  Stop cancels the run, and you can send more context to a running analysis.
 - Opens a critical-path wait-chain drawer on a selected `thread_state`, and a
   flamegraph page for CPU call-stack hotspots, both with a rule-based fallback
   AI summary. See [Critical Path And Flamegraph](docs/getting-started/critical-path-and-flamegraph.en.md).
@@ -90,7 +89,7 @@ Register the public Android Internals Wiki (or your own team documents) as a doc
   presets or your own config, optionally analyzing right after capture.
 - Sends UI selections as identity and time bounds only; the backend re-queries
   descriptive facts and runs `/anr` or `/jank` through the same evidence and
-  verification pipeline.
+  finalization pipeline.
 - Supports the browser UI, the `smp` CLI, and HTTP/SSE integration. See the
   [Feature Overview](docs/getting-started/features.en.md) for the complete scope.
 
@@ -127,11 +126,10 @@ If npm reports that dependency install scripts were blocked or skipped, review
 those scripts and retry with approval limited to the required packages:
 
 ```bash
-npm install -g @gracker/smartperfetto --allow-scripts=better-sqlite3,opencode-ai
+npm install -g @gracker/smartperfetto --allow-scripts=better-sqlite3
 ```
 
-`better-sqlite3` provides the native SQLite binding used by core CLI commands;
-`opencode-ai` needs its install script when selecting the OpenCode runtime.
+`better-sqlite3` provides the native SQLite binding used by core CLI commands.
 Package-publisher approvals do not approve scripts for your installation. See
 [npm's install policy](https://docs.npmjs.com/cli/install/) and the
 [CLI installation guide](docs/reference/cli.en.md#when-npm-blocks-install-scripts)
@@ -142,13 +140,13 @@ The complete prerequisites and distribution choices are in the
 
 ### 2. Configure One AI Provider
 
-After the Web UI starts, open **AI Assistant Settings → Providers**, add one
-provider, save it, test it, and activate it. Local source runs may instead configure explicit provider credentials in
-`backend/.env`. Claude Code login does not configure the SDK. Do not configure every
-runtime for the first launch; choose one provider path and follow the
-[Configuration Guide](docs/getting-started/configuration.en.md). Advanced
-Qoder users can also route models through the documented BYOK policy while
-keeping Qoder PAT or `qodercli` authentication separate. Saved providers also
+After the Web UI starts, open **Settings → Providers** in the home page sidebar,
+then add, save, test, and activate a provider before loading a trace. You can also
+open **AI Assistant** in the top bar and choose **Providers** in AI Conversation.
+Local source runs can configure explicit provider credentials in
+`backend/.env`. Claude Code login is not a model configuration. Analysis runs on
+Pi Agent Core, so for the first launch choose one provider path and follow the
+[Configuration Guide](docs/getting-started/configuration.en.md). Saved providers also
 refresh their model suggestions from supported provider catalogs with a bounded
 cache; unsupported or unavailable catalogs keep the curated preset list.
 
@@ -164,12 +162,8 @@ Pi users can configure reasoning in model JSON; see the [Pi configuration](docs/
 4. Ask a question such as `Analyze scrolling jank`, `Why is startup slow?`, or
    `Analyze the ANR in this trace`.
 
-Server verification details are collapsed by default; expand them to read the full record. Verification warnings remain visible. Completed analyses are delivered normally, with verification concerns and coverage gaps labelled separately for users to assess against the evidence.
-Web, CLI and exported reports retain each claim's evidence and verification
-status. A malformed claim leaves other valid claims eligible for checking;
-missing proof and a contradicted claim remain distinct outcomes.
-Explicitly bound numeric displays are checked against captured evidence before semantic review, including unit conversion and rounding; model agreement cannot override a wrong display. Raw citations and propositions retain full precision. Correct formatting proves neither scope nor causality; older output retains the conservative rounding-warning path.
-Final conclusions retain all material findings, supporting evidence and limitations within the requested scope, even when intermediate tables are hidden. Length alone does not justify dropping findings or claims.
+Numbers and units come from Skill and SQL results; answers prefer the units and totals a Skill reports over values re-derived from raw rows, and treat missing data as unknown. The server does not re-check each sentence: delivery details (collapsed by default) record native completion, dual-trace comparison identity and, for code-aware runs, whether written source locations match source this run read. Their warnings remain visible. Results saved by earlier versions keep their stored claim evidence and verification status.
+Final conclusions retain all material findings, supporting evidence and limitations within the requested scope, even when intermediate tables are hidden. Length alone does not justify dropping findings.
 Final answers prefer compact tables for comparable metrics, phase timings and trace differences, alongside explanations and evidence references. Single values and questions better answered in prose remain free-form.
 HTML reports retain captured table columns, nested values and provenance. Metric tables show declared units and explicit warning labels; ordinary observations carry no health verdict. Save HTML uses a local browser download, and printing expands captured details. See [HTML analysis reports](docs/getting-started/features.en.md#5-html-analysis-reports) for historical report limits.
 
@@ -183,7 +177,8 @@ smp run trace.pftrace "Analyze scrolling jank"
 ```
 
 Incomplete CLI runs show the termination reason and available diagnostics;
-a report body can still fail evidence or declaration checks. See the
+a delivered body can still carry a comparison-identity or source-citation
+warning. See the
 [CLI result guidance](docs/reference/cli.en.md#global-options).
 
 ## Documentation

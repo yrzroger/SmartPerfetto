@@ -6,11 +6,11 @@ import {
   runtimeModelCallInputBytesBucket,
   runtimeOutcomeFromError,
   startRuntimeModelCall,
-  type RuntimeModelCallPurpose,
   type RuntimeModelCallStart,
+  type RuntimeModelCallReasoning,
+  type RuntimeModelReasoningEffort,
   type RuntimePerformanceRecorder,
 } from './runtimePerformance';
-import type {OpenAITextRequestPurpose} from '../services/providerManager/openAiChatCompletionsCompat';
 
 export interface IntentTransportInput {
   prompt: string;
@@ -24,8 +24,8 @@ export interface IntentTransportInput {
 }
 
 export interface IntentTransportObserver {
-  /** Whether the request carried a reasoning control (`disabled`) or left the provider default. */
-  reasoning?(policy: 'provider_default' | 'disabled'): void;
+  /** Controls sent in this request, not a claim about the server's internal thinking. */
+  reasoning?(policy: RuntimeModelCallReasoning, effort?: RuntimeModelReasoningEffort): void;
   /** The first provider output of the reply (text, reasoning or tool call). */
   firstOutput?(): void;
   /** Provider-reported usage object, exactly as returned. */
@@ -42,26 +42,8 @@ export type IntentTransportUnavailableReason =
   | 'output_limit';
 
 export type IntentTransportResult =
-  | {status: 'ok'; text: string; actualModel?: string; finishReason?: string; attempts?: number}
+  | {status: 'ok'; text: string; actualModel?: string; modelSource?: 'provider_reported'; finishReason?: string; attempts?: number}
   | {status: 'unavailable'; reason: IntentTransportUnavailableReason; httpStatus?: number; attempts?: number};
-
-/**
- * The one closed mapping from a run's model-call purpose to the provider
- * controls a no-tool text request may carry. An answer turn has none: it keeps
- * the provider's own reasoning policy.
- */
-const OPENAI_TEXT_REQUEST_PURPOSES: Readonly<Record<RuntimeModelCallPurpose, OpenAITextRequestPurpose | undefined>> =
-  Object.freeze({
-    classification: 'classification',
-    review: 'final_semantic',
-    declaration_repair: 'declaration_repair',
-    continuation: 'continuation',
-    answer_turn: undefined,
-  });
-
-export function openAiTextRequestPurposeFor(purpose: RuntimeModelCallPurpose): OpenAITextRequestPurpose | undefined {
-  return OPENAI_TEXT_REQUEST_PURPOSES[purpose];
-}
 
 /** Error codes Node and undici give a request that ran out of time rather than failed. */
 const TIMEOUT_ERROR_CODES = new Set([
@@ -86,10 +68,9 @@ export function intentTransportErrorReason(error: unknown): 'timeout' | 'provide
 }
 
 /**
- * Why a Claude-protocol SDK `result` message (Claude Agent SDK, Qoder) is not
- * a usable success. The CLI reports a provider API error as a result with
- * `is_error: true`, and an execution failure as `error_during_execution`:
- * both are provider failures, read from the structured fields only. A refusal
+ * Why a Claude Agent SDK `result` message is not a usable success. The CLI
+ * reports a provider API error as a result with `is_error: true`, and an
+ * execution failure as `error_during_execution`: both are provider failures, read from the structured fields only. A refusal
  * or any other shape stays an invalid response.
  */
 export function sdkResultFailureReason(message: {subtype?: unknown; is_error?: unknown; stop_reason?: unknown}):
@@ -217,7 +198,7 @@ export async function runIntentTransport(
 export function intentTransportTextResult(
   text: string,
   input: Pick<IntentTransportInput, 'outputByteLimit'>,
-  receipt: {actualModel?: string; finishReason?: string} = {},
+  receipt: {actualModel?: string; modelSource?: 'provider_reported'; finishReason?: string} = {},
 ): IntentTransportResult {
   if (!text.trim()) return {status: 'unavailable', reason: 'invalid_response'};
   if (Buffer.byteLength(text, 'utf8') > input.outputByteLimit) {
@@ -246,21 +227,24 @@ export async function dispatchWithModelCallRecord(
   const span = startRuntimeModelCall(recorder, {
     inputBytesBucket: runtimeModelCallInputBytesBucket(intentTransportInputBytes(input)), ...call,
   });
-  let reasoning: 'provider_default' | 'disabled' | undefined;
+  let reasoning: RuntimeModelCallReasoning | undefined;
+  let reasoningEffort: RuntimeModelReasoningEffort | undefined;
   let usage: unknown;
   const observer: IntentTransportObserver = {
     firstOutput: () => span.recordFirstOutput(),
     usage: value => { usage = value; },
-    reasoning: policy => { reasoning = policy; },
+    reasoning: (policy, effort) => { reasoning = policy; reasoningEffort = effort; },
   };
   try {
     const result = await dispatch({...input, observer});
     span.end({outcome: result.status === 'ok' ? 'ok' : input.signal?.aborted ? 'cancelled' : 'error',
-      ...(result.status === 'ok' && result.actualModel ? {model: result.actualModel} : {}),
-      ...(reasoning ? {reasoning} : {}), usage});
+      ...(result.status === 'ok' && result.actualModel ? {model: result.actualModel,
+        ...(result.modelSource === 'provider_reported' ? {modelSource: 'provider_reported' as const} : {})} : {}),
+      ...(reasoning ? {reasoning} : {}), ...(reasoningEffort ? {reasoningEffort} : {}), usage});
     return result;
   } catch (error) {
-    span.end({outcome: runtimeOutcomeFromError(error, input.signal), ...(reasoning ? {reasoning} : {}), usage});
+    span.end({outcome: runtimeOutcomeFromError(error, input.signal), ...(reasoning ? {reasoning} : {}),
+      ...(reasoningEffort ? {reasoningEffort} : {}), usage});
     throw error;
   }
 }

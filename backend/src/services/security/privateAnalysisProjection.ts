@@ -2,6 +2,7 @@
 // Copyright (C) 2024-2026 Gracker (Chris)
 // This file is part of SmartPerfetto. See LICENSE for details.
 
+import {copyMemoryResultStamp} from '../memory/memoryGovernance';
 import {localize, type OutputLanguage} from '../../agentv3/outputLanguage';
 import type {SessionStateSnapshot} from '../../agentv3/sessionStateSnapshot';
 import type {AnalysisResult} from '../../agent/core/orchestratorTypes';
@@ -40,6 +41,7 @@ function privateControl<T extends string>(value: unknown, allowed: readonly T[],
 
 const SAFE_TERMINATION_REASONS = new Set([
   'max_turns',
+  'max_context_tokens',
   'max_budget_usd',
   'max_structured_output_retries',
   'execution_error',
@@ -47,6 +49,7 @@ const SAFE_TERMINATION_REASONS = new Set([
   'quality_gate_failed',
   'plan_incomplete',
   'review_not_finished',
+  'user_requested',
 ]);
 const MAX_PRIVATE_PROVENANCE_IDS = 100;
 const MAX_PRIVATE_DISPLAY_NAME = 120;
@@ -772,6 +775,8 @@ export function projectPrivateAnalysisResult(
       ? {terminationMessage: projectPrivateTerminationMessage(result.terminationMessage, language, result, sessionId)}
       : {}),
     ...(result.quickRun ? {quickRun: result.quickRun} : {}),
+    // The record of what entered the run, never its private text.
+    ...(result.runSupplements?.length ? {runSupplements: result.runSupplements.map(({text: _text, ...record}) => record)} : {}),
     ...(conclusionContract ? {conclusionContract} : {}),
     ...(claimSupport ? {claimSupport} : {}),
     ...(claimVerificationResult ? {claimVerificationResult} : {}),
@@ -824,6 +829,7 @@ export function copyAnalysisResultForSnapshot(result: AnalysisResult): AnalysisR
     ...(result.analysisReceipt !== undefined ? {analysisReceipt: result.analysisReceipt} : {}),
     ...(result.uiActionProposals !== undefined ? {uiActionProposals: result.uiActionProposals} : {}),
     ...(result.quickRun !== undefined ? {quickRun: result.quickRun} : {}),
+    ...(result.runSupplements !== undefined ? {runSupplements: result.runSupplements} : {}),
     ...(result.smartScenePreview !== undefined ? {smartScenePreview: result.smartScenePreview} : {}),
     ...(result.sceneTimeline !== undefined ? {sceneTimeline: structuredClone(result.sceneTimeline)} : {}),
     ...(result.sceneReport !== undefined ? {sceneReport: {...result.sceneReport}} : {}),
@@ -951,7 +957,9 @@ export function projectPrivateSessionStateSnapshot(
 
 /** Owner-authenticated surfaces retain source quotations; strict projectors remain the log/public default. */
 export function projectOwnerAnalysisResult(...args: Parameters<typeof projectPrivateAnalysisResult>): AnalysisResult {
-  return withOwnerCodeAwareProjection(() => projectPrivateAnalysisResult(...args));
+  const projected = withOwnerCodeAwareProjection(() => projectPrivateAnalysisResult(...args));
+  copyMemoryResultStamp(args[1], projected);
+  return projected;
 }
 /**
  * A stored result as every owner surface serves it: the owner projection for a
@@ -961,18 +969,21 @@ export function projectOwnerAnalysisResult(...args: Parameters<typeof projectPri
 export function projectStoredAnalysisResultForOwner(
   restricted: boolean, sessionId: string, result: AnalysisResult, language: OutputLanguage,
 ): AnalysisResult {
-  return restricted
+  const projected = restricted
     ? projectOwnerAnalysisResult(sessionId, result, language)
     : copyAnalysisResultForSnapshot(result);
+  copyMemoryResultStamp(result, projected);
+  return projected;
 }
 export function projectOwnerConclusion(...args: Parameters<typeof projectPrivateConclusion>): string {
   return withOwnerCodeAwareProjection(() => projectPrivateConclusion(...args));
 }
 /**
- * A provisional answer uses exactly the projection its terminal conclusion will
- * get: owner projection for private-knowledge runs, the canonical body otherwise.
+ * An answer delivered ahead of its terminal event uses exactly the projection
+ * its terminal conclusion will get: owner projection for private-knowledge
+ * runs, the canonical body otherwise.
  */
-export function projectOwnerProvisionalConclusion(
+export function projectOwnerAnswerConclusion(
   privateKnowledge: boolean, sessionId: string, conclusion: string, language: OutputLanguage,
 ): string {
   return privateKnowledge ? projectOwnerConclusion({sessionId, conclusion, success: true, language}) : conclusion;
@@ -1021,14 +1032,6 @@ export function projectOwnerConclusionContract(
 ): ReturnType<typeof projectPrivateConclusionContract> {
   return withOwnerCodeAwareProjection(() => projectPrivateConclusionContract(...args));
 }
-
-export function projectOwnerClaimVerification(...args: Parameters<typeof projectPrivateClaimVerification>): ReturnType<typeof projectPrivateClaimVerification> {
-  return withOwnerCodeAwareProjection(() => projectPrivateClaimVerification(...args));
-}
-export function projectOwnerClaimSupport(...args: Parameters<typeof projectPrivateClaimSupport>): ReturnType<typeof projectPrivateClaimSupport> {
-  return withOwnerCodeAwareProjection(() => projectPrivateClaimSupport(...args));
-}
-
 
 export function projectOwnerAnalysisError(sessionId: string | undefined, error: unknown, language: OutputLanguage): string {
   const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';

@@ -31,6 +31,82 @@ function recordEmptyRegistry(builder: RunManifestBuilder): void {
   builder.recordSkillRegistry({registryFingerprint: 'registry-a', skills: []});
 }
 
+describe('run-bound declaration syntax attribution', () => {
+  it.each(['authored_claim_document_v2', 'authored_claim_document_v2_dual'] as const)(
+  'captures %s with authoring v2 once and preserves unknown historical fields', mode => {
+    const legacy = createBuilder(); recordEmptyRegistry(legacy);
+    expect(legacy.seal()).not.toHaveProperty('finalSubmission');
+    const builder = createBuilder(); recordEmptyRegistry(builder);
+    const identity = {runtime: 'qoder-agent-sdk' as const, providerId: 'provider-a'};
+    builder.recordRuntime({...identity, finalSubmission: mode, conclusionDeclarationSyntax: 'authoring_v2'});
+    builder.recordRuntime({...identity, model: 'resolved-model'});
+    expect(() => builder.recordRuntime({...identity, finalSubmission: 'authored_claim_document_v1'}))
+      .toThrow('run_manifest_final_submission_changed');
+    expect(() => builder.recordRuntime({...identity, finalSubmission: mode === 'authored_claim_document_v2'
+      ? 'authored_claim_document_v2_dual' : 'authored_claim_document_v2'})).toThrow('run_manifest_final_submission_changed');
+    expect(builder.seal()).toMatchObject({finalSubmission: mode,
+      conclusionDeclarationSyntax: 'authoring_v2', model: 'resolved-model'});
+  });
+
+  it.each(['canonical_v1', 'authoring_v1'] as const)('rejects native v2 paired with %s without recording it', syntax => {
+    const builder = createBuilder(); recordEmptyRegistry(builder);
+    const identity = {runtime: 'qoder-agent-sdk' as const, providerId: 'provider-a'};
+    expect(() => builder.recordRuntime({...identity, finalSubmission: 'authored_claim_document_v2', conclusionDeclarationSyntax: syntax}))
+      .toThrow('run_manifest_output_config_conflict');
+    expect(builder.seal()).not.toHaveProperty('finalSubmission');
+    const dual = createBuilder(); recordEmptyRegistry(dual);
+    expect(() => dual.recordRuntime({...identity, finalSubmission: 'authored_claim_document_v2_dual', conclusionDeclarationSyntax: syntax}))
+      .toThrow('run_manifest_output_config_conflict');
+    expect(dual.seal()).not.toHaveProperty('finalSubmission');
+  });
+
+
+  it.each(['assistant_text', 'authored_claim_document_v1'] as const)(
+    'records captured %s without fabricating adoption or migrating older manifests', finalSubmission => {
+      const legacy = createBuilder(); recordEmptyRegistry(legacy);
+      expect(legacy.seal()).not.toHaveProperty('finalSubmission');
+      const builder = createBuilder(); recordEmptyRegistry(builder);
+      const identity = {runtime: 'qoder-agent-sdk' as const, providerId: 'provider-a'};
+      builder.recordRuntime({...identity, finalSubmission, conclusionDeclarationSyntax: 'canonical_v1'});
+      builder.recordRuntime({...identity, model: 'resolved-model', finalSubmission: undefined});
+      expect(() => builder.recordRuntime({...identity,
+        finalSubmission: finalSubmission === 'assistant_text' ? 'authored_claim_document_v1' : 'assistant_text'}))
+        .toThrow('run_manifest_final_submission_changed');
+      expect(() => builder.recordRuntime({...identity, finalSubmission: 'PRIVATE_CANARY' as any}))
+        .toThrow('run_manifest_final_submission_invalid');
+      const manifest = builder.seal();
+      expect(manifest).toMatchObject({finalSubmission, conclusionDeclarationSyntax: 'canonical_v1', model: 'resolved-model'});
+      expect(manifest).not.toHaveProperty('actualFinalSubmission');
+      expect(JSON.stringify(manifest)).not.toContain('PRIVATE_CANARY');
+    });
+
+  it('rejects conflicting captured output settings without partially recording them', () => {
+    const builder = createBuilder(); recordEmptyRegistry(builder);
+    const identity = {runtime: 'qoder-agent-sdk' as const, providerId: 'provider-a'};
+    builder.recordRuntime({...identity, conclusionDeclarationSyntax: 'authoring_v2'});
+    expect(() => builder.recordRuntime({...identity, finalSubmission: 'authored_claim_document_v1'}))
+      .toThrow('run_manifest_output_config_conflict');
+    expect(builder.seal()).not.toHaveProperty('finalSubmission');
+  });
+
+  it.each(['authoring_v1', 'authoring_v2'] as const)('records the prompt owner\'s %s once without guessing a value for old runs', syntax => {
+    const legacy = createBuilder(); recordEmptyRegistry(legacy);
+    expect(legacy.seal()).not.toHaveProperty('conclusionDeclarationSyntax');
+    const builder = createBuilder(); recordEmptyRegistry(builder);
+    const identity = {runtime: 'qoder-agent-sdk' as const, providerId: 'provider-a'};
+    builder.recordRuntime({...identity, conclusionDeclarationSyntax: syntax});
+    builder.recordRuntime({...identity, model: 'resolved-model', conclusionDeclarationSyntax: undefined});
+    expect(() => builder.recordRuntime({...identity, conclusionDeclarationSyntax: 'canonical_v1'}))
+      .toThrow('run_manifest_declaration_syntax_changed');
+    expect(() => builder.recordRuntime({...identity, conclusionDeclarationSyntax: syntax === 'authoring_v1' ? 'authoring_v2' : 'authoring_v1'}))
+      .toThrow('run_manifest_declaration_syntax_changed');
+    expect(() => builder.recordRuntime({...identity, conclusionDeclarationSyntax: 'PRIVATE_CANARY' as any}))
+      .toThrow('run_manifest_declaration_syntax_invalid');
+    expect(builder.seal()).toMatchObject({conclusionDeclarationSyntax: syntax, model: 'resolved-model'});
+    expect(JSON.stringify(builder.seal())).not.toContain('PRIVATE_CANARY');
+  });
+});
+
 function capabilityAttribution(
   outcome: 'hit' | 'miss' | 'bypass',
   overrides: Record<string, unknown> = {},

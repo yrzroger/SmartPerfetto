@@ -2,9 +2,9 @@
 // Copyright (C) 2024-2026 Gracker (Chris)
 // This file is part of SmartPerfetto. See LICENSE for details.
 
-import {claudeSdkQuery as sdkQuery} from '../../agentRuntime/engines/claude/claudeSdkQuery';
+import {runResolvedOneShot} from '../oneShotModelCall';
 
-import {createSdkEnv, getSdkBinaryOption} from '../../agentv3/claudeConfig';
+const NO_JSON_DETAILS = 'no JSON object in agent response';
 
 export type StructuredReviewExecutionResult =
   | {ok: true; value: Record<string, unknown>}
@@ -17,107 +17,46 @@ export type StructuredReviewExecutionResult =
 export interface StructuredReviewExecutionOptions {
   prompt: string;
   logPrefix: string;
-  defaultModel: string;
   timeoutMs: number;
-  maxTurns: number;
-  model?: string;
 }
 
 /**
- * Shared no-tool structured review execution for learning pipelines.
+ * Shared no-tool structured review execution for learning pipelines, on the
+ * active provider's runtime. Details carry a reason code, never model output.
  */
 export async function executeStructuredReview(
   input: StructuredReviewExecutionOptions,
 ): Promise<StructuredReviewExecutionResult> {
-  const model = input.model ??
-    process.env.CLAUDE_LIGHT_MODEL ??
-    input.defaultModel;
-  let sdkEnv: ReturnType<typeof createSdkEnv>;
-  try {
-    // Follows the active provider, which an unreadable providers.json leaves
-    // unknown; report that as this review's failure rather than rejecting.
-    sdkEnv = createSdkEnv();
-  } catch (error) {
-    return {ok: false, reason: 'sdk_error', details: errorMessage(error)};
-  }
-  const stream = sdkQuery({
+  const outcome = await runResolvedOneShot({
     prompt: input.prompt,
-    options: {
-      model,
-      maxTurns: input.maxTurns,
-      settingSources: [],
-      tools: [],
-      permissionMode: 'bypassPermissions' as const,
-      allowDangerouslySkipPermissions: true,
-      env: sdkEnv,
-      stderr: (data: string) => {
-        console.warn(`[${input.logPrefix}] SDK stderr: ${data.trimEnd()}`);
-      },
-      ...getSdkBinaryOption(sdkEnv),
-    },
+    tier: 'light',
+    timeoutMs: input.timeoutMs,
+    logLabel: input.logPrefix,
   });
-
-  let result = '';
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    console.warn(
-      `[${input.logPrefix}] timed out after ${input.timeoutMs / 1000}s`,
-    );
-    try {
-      stream.close();
-    } catch {
-      // Best-effort cancellation; the timeout result remains authoritative.
-    }
-  }, input.timeoutMs);
-
-  try {
-    for await (const message of stream) {
-      if (timedOut) break;
-      if (
-        message.type === 'result' &&
-        (message as {subtype?: string}).subtype === 'success'
-      ) {
-        result = (message as {result?: string}).result ?? '';
-      }
-    }
-  } catch (error) {
-    if (timedOut) {
-      return {
-        ok: false,
-        reason: 'sdk_timeout',
-        details: `${input.timeoutMs}ms budget exhausted`,
-      };
-    }
-    return {
-      ok: false,
-      reason: 'sdk_error',
-      details: errorMessage(error),
-    };
-  } finally {
-    clearTimeout(timer);
-    try {
-      stream.close();
-    } catch {
-      // The execution result above remains authoritative.
+  if (!outcome.ok) {
+    switch (outcome.reason) {
+      case 'timed_out':
+        return {
+          ok: false,
+          reason: 'sdk_timeout',
+          details: `${input.timeoutMs}ms budget exhausted`,
+        };
+      case 'empty_response':
+        return {ok: false, reason: 'sdk_invalid', details: NO_JSON_DETAILS};
+      case 'runtime_not_supported':
+        return {
+          ok: false,
+          reason: 'sdk_error',
+          details: `runtime_not_supported: ${outcome.runtime ?? 'unknown'}`,
+        };
+      default:
+        return {ok: false, reason: 'sdk_error', details: outcome.reason};
     }
   }
-
-  if (timedOut) {
-    return {
-      ok: false,
-      reason: 'sdk_timeout',
-      details: `${input.timeoutMs}ms budget exhausted`,
-    };
-  }
-  const parsed = extractFirstJsonObject(result);
+  const parsed = extractFirstJsonObject(outcome.text);
   return parsed
     ? {ok: true, value: parsed}
-    : {
-        ok: false,
-        reason: 'sdk_invalid',
-        details: 'no JSON object in agent response',
-      };
+    : {ok: false, reason: 'sdk_invalid', details: NO_JSON_DETAILS};
 }
 
 export function extractFirstJsonObject(
@@ -159,8 +98,4 @@ export function extractFirstJsonObject(
     }
   }
   return null;
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

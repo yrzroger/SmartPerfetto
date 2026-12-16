@@ -21,6 +21,9 @@ import {
   SECRET_STORE_DIR_ENV,
 } from '../localSecretStore';
 import { resetProviderService } from '../index';
+import { PI_CATALOG_ROUTES } from '../providerTypes';
+import { previousProviderAgentRuntime } from '../providerRuntimeMatrix';
+import type { ProviderType } from '../types';
 
 const originalEnv = {
   enterprise: process.env[ENTERPRISE_FEATURE_FLAG_ENV],
@@ -62,6 +65,19 @@ describe('Provider Routes', () => {
     restoreEnvValue('SMARTPERFETTO_AI_ENABLED', originalEnv.aiEnabled);
     resetProviderService();
     await fsp.rm(dir, { recursive: true, force: true });
+  });
+
+  it('refuses a local AI tool scan or import without a local page origin', async () => {
+    for (const route of ['scan', 'import']) {
+      const res = await request(appServer).post(`/api/v1/providers/local-import/${route}`).send({});
+      expect(res.status).toBe(403);
+      expect(res.body.code).toBe('LOCAL_AI_IMPORT_UNAVAILABLE');
+    }
+    const foreign = await request(appServer)
+      .post('/api/v1/providers/local-import/scan')
+      .set('Origin', 'https://attacker.example.com')
+      .send({});
+    expect(foreign.status).toBe(403);
   });
 
   function restoreEnvValue(key: string, value: string | undefined): void {
@@ -193,8 +209,28 @@ describe('Provider Routes', () => {
       requiredFields: [],
       defaultModels: { primary: '', light: '' },
       availableModels: [],
-      defaultConnection: { agentRuntime: 'claude-agent-sdk' },
+      defaultConnection: { agentRuntime: 'pi-agent-core' },
     });
+    // Each template carries the runtimes its type may select: Pi only. The hidden
+    // legacy engines are never offered, and no template defaults to a retired runtime.
+    for (const template of res.body.templates as Array<{type: string; supportedRuntimes: string[];
+      defaultConnection?: {agentRuntime?: string}}>) {
+      expect(template.supportedRuntimes).toEqual(['pi-agent-core']);
+      expect([undefined, 'pi-agent-core']).toContain(template.defaultConnection?.agentRuntime);
+    }
+  });
+
+  it('lists each provider with the runtimes its type may select', async () => {
+    await request(appServer).post('/api/v1/providers').send({
+      name: 'DeepSeek Pi', category: 'official', type: 'deepseek',
+      models: {primary: 'deepseek-flash', light: 'deepseek-flash'},
+      connection: {apiKey: 'sk-deepseek-test', agentRuntime: 'pi-agent-core'},
+    });
+    const res = await request(appServer).get('/api/v1/providers');
+    expect(res.status).toBe(200);
+    const provider = res.body.providers.find((item: {name: string}) => item.name === 'DeepSeek Pi');
+    expect(provider.supportedRuntimes).toEqual(['pi-agent-core']);
+    expect(JSON.stringify(provider)).not.toContain('sk-deepseek-test');
   });
 
   it('keeps live model suggestions isolated to the saved provider ID', async () => {
@@ -316,7 +352,7 @@ describe('Provider Routes', () => {
     expect(effectiveRes.body.source).toBe('provider-manager');
   });
 
-  it('POST /:id/runtime switches provider SDK runtime', async () => {
+  it('POST /:id/runtime accepts a retired runtime and lands on Pi on that runtime\'s endpoint', async () => {
     const createRes = await request(appServer).post('/api/v1/providers').send({
       name: 'DeepSeek Dual',
       category: 'official',
@@ -336,7 +372,8 @@ describe('Provider Routes', () => {
       .send({ agentRuntime: 'openai-agents-sdk' });
 
     expect(runtimeRes.status).toBe(200);
-    expect(runtimeRes.body.provider.connection.agentRuntime).toBe('openai-agents-sdk');
+    expect(runtimeRes.body.provider.connection).toMatchObject({agentRuntime: 'pi-agent-core', apiSurface: 'openai'});
+    expect(runtimeRes.body.provider.supportedRuntimes).toEqual(['pi-agent-core']);
   });
 
   it('POST /:id/runtime rejects unsupported SDK runtime for provider type', async () => {
@@ -357,17 +394,17 @@ describe('Provider Routes', () => {
     expect(runtimeRes.body.error).toMatch(/does not support openai-agents-sdk/);
   });
 
-  it('POST /:id/runtime rejects public Pi runtime for non-custom providers', async () => {
+  it('POST /:id/runtime accepts Pi for a provider type without a Pi catalog route', async () => {
     const createRes = await request(appServer).post('/api/v1/providers').send({
-      name: 'DeepSeek Dual',
+      name: 'Qwen Dual',
       category: 'official',
-      type: 'deepseek',
-      models: { primary: 'deepseek-v4-pro', light: 'deepseek-v4-flash' },
+      type: 'qwen',
+      models: { primary: 'qwen3.8-flash', light: 'qwen3.8-flash' },
       connection: {
-        apiKey: 'sk-deepseek-test',
+        apiKey: 'sk-qwen-test',
         agentRuntime: 'claude-agent-sdk',
-        claudeBaseUrl: 'https://api.deepseek.com/anthropic',
-        openaiBaseUrl: 'https://api.deepseek.com/v1',
+        claudeBaseUrl: 'https://dashscope.aliyuncs.com/apps/anthropic',
+        openaiBaseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
       },
     });
     const id = createRes.body.provider.id;
@@ -376,8 +413,8 @@ describe('Provider Routes', () => {
       .post(`/api/v1/providers/${id}/runtime`)
       .send({ agentRuntime: 'pi-agent-core' });
 
-    expect(runtimeRes.status).toBe(400);
-    expect(runtimeRes.body.error).toMatch(/does not support pi-agent-core/);
+    expect(runtimeRes.status).toBe(200);
+    expect(runtimeRes.body.provider.connection.agentRuntime).toBe('pi-agent-core');
   });
 
   it('keeps provider configuration available but blocks connection tests when AI is disabled', async () => {
@@ -418,6 +455,53 @@ describe('Provider Routes', () => {
     }
   });
 
+  it('refuses a surface change over the API that would send the stored key to another origin', async () => {
+    const created = await request(appServer).post('/api/v1/providers').send({
+      name: 'Surface Custom',
+      category: 'custom',
+      type: 'custom',
+      models: { primary: 'model-a', light: 'model-b' },
+      connection: {
+        apiKey: 'sk-route-secret-key',
+        claudeBaseUrl: 'https://proxy.example/anthropic',
+        openaiBaseUrl: 'https://openai.example/v1',
+        apiSurface: 'claude',
+      },
+    });
+    expect(created.status).toBe(201);
+    const id = created.body.provider.id;
+
+    const refused = await request(appServer).patch(`/api/v1/providers/${id}`).send({connection: {apiSurface: 'openai'}});
+    expect(refused.status).toBe(400);
+    expect(refused.body.error).toContain("re-enter or clear credential field 'apiKey'");
+    expect(JSON.stringify(refused.body)).not.toContain('sk-route-secret-key');
+
+    const reentered = await request(appServer).patch(`/api/v1/providers/${id}`)
+      .send({connection: {apiSurface: 'openai', apiKey: 'sk-route-reentered-key'}});
+    expect(reentered.status).toBe(200);
+    expect(reentered.body.provider.connection.apiSurface).toBe('openai');
+  });
+
+  it('GET /templates publishes each type\'s API-surface facts from the route tables', async () => {
+    const res = await request(appServer).get('/api/v1/providers/templates');
+    expect(res.status).toBe(200);
+    const templates = res.body.templates as Array<{type: ProviderType; piCatalogRouteSurfaces: string[]; defaultApiSurface: string}>;
+    const byType = new Map(templates.map(template => [template.type, template]));
+    expect(byType.get('deepseek')!.piCatalogRouteSurfaces).toEqual(['openai']);
+    expect(byType.get('minimax')!.piCatalogRouteSurfaces).toEqual(['claude']);
+    expect(byType.get('anthropic')!.piCatalogRouteSurfaces).toEqual([]);
+    expect(byType.get('openai')!.defaultApiSurface).toBe('openai');
+    expect(byType.get('ollama')!.defaultApiSurface).toBe('openai');
+    expect(byType.get('custom')!.defaultApiSurface).toBe('claude');
+    expect(byType.get('glm')!.defaultApiSurface).toBe('claude');
+    for (const template of templates) {
+      const route = (PI_CATALOG_ROUTES as Record<string, {surface: string}>)[template.type];
+      expect(template.piCatalogRouteSurfaces).toEqual(route ? [route.surface] : []);
+      const previous = previousProviderAgentRuntime({type: template.type, connection: {}});
+      expect(template.defaultApiSurface).toBe(previous === 'openai-agents-sdk' ? 'openai' : 'claude');
+    }
+  });
+
   it('creates and activates custom Pi agent-core providers without exposing model JSON', async () => {
     const createRes = await request(appServer).post('/api/v1/providers').send({
       name: 'Pi Custom',
@@ -448,7 +532,7 @@ describe('Provider Routes', () => {
     expect(JSON.stringify(effectiveRes.body)).not.toContain('sk-pi-secret');
   });
 
-  it('creates and activates custom OpenCode providers without exposing model JSON', async () => {
+  it('maps a custom OpenCode provider to Pi without exposing its secrets', async () => {
     const createRes = await request(appServer).post('/api/v1/providers').send({
       name: 'OpenCode Custom',
       category: 'custom',
@@ -465,8 +549,9 @@ describe('Provider Routes', () => {
       },
     });
     expect(createRes.status).toBe(201);
-    expect(createRes.body.provider.connection.agentRuntime).toBe('opencode');
-    expect(createRes.body.provider.connection.openCodeModelJson).toMatch(/^\*{4}/);
+    expect(createRes.body.provider.connection).toMatchObject({agentRuntime: 'pi-agent-core', apiSurface: 'openai'});
+    expect(createRes.body.provider.connection.openCodeModelJson).toBeUndefined();
+    expect(createRes.body.provider.models.primary).toBe('opencode-test');
     expect(JSON.stringify(createRes.body)).not.toContain('sk-opencode-secret');
 
     const id = createRes.body.provider.id;
@@ -475,11 +560,11 @@ describe('Provider Routes', () => {
 
     const effectiveRes = await request(appServer).get('/api/v1/providers/effective');
     expect(effectiveRes.status).toBe(200);
-    expect(effectiveRes.body.provider.connection.agentRuntime).toBe('opencode');
-    expect(effectiveRes.body.env.SMARTPERFETTO_AGENT_RUNTIME).toBe('opencode');
-    expect(effectiveRes.body.env.SMARTPERFETTO_OPENCODE_MODEL_JSON).toMatch(/^\*{4}/);
-    expect(effectiveRes.body.env.SMARTPERFETTO_OPENCODE_SDK_MODULE_PATH).toBe('/tmp/opencode-sdk/dist/index.js');
+    expect(effectiveRes.body.provider.connection.agentRuntime).toBe('pi-agent-core');
+    expect(effectiveRes.body.env.SMARTPERFETTO_AGENT_RUNTIME).toBe('pi-agent-core');
+    expect(effectiveRes.body.env.SMARTPERFETTO_OPENCODE_SDK_MODULE_PATH).toBeUndefined();
     expect(JSON.stringify(effectiveRes.body)).not.toContain('sk-opencode-secret');
+    expect(JSON.stringify(effectiveRes.body)).not.toContain('sk-opencode-openai');
   });
 
   it('records enterprise audit events for provider management actions', async () => {

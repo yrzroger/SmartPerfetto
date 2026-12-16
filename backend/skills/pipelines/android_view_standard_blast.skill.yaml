@@ -21,7 +21,7 @@ meta:
   description: "Android 11+/12+ 常见的 HWUI + 现代 Transaction/BLAST 提交流程"
   icon: "android"
   family: hwui
-  doc_path: rendering_pipelines/S02_aosp_standard_type.md
+  doc_path: skills/pipelines/index.yaml#rendering_types.S02_AOSP_STANDARD
   # ----- Article-grounded signature (S02) -----
   # 文档字段：被 LLM Agent 用于语义化诊断；不参与 detection 评分
   s_article_ref: "S02"
@@ -43,8 +43,6 @@ detection:
   required_signals:
     - thread: RenderThread
       min_count: 1
-    - thread: main
-      min_count: 1
 
   scoring_signals:
     - signal: has_draw_frame
@@ -57,7 +55,7 @@ detection:
       slice_pattern: "*syncFrameState*"
       weight: 15
     - signal: has_queue_buffer
-      slice_pattern: "*queueBuffer*"
+      slice_pattern: "queueBuffer*"
       weight: 12
     - signal: has_blast_buffer_queue_hint
       slice_pattern: "*BLASTBufferQueue*"
@@ -69,18 +67,11 @@ detection:
       slice_pattern: "*applyTransaction*"
       weight: 12  # BLAST 强信号：Transaction 应用是 BLAST 提交的关键证据（S02）
 
-  exclude_if:
-    - thread: "1.ui"           # Flutter
-    - thread: "1.raster"       # Flutter
-    - thread: CrRendererMain   # WebView
-    - thread: UnityMain        # Game Engine
-    - thread: UnityGfx         # Game Engine
-
 # ==========================================================================
 # Teaching Content
 # ==========================================================================
 teaching:
-  source: "rendering_pipelines/S02_aosp_standard_type.md"
+  source: "skills/pipelines/index.yaml#rendering_types.S02_AOSP_STANDARD"
 # ==========================================================================
 # Auto Pin Configuration
 # ==========================================================================

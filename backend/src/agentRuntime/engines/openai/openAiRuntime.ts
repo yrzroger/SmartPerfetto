@@ -2,12 +2,18 @@
 // Copyright (C) 2024-2026 Gracker (Chris)
 // This file is part of SmartPerfetto. See LICENSE for details.
 
+import {withMemoryConsumption, assertMemoryConsumptionCurrent, bindMemoryResult} from '../../../services/memory/memoryGovernance';
+import {architectureForPackage, restoreArchitectureObservation} from '../../runtimeCache';
 import {resolveRuntimePerformanceRecorder} from '../../runtimePerformanceContext';
+import {createModelRequestMetricsFetch} from '../../modelRequestMetrics';
 
-import {collectSceneEvidenceForPrompt} from '../../sceneEntryEvidence';
+import {collectSceneEvidenceForPrompt, collectSelectedEvidenceForPrompt} from '../../sceneEntryEvidence';
+import {shouldCollectSelectedEvidenceFoundation} from '../../selectedEvidenceFoundation';
 import {snapshotSceneCoverageRegistry} from '../../../agent/scene/sceneCoveragePlan';
 import {EventEmitter} from 'events';
-import {Agent, MaxTurnsExceededError, OpenAIProvider, Runner, setTracingDisabled, type AgentInputItem, type RunStreamEvent} from '@openai/agents';
+import {AsyncLocalStorage} from 'node:async_hooks';
+import {Agent, MaxTurnsExceededError, OpenAIProvider, Runner, StreamedRunResult, setTracingDisabled, type AgentInputItem, type ModelSettings, type RunStreamEvent} from '@openai/agents';
+import type {Model, ModelProvider, ModelRequest} from '@openai/agents';
 import OpenAI from 'openai';
 import {commitEvaluationSdkHandoffIfActive, recordEvaluationTokenDeltaIfPresent} from '../../../services/selfEvolution/evaluationRuntimeHooks';
 
@@ -23,16 +29,16 @@ import type {AnalysisOptions, AnalysisResult, AnalysisTerminationReason, IOrches
 import type {ArchitectureInfo} from '../../../agent/detectors/types';
 import {createClaudeMcpServer, loadLearnedSqlFixPairs} from '../../../agentv3/claudeMcpServer';
 import {buildSystemPrompt} from '../../../agentv3/claudeSystemPrompt';
-import {loadPromptTemplate, renderTemplate} from '../../../agentv3/strategyLoader';
-import {inspectCandidateProtocol, buildCandidateProtocolDiagnostic, sanitizeCandidateProtocolDiagnostic,
-  type CandidateProtocolDiagnostic} from '../../../services/canonicalAnalysisResult';
+import {renderRequiredLocalizedStrategyTemplate} from '../../../agentv3/localizedStrategyTemplate';
+import {inspectCandidateProtocol, buildCandidateProtocolDiagnostic} from '../../../services/canonicalAnalysisResult';
 import {extractFindingsFromText} from '../../../agentv3/claudeFindingExtractor';
-import {resolveFocusAppTarget} from '../../focusAppTarget';
+import {isAmbiguousFocusTarget, resolveFocusAppTarget} from '../../focusAppTarget';
 import {registerFocusAppEvidence} from '../../focusAppEvidence';
 import {type SceneType} from '../../../agentv3/sceneClassifier';
 import {getExtendedKnowledgeBase} from '../../../services/sqlKnowledgeBase';
 import {analysisContextMemoryPartitionKey} from '../../../services/resolvedAnalysisContext';
 import {createRuntimeRunAuthorization, throwIfRunAuthorizationRevoked, type RunAuthorizationCheck} from '../../runAuthorizationFence';
+import {ensureRuntimeAdmission, assertRuntimeTaskWorkRemaining, RuntimeTaskDeadlineExceededError} from '../../runtimeTaskDeadline';
 import type {AnalysisNote, AnalysisPlanV3, ClaudeAnalysisContext, Hypothesis, TracePairContext, TraceCompleteness, UncertaintyFlag} from '../../../agentv3/types';
 import {recordPlanOrPrePlanToolCall, resetPrePlanToolCallsForNewRun, readToolResultFacts} from '../../../agentv3/planToolCallRecorder';
 import {buildComplexityClassifierInput} from '../../../agentv3/queryComplexityContext';
@@ -47,27 +53,37 @@ import {localize, type OutputLanguage} from '../../../agentv3/outputLanguage';
 import {createCodeAwareStreamingTextProjection, type CodeAwareStreamingTextProjection} from '../../../services/security/codeAwareOutputRegistry';
 import {projectToolResultForExternalSurface} from '../../../services/rag/toolResultProjectionFilter';
 import {formatToolCallNarration, formatToolResultNarration, issuePrivateToolResultNarrationReceipt, toolResultIsFailure} from '../../../agentv3/toolNarration';
-import {estimateAnalysisConfidence} from '../../../agentv3/analysisTermination';
+import {budgetTerminationReason, estimateAnalysisConfidence} from '../../../agentv3/analysisTermination';
 import {
   SILENT_ANSWER_DRAFT, createAnswerDraftStream, createProjectedAnswerDraft, type ProjectedAnswerDraft,
 } from '../../answerDraftStream';
+import {
+  createAnswerReasoningFilterState, filterAnswerReasoningDelta, type AnswerReasoningFilterState,
+} from '../../answerReasoningFilter';
 import {isPlainObject} from '../../../utils/llmJson';
 import {planPhaseUpdatedContent} from '../../../agentv3/planPhaseEvents';
-import {loadOpenAIConfig, type OpenAIAgentConfig} from './openAiConfig';
+import {loadOpenAIConfig, resolveOpenAiClassifierOutputLimit, type OpenAIAgentConfig} from './openAiConfig';
+import {withOpenAITextPurposeOptions} from './openAiModelSettings';
 import {
   buildOpenAIChatCompletionsTokenLimit,
-  buildOpenAITextRequestPurposeOptions,
+  resolveOpenAITextRequestPurpose,
+  OpenAITextPolicyConfigurationError,
+  type OpenAITextRequestPurposeOptions,
 } from '../../../services/providerManager/openAiChatCompletionsCompat';
-import {openAiTextRequestPurposeFor} from '../../intentTransport';
+import {resolveModelExecutionProfile, type ResolvedModelExecutionProfile} from '../../../services/providerManager/modelExecutionProfile';
+import {resolveModelExecutionPolicy} from '../../modelExecutionPolicy';
 import {admitDeliveryCall, deliveryCallFailsOpen} from '../../../services/runtimeCallStats';
 import {createMimoReasoningContentFetch, shouldUseMimoReasoningContentCompat} from './mimoReasoningCompat';
 import {createOpenAIToolsFromMcpDefinitions, openAiToolCallKey} from './openAiToolAdapter';
-import {buildQuickRunReceipt, captureSkillDisplayEntities, createRuntimeSkillNotesBudget, getLruCacheEntry, knowledgeScopeFromAnalysisOptions, providerScopeFromAnalysisOptions, quickStopReasonFromTermination, resolveQuickTurnBudget, setLruCacheEntry, toProtocolHypothesis as toRuntimeProtocolHypothesis} from '../../runtimeCommon';
+import {buildQuickRunReceipt, captureSkillDisplayEntities, createRuntimeSkillNotesBudget, getLruCacheEntry, knowledgeScopeFromAnalysisOptions, providerScopeFromAnalysisOptions, quickStopReasonFromTermination, resolveQuickTurnBudget, toProtocolHypothesis as toRuntimeProtocolHypothesis} from '../../runtimeCommon';
 import {createAnalysisRunSpec, type AnalysisRunSpec} from '../../analysisRunSpec';
 import type {RuntimeSelection} from '../../runtimeSelection';
 import {RuntimeExecutionGuard, type RuntimeExecutionLease} from '../../runtimeExecutionGuard';
-import {createRuntimePerformanceRun, runtimeModelCallInputBytesBucket, runtimeOutcomeFromError, type RuntimeModelCallPurpose, type RuntimeModelCallSpan,
-  type RuntimeModelCallTrigger, type RuntimePerformanceOutcome, type RuntimePerformanceRun} from '../../runtimePerformance';
+import {createRuntimePerformanceRun, recordRuntimeModelExecutionPolicy, runtimeModelCallInputBytesBucket, runtimeOutcomeFromError, type RuntimeModelDispatchPurpose, type RuntimeModelCallSpan,
+  type RuntimeModelCallTrigger, type RuntimeModelCallStart, type RuntimeModelCallEnd, type RuntimePerformanceOutcome, type RuntimePerformanceRun} from '../../runtimePerformance';
+import {buildRuntimeAppliedModelControls, buildRuntimeCommonModelConfig, buildRuntimeExecutionProfileObservation,
+  recordRuntimeFinalTransportEvent, runtimeObservationHash, runtimeCandidateObservationKey, runtimeProviderOrigin,
+  type RuntimeFinalTransportEventInput} from '../../runtimePerformance';
 import {OPENAI_AGENT_RUNTIME_KIND} from '../../runtimeKinds';
 import {finalizeOwnerSourceAwareAnalysisResultWithProjection} from '../../../services/codebase/sourceClaimVerifier';
 import {countCompletedQuickConversationTurns} from '../../quickBudget';
@@ -87,20 +103,10 @@ import {runOpenAiIntentTransport} from './openAiIntentTransport';
 import {
   attachFinalizationContext,
   attachRunDeliveryRecord,
-  reportReviewUsesRemainingBudget,
   sourceUseFinalizationFields,
 } from '../../analysisFinalizationContext';
 import {buildRuntimeTracePairIdentityContext} from '../../runtimePromptContext';
 import {createRuntimeTurnCloseoutTape, resolveRuntimeTurnBudget} from '../../runtimeTurnCloseout';
-import {
-  acceptNativeDeclarationCompletion,
-  buildNativeDeclarationCompletionPrompt,
-  appendRelationProposalRecoveryFragment,
-  INVALID_NATIVE_DECLARATION,
-  MISSING_NATIVE_DECLARATION,
-  requestNativeDeclarationCompletion,
-  type NativeDeclarationCompletionRequest,
-} from '../../runtimeConclusionProtocol';
 import type {RuntimeToolObserver} from '../../runtimeToolObserver';
 import {createRuntimeAnalysisHistoryReader, renderAnalysisHistoryContext, toAnalysisHistoryTurn, type AnalysisHistoryReader} from '../../analysisHistory';
 import type {ReadonlyStrategyRegistrySnapshot} from '../../../services/selfEvolution/effectiveRuntimeRegistryContext';
@@ -108,6 +114,69 @@ import {analysisDeliveryFingerprint, type AnalysisCandidateIdentity, type Analys
 import {analysisHasPrivateContext} from '../../../services/security/analysisPrivateContext';
 import {resolveDurableLearningPermission} from '../../../services/security/durableLearning';
 import {runtimeSourceDepth} from '../../../services/codebase/sourceDepthPolicy';
+import {createOpenAiCandidateIdentity} from '../../openAiCandidateIdentity';
+import {installedOpenAiSdkIdentity} from './openAiSdkIdentity';
+import {ANALYSIS_OUTPUT_CONFIG} from '../../finalSubmissionConfig';
+import {projectRuntimeToolEventPayload} from '../../../services/security/runtimeToolEventProjection';
+import type {RuntimeToolRole} from '../../runtimeToolSpec';
+
+type ObservedNativeFact = Extract<RuntimeFinalTransportEventInput, {kind: 'native_terminal'}>['fact'];
+/** Internal lineage receipt: the answer is one native body; continuation replaces it whole. */
+interface ObservedCandidateLineage {
+  terminal: {eventKey?: string};
+  bodyPresent: boolean;
+}
+
+/** Observation may be unavailable, but must never change execution or ownership. */
+function observeSafely<T>(observe: () => T): T | undefined {
+  try {return observe();} catch {return undefined;}
+}
+function observedHash(value: unknown): ObservedNativeFact['response'] {
+  return typeof value === 'string' && value.length ? {status: 'observed', hash: runtimeObservationHash(value)} : {status: 'unknown'};
+}
+function observedFinish(value: unknown): ObservedNativeFact['finish'] {
+  switch (value) {
+    case 'stop': case 'length': case 'tool_calls': case 'completed': case 'incomplete': case 'failed': return value;
+    case undefined: return 'unknown';
+    default: return 'other';
+  }
+}
+
+interface OpenAiDispatchObservationScope {
+  onAuthorizedDispatch(): void;
+}
+// Old SDK chains retain their own attempt, never a newer span.
+const modelCallDispatchContext = new AsyncLocalStorage<OpenAiDispatchObservationScope>();
+
+class OpenAiNativeDrainUnavailableError extends Error {
+  readonly code = 'OPENAI_SDK_NATIVE_DRAIN_UNAVAILABLE';
+  constructor() {
+    super('OpenAI SDK native drain contract unavailable; restore the supported SDK and restart this process.');
+    this.name = 'OpenAiNativeDrainUnavailableError';
+  }
+}
+
+// Installed agents-core 0.13.0 attaches this internal promise before returning a
+// streamed result. Public completed resolves on abort before the native loop ends;
+// provider.close() is resource cleanup, not a substitute for this SDK contract.
+type NativeLoopResult = {_getStreamLoopPromise?: () => unknown};
+function assertOpenAiNativeDrainContract(): void {
+  try {
+    if (typeof (StreamedRunResult.prototype as NativeLoopResult)._getStreamLoopPromise === 'function') return;
+  } catch { /* A broken SDK contract has one fixed, non-sensitive failure. */ }
+  throw new OpenAiNativeDrainUnavailableError();
+}
+function requireOpenAiNativeDrain(stream: unknown): Promise<void> {
+  try {
+    const getter = (stream as NativeLoopResult | null)?._getStreamLoopPromise;
+    if (typeof getter !== 'function') throw new OpenAiNativeDrainUnavailableError();
+    const drain = getter.call(stream);
+    if (!drain || typeof (drain as PromiseLike<unknown>).then !== 'function') throw new OpenAiNativeDrainUnavailableError();
+    return Promise.resolve(drain).then(() => undefined);
+  } catch {
+    throw new OpenAiNativeDrainUnavailableError();
+  }
+}
 
 interface OpenAiChatTerminal {
   responseId?: string;
@@ -222,13 +291,7 @@ function resolveOpenAiNativeCompletion(input: {
 }
 
 function openAiTerminationReason(reason: NonNullable<AnalysisCompletion['reason']>): AnalysisTerminationReason | undefined {
-  switch (reason) {
-    case 'timeout': return 'timeout';
-    case 'turn_limit': return 'max_turns';
-    case 'budget_limit': return 'max_budget_usd';
-    case 'output_limit': return undefined;
-    default: return 'execution_error';
-  }
+  return reason === 'output_limit' ? undefined : budgetTerminationReason(reason) ?? 'execution_error';
 }
 
 /**
@@ -260,13 +323,15 @@ function finalizeOpenAiCandidate(input: {
   finish: Pick<AnalysisCompletion, 'status' | 'reason' | 'sdkFinishReason'>;
   outputOrigin: AnalysisOutputOrigin;
   sourceUse?: ReturnType<typeof createClaudeMcpServer>['sourceUse'];
+  observeCandidate?: (input: {nativeCandidate: AnalysisCandidateIdentity;
+    displayCandidate: AnalysisCandidateIdentity | undefined; productStatus: AnalysisCompletion['status']}) => void;
 }) {
   const {result, runId, attemptId} = input;
   const nativeEmpty = result.conclusion.trim().length === 0;
-  const acceptedCandidate: AnalysisCandidateIdentity = {
-    runId, attemptId, candidateRef: `${runId}:${attemptId}`,
+  const acceptedCandidate = createOpenAiCandidateIdentity({
+    runId, attemptId,
     conclusionFingerprint: analysisDeliveryFingerprint(result.conclusion),
-  };
+  });
   result.outputOrigin = input.outputOrigin;
   result.completion = {schemaVersion: 1, runtimeKind: OPENAI_AGENT_RUNTIME_KIND, ...acceptedCandidate,
     ...input.finish, ...(nativeEmpty && input.finish.status === 'completed' ? {status: 'unknown' as const} : {})};
@@ -277,10 +342,11 @@ function finalizeOpenAiCandidate(input: {
   }
   const nativeContext: AnalysisDeliveryContext = {entry: 'runtime_draft', acceptedCandidate,
     completion: result.completion, outputOrigin: input.outputOrigin, turnIntent: result.turnIntent};
-  const finalized = finalizeOwnerSourceAwareAnalysisResultWithProjection(result, input.sourceUse, {
-    context: nativeContext,
-  });
+  const finalized = finalizeOwnerSourceAwareAnalysisResultWithProjection(result, input.sourceUse, {context: nativeContext});
   if (!finalized.deliveryContext) throw new Error('OpenAI candidate projection omitted delivery context');
+  observeSafely(() => input.observeCandidate?.({nativeCandidate: acceptedCandidate,
+    displayCandidate: finalized.deliveryContext?.entry === 'historical_restore' ? undefined : finalized.deliveryContext?.acceptedCandidate,
+    productStatus: finalized.result.completion?.status ?? 'unknown'}));
   return {...finalized, deliveryContext: finalized.deliveryContext};
 }
 
@@ -393,59 +459,33 @@ function compactProviderErrorMessage(error: unknown): string {
   return status ? `provider HTTP ${status}: ${text}` : `provider error: ${text}`;
 }
 
-interface OpenAiReasoningFilterState {
-  insideThink: boolean;
-  pendingTagPrefix: string;
-}
-
-function createOpenAiReasoningFilterState(): OpenAiReasoningFilterState {
+/** The installed Chat serializer writes reasoning_effort into providerData.
+ * Give it request-local settings so that the next Runner turn cannot mistake
+ * that write for inherited GPT-only defaults and strip the authored effort. */
+function createRequestIsolatedOpenAiModelProvider(delegate: ModelProvider): ModelProvider {
+  const copyRequestSettings = (request: ModelRequest): ModelRequest => {
+    const modelSettings = {...request.modelSettings};
+    if (request.modelSettings.providerData) modelSettings.providerData = {...request.modelSettings.providerData};
+    return {...request, modelSettings};
+  };
   return {
-    insideThink: false,
-    pendingTagPrefix: '',
+    async getModel(modelName): Promise<Model> {
+      const model = await delegate.getModel(modelName);
+      const retryAdvice = model.getRetryAdvice?.bind(model);
+      const isolated: Model = {
+        getResponse: request => model.getResponse(copyRequestSettings(request)),
+        getStreamedResponse: request => model.getStreamedResponse(copyRequestSettings(request)),
+      };
+      if (retryAdvice) isolated.getRetryAdvice = args => retryAdvice({...args, request: copyRequestSettings(args.request)});
+      return isolated;
+    },
   };
 }
 
-function isReasoningTagPrefix(value: string): boolean {
-  const lower = value.toLowerCase();
-  return '<think>'.startsWith(lower) || '</think>'.startsWith(lower);
-}
-
-function filterOpenAiVisibleAnswerDelta(delta: string, state: OpenAiReasoningFilterState): string {
-  const input = `${state.pendingTagPrefix}${delta}`;
-  state.pendingTagPrefix = '';
-  let output = '';
-  let index = 0;
-
-  while (index < input.length) {
-    const remaining = input.slice(index);
-    const lower = remaining.toLowerCase();
-    if (lower.startsWith('<think>')) {
-      state.insideThink = true;
-      index += '<think>'.length;
-      continue;
-    }
-    if (lower.startsWith('</think>')) {
-      state.insideThink = false;
-      index += '</think>'.length;
-      continue;
-    }
-    if (remaining[0] === '<' && isReasoningTagPrefix(remaining)) {
-      state.pendingTagPrefix = remaining;
-      break;
-    }
-    if (!state.insideThink) {
-      output += remaining[0];
-    }
-    index += 1;
-  }
-
-  return output;
-}
-
-function buildOpenAIModelSettings(
+function buildOpenAIBaseModelSettings(
   config: Pick<OpenAIAgentConfig, 'maxOutputTokens' | 'protocol'>,
   model: string,
-) {
+): ModelSettings {
   const chatCompletionsTokenLimit = config.protocol === 'chat_completions' && config.maxOutputTokens !== undefined
     ? buildOpenAIChatCompletionsTokenLimit(model, config.maxOutputTokens)
     : undefined;
@@ -462,21 +502,81 @@ function buildOpenAIModelSettings(
   };
 }
 
+function buildOpenAIModelSettings(
+  config: Pick<OpenAIAgentConfig, 'maxOutputTokens' | 'protocol' | 'analysisReasoningEffort' | 'baseURL'>,
+  model: string,
+  onPolicy?: (receipt: unknown) => void,
+  onProfile?: (profile: ResolvedModelExecutionProfile) => void,
+): ModelSettings {
+  const settings = buildOpenAIBaseModelSettings(config, model);
+  const effort = config.analysisReasoningEffort;
+  if (effort === undefined) return settings;
+  try {
+    if (!config.baseURL) throw new OpenAITextPolicyConfigurationError();
+    const profile = resolveModelExecutionProfile({runtimeKind: OPENAI_AGENT_RUNTIME_KIND,
+      protocol: config.protocol, modelId: model, baseUrl: config.baseURL,
+      sdk: {packageName: '@openai/agents-openai', version: 'unknown', adapterContractVersion: 'analysis-controls@1'},
+      sdkCapabilities: {surface: config.protocol === 'chat_completions' ? 'openai_chat' : 'openai_responses',
+        thinking: 'optional', efforts: config.protocol === 'chat_completions'
+          ? ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] : ['minimal', 'low', 'medium', 'high', 'xhigh'],
+        reasoningRoundtrip: 'unknown', source: 'contract_test'},
+      effective: {authoredReasoning: effort === 'none' ? {mode: 'disabled'} : {mode: 'enabled', effort},
+        ...(config.maxOutputTokens === undefined ? {} : {maxOutputTokens: config.maxOutputTokens})}});
+    observeSafely(() => onProfile?.(profile));
+    // SDK 0.13 serializes the string unchanged, although its type union omits
+    // max. Only the known Chat profiles below admit that tested passthrough.
+    if (effort === 'max' && (config.protocol !== 'chat_completions' || profile.server.efforts.status !== 'supported' ||
+      !profile.server.efforts.value.includes('max'))) throw new OpenAITextPolicyConfigurationError();
+    const policy = resolveModelExecutionPolicy({profile, purpose: 'answer_turn', selection: 'preserve'});
+    if (policy.status === 'unsupported') throw new OpenAITextPolicyConfigurationError();
+    try {onPolicy?.(policy.receipt);} catch { /* Observation never changes dispatch. */ }
+    if (effort === 'max') return {...settings,
+      reasoning: {effort: effort as NonNullable<ModelSettings['reasoning']>['effort']}};
+    if (effort === 'none' && config.protocol === 'chat_completions' && profile.endpoint.family === 'deepseek' &&
+      profile.server.thinking.status === 'supported' && profile.server.thinking.value === 'optional') {
+      return {...settings, providerData: {...settings.providerData, thinking: {type: 'disabled'}}};
+    }
+    // Generic effort is an SDK option, not permission to inject vendor thinking.
+    return {...settings, reasoning: {effort}};
+  } catch {throw new OpenAITextPolicyConfigurationError();}
+}
+
 /**
- * Provider controls for declaration-only repair and timeout closeout on the
- * main client, using the same purpose mapping as the no-tool transports.
- * Ordinary answer/continuation calls keep the run's own settings.
+ * Provider controls for timeout closeout on the main client, using the same
+ * purpose mapping as the no-tool transports. Ordinary answer/continuation
+ * calls keep the run's own settings.
  */
 function outputOnlyProviderData(
-  config: Pick<OpenAIAgentConfig, 'baseURL' | 'protocol'>,
-  purpose: 'declaration_repair' | 'continuation',
-): Record<string, unknown> | undefined {
+  config: Pick<OpenAIAgentConfig, 'baseURL' | 'protocol'> & Partial<Pick<OpenAIAgentConfig, 'maxOutputTokens'>>,
+  purpose: 'continuation',
+  selectedModel: string,
+  onPolicy?: (receipt: unknown) => void,
+  onProfile?: (profile: ResolvedModelExecutionProfile) => void,
+): OpenAITextRequestPurposeOptions | undefined {
   if (!config.baseURL) return undefined;
-  try {
-    const options = buildOpenAITextRequestPurposeOptions({requestUrl: new URL(config.baseURL),
-      protocol: config.protocol, purpose: openAiTextRequestPurposeFor(purpose)});
-    return Object.keys(options).length > 0 ? options : undefined;
-  } catch { return undefined; }
+  let requestUrl: URL;
+  try { requestUrl = new URL(config.baseURL); } catch { throw new OpenAITextPolicyConfigurationError(); }
+  const {options, policy, profile} = resolveOpenAITextRequestPurpose({requestUrl, model: selectedModel,
+    runtimeKind: OPENAI_AGENT_RUNTIME_KIND, protocol: config.protocol,
+    purpose, outputOnly: true,
+    sdkIdentity: {packageName: '@openai/agents-openai', version: 'unknown', adapterContractVersion: 'provider-data@1'},
+    // These are adapter expression facts, not arbitrary server/model capabilities.
+    sdkCapabilities: {surface: config.protocol === 'chat_completions' ? 'openai_chat' : 'openai_responses',
+      thinking: 'optional', efforts: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+      reasoningRoundtrip: 'unknown', source: 'contract_test'},
+    effective: {...(config.maxOutputTokens === undefined ? {} : {maxOutputTokens: config.maxOutputTokens})}});
+  observeSafely(() => onProfile?.(profile));
+  try {if (policy) onPolicy?.(policy);} catch { /* Observation never changes dispatch. */ }
+  return Object.keys(options).length > 0 ? options : undefined;
+}
+
+function outputOnlyReasoningReceipt(options: OpenAITextRequestPurposeOptions | undefined):
+  Pick<RuntimeModelCallStart, 'reasoning' | 'reasoningEffort'> {
+  if (options?.thinking?.type === 'disabled' || options?.reasoning?.effort === 'none') return {reasoning: 'disabled'};
+  const effort = options?.reasoning_effort ?? options?.reasoning?.effort;
+  return options?.thinking?.type === 'enabled' || effort
+    ? {reasoning: 'enabled', ...(effort ? {reasoningEffort: effort} : {})}
+    : {reasoning: 'provider_default'};
 }
 
 /** Keep the complete current-run transcript or decline recovery; never trim evidence. */
@@ -486,10 +586,7 @@ function buildOpenAiOutputLimitRecoveryInput(
   observedToolCalls: number,
   turnIntent: AnalysisTurnIntent,
   language: OutputLanguage,
-  recoveryReason: 'output_limit' | 'empty_body' | 'invalid_protocol' | 'turn_limit' |
-    typeof MISSING_NATIVE_DECLARATION | typeof INVALID_NATIVE_DECLARATION,
-  candidateDiagnostic: CandidateProtocolDiagnostic,
-  declarationRequest?: NativeDeclarationCompletionRequest,
+  recoveryReason: 'output_limit' | 'empty_body' | 'turn_limit',
 ): AgentInputItem[] | undefined {
   if (!Array.isArray(history) || !history.some(item => 'role' in item && item.role === 'user')) return undefined;
   const pendingCalls = new Set<string>();
@@ -503,29 +600,13 @@ function buildOpenAiOutputLimitRecoveryInput(
   }
   if (pendingCalls.size || completedCalls < observedToolCalls) return undefined;
   let prompt: string;
-  if (recoveryReason === MISSING_NATIVE_DECLARATION || recoveryReason === INVALID_NATIVE_DECLARATION) {
-    if (declarationRequest?.reason !== recoveryReason) return undefined;
-    try {
-      prompt = buildNativeDeclarationCompletionPrompt({request: declarationRequest, intent: turnIntent,
-        outputLanguage: language});
-    } catch {
-      // Optional protocol completion cannot invalidate an already completed
-      // native candidate when its external template is unavailable.
-      return undefined;
-    }
-  } else {
-    let template: string | undefined;
-    try { template = loadPromptTemplate(`prompt-openai-final-report-continuation-${language === 'en' ? 'en' : 'zh'}`); }
-    catch { return undefined; }
-    if (!template?.trim()) return undefined;
-    const basePrompt = renderTemplate(template.replace(/<!--[\s\S]*?-->/g, '').trim(), {
+  try {
+    prompt = renderRequiredLocalizedStrategyTemplate('prompt-openai-final-report-continuation', language, {
       turn_intent: JSON.stringify(turnIntent),
       completion_reason: recoveryReason,
-      candidate_protocol_diagnostic: JSON.stringify(sanitizeCandidateProtocolDiagnostic(candidateDiagnostic) ?? null),
     });
-    try { prompt = appendRelationProposalRecoveryFragment(basePrompt, candidateDiagnostic, language); }
-    catch { return undefined; }
-  }
+  } catch { return undefined; }
+  if (!prompt.trim()) return undefined;
   const input: AgentInputItem[] = [...history, {role: 'user', content: prompt}];
   return serializedByteLength(input) <= maxHistoryBytes ? input : undefined;
 }
@@ -544,11 +625,10 @@ async function commitAfterProviderClose<T>(
 /** @internal Test seam. */
 export const __testing = {
   RuntimeAnalysisAbortScope,
-  createOpenAiReasoningFilterState,
-  filterOpenAiVisibleAnswerDelta,
   compactProviderErrorMessage,
   commitAfterProviderClose,
   buildOpenAIModelSettings,
+  createRequestIsolatedOpenAiModelProvider,
   outputOnlyProviderData,
   createOpenAiTerminalFetch,
   resolveOpenAiNativeCompletion,
@@ -569,6 +649,9 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
   private readonly activeAnalyses = new Set<string>();
   private readonly activeAbortHandles = new Map<string, Set<RuntimeAbortHandle>>();
   private readonly executionGuard = new RuntimeExecutionGuard();
+  // Only a post-dispatch missing native lifetime poisons this adapter instance.
+  // reset/abort cannot attest unknown work; recovery requires process restart.
+  private nativeDrainContractFault?: OpenAiNativeDrainUnavailableError;
 
   private readonly runtimeSelection: RuntimeSelection;
 
@@ -582,7 +665,7 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
   }
 
   restoreArchitectureCache(traceId: string, architecture: ArchitectureInfo): void {
-    setLruCacheEntry(this.architectureCache, traceId, architecture);
+    restoreArchitectureObservation(this.architectureCache, traceId, architecture);
   }
 
   getCachedArchitecture(traceId: string): ArchitectureInfo | undefined {
@@ -607,16 +690,32 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
     traceId: string,
     options: AnalysisOptions = {},
   ): Promise<AnalysisResult> {
+    return withMemoryConsumption(options, async () => {
+      const result = await this.analyzeWithMemory(query, sessionId, traceId, options);
+      assertMemoryConsumptionCurrent();
+      return bindMemoryResult(result);
+    });
+  }
+
+  private async analyzeWithMemory(
+    query: string,
+    sessionId: string,
+    traceId: string,
+    options: AnalysisOptions = {},
+  ): Promise<AnalysisResult> {
+    if (this.nativeDrainContractFault) throw this.nativeDrainContractFault;
+    assertOpenAiNativeDrainContract();
+    const admittedAt = Date.now();
+    const runId = options.runId ?? randomUUID();
     const resolvedConfig = loadOpenAIConfig(options.providerId, providerScopeFromAnalysisOptions(options));
     const config = options.outputLanguage ? {...resolvedConfig, outputLanguage: options.outputLanguage} : resolvedConfig;
     const executionLease = this.executionGuard.begin({
       runtime: OPENAI_AGENT_RUNTIME_KIND, sessionId,
-      referenceTraceId: options.referenceTraceId, runId: options.runId,
+      referenceTraceId: options.referenceTraceId, runId,
     });
     const runtimePerformance = createRuntimePerformanceRun(options.runManifestAttributionSink);
     let runtimePerformanceOutcome: RuntimePerformanceOutcome = 'ok';
     const startTime = Date.now();
-    const runId = options.runId ?? randomUUID();
     // Display-only draft: revoked at every response start, at a tool call that
     // follows streamed text, and before any continuation or retry.
     const answerDraft = createAnswerDraftStream(runId, update => this.emitUpdate(update));
@@ -631,8 +730,29 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
     let acceptsToolUpdates = true;
     const closeoutTape = createRuntimeTurnCloseoutTape();
     let provider: OpenAIProvider | undefined;
+    let nativeDrainUnknown = false;
+    let admission: ReturnType<typeof ensureRuntimeAdmission<AnalysisOptions>> | undefined;
     try {
       executionLease.throwIfAborted();
+      admission = ensureRuntimeAdmission(options, {runId, sessionId, admittedAt,
+        assertCurrent: () => executionLease.throwIfAborted(), ownerSignal: executionLease.signal});
+      options = admission.options;
+      const task = admission.admission.task;
+      const budgetStartedAt = admission.admission.facts.admittedAt;
+      // Intent has not selected quick/full yet. Neither possible native budget
+      // may restart after classification; the selected one tightens this ceiling.
+      let workDeadlineAt = Math.min(task?.facts.hardDeadlineAt ?? Infinity, budgetStartedAt + Math.max(
+        config.maxRunTimeoutMs, config.quickPathPerTurnMs * config.quickMaxTurns,
+        resolveFullRequestTimeoutMs(config.fullPathPerTurnMs, config.maxTurns, config.fullRequestTimeoutMs)));
+      const workSignal = task ? AbortSignal.any([analysisAbortScope.signal, task.deadlineSignal]) : analysisAbortScope.signal;
+      const assertWorkRemaining = () => {
+        executionLease.throwIfAborted();
+        analysisAbortScope.throwIfAborted();
+        assertRuntimeTaskWorkRemaining(task);
+        if (Date.now() >= workDeadlineAt) throw new RuntimeTaskDeadlineExceededError();
+      };
+      assertWorkRemaining();
+      const observePolicy = (receipt: unknown) => recordRuntimeModelExecutionPolicy(options.runManifestAttributionSink, receipt);
       const sessionContext = sessionContextManager.getOrCreate(sessionId, traceId);
       const previousTurns = sessionContext.getAllTurns?.() ?? [];
       // Checked before every provider HTTP request, through the one fenced
@@ -640,9 +760,18 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
       // continuation and retry that resends earlier tool results included), and
       // around every tool call. Aborting the lease aborts the SDK run.
       const {fence: authorization, assertActive} = createRuntimeRunAuthorization({options, executionLease});
+      let requestPurpose: {purpose: RuntimeModelDispatchPurpose; trigger?: RuntimeModelCallTrigger} = {purpose: 'answer_turn'};
+      // Below the reasoning-compat serializer, so SDK retries and later native
+      // turns are measured from the exact body sent to fetch. No response reader.
+      const measuredFetch = createModelRequestMetricsFetch(fetch, {
+        source: options.runManifestAttributionSink, purpose: () => requestPurpose,
+      });
       const authorizedFetch = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
         authorization.assertCurrent();
-        return fetch(input, init);
+        assertWorkRemaining();
+        observeSafely(() => modelCallDispatchContext.getStore()?.onAuthorizedDispatch());
+        return measuredFetch(input, {...init, signal: init?.signal
+          ? AbortSignal.any([init.signal, workSignal]) : workSignal});
       }) as typeof fetch;
       const historyReader = createRuntimeAnalysisHistoryReader({options, sessionId, traceId,
         getTurns: () => sessionContext.getAnalysisHistory?.() ?? previousTurns.map(turn =>
@@ -659,14 +788,16 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
           hasReferenceTrace: Boolean(options.referenceTraceId), previousTurns: [], history: historyReader.getTurns(),
           requestedMode: options.analysisMode ?? 'auto',
         }),
-        signal: analysisAbortScope.signal,
-        deadlineMs: Date.now() + config.classifierTimeoutMs,
+        signal: workSignal,
+        deadlineMs: Math.min(workDeadlineAt, Date.now() + config.classifierTimeoutMs),
+        modelCallAttribution: {model: config.lightModel, providerOrigin: config.baseURL},
         dispatch: input => runOpenAiIntentTransport({...input, config, purpose: 'classification',
-          fetchImpl: authorizedFetch, maxOutputTokens: Math.min(config.maxOutputTokens ?? 2048, 2048)}),
+          onExecutionPolicy: observePolicy,
+          fetchImpl: authorizedFetch, maxOutputTokens: resolveOpenAiClassifierOutputLimit(config)}),
       });
       const resolvedTurnIntent = await intentResolver.resolve();
       turnIntent = resolvedTurnIntent;
-      analysisAbortScope.throwIfAborted();
+      assertWorkRemaining();
       const policy = resolveRunTurnPolicy(turnIntent, options);
       const quickMode = policy.budgetMode === 'quick';
       const sceneType = turnIntent.sceneId;
@@ -675,9 +806,6 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
       const selectedModel = quickMode && turnIntent.status === 'resolved' ? config.lightModel : config.model;
       const maxTurns = quickMode ? config.quickMaxTurns : config.maxTurns;
       const turnBudget = resolveRuntimeTurnBudget(maxTurns);
-      const finalizationConfig = Object.freeze({baseURL: config.baseURL, apiKey: config.apiKey,
-        protocol: config.protocol, lightModel: config.model,
-        ...(config.maxOutputTokens !== undefined ? {maxOutputTokens: config.maxOutputTokens} : {})});
       const traceIdentity = runTraceIdentity(traceId, options);
       const allowedTraces = runAllowedTraces(traceIdentity);
       const evidenceOwnerKey = analysisDeliveryFingerprint({runId, sessionId,
@@ -697,20 +825,22 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
       const timeoutMs = quickMode ? config.quickPathPerTurnMs * maxTurns
         : resolveFullRequestTimeoutMs(config.fullPathPerTurnMs, maxTurns, config.fullRequestTimeoutMs);
       const perTurnMs = quickMode ? config.quickPathPerTurnMs : config.fullPathPerTurnMs;
-      // Only scene dispatch needs a fixed acquisition ceiling during preparation.
-      const sceneRunDeadline = resolveSceneProductScope(options, {runId, sessionId, traceId})
-        ? createProgressAwareRunDeadline({baseBudgetMs: timeoutMs, perTurnMs, maxRunMs: config.maxRunTimeoutMs})
-        : undefined;
+      const runDeadline = createProgressAwareRunDeadline({baseBudgetMs: timeoutMs, perTurnMs,
+        maxRunMs: config.maxRunTimeoutMs, now: budgetStartedAt, hardDeadlineAt: task?.facts.hardDeadlineAt});
+      workDeadlineAt = runDeadline.hardDeadlineAt;
+      assertWorkRemaining();
+      const sceneRunDeadline = resolveSceneProductScope(options, {runId, sessionId, traceId}) ? runDeadline : undefined;
       const context = await this.prepareAnalysisContext(query, sessionId, traceId, options, {
         config, runId, sceneType, policy, turnIntent, strategyRegistry: intentResolver.strategyRegistry,
         analysisRunSpec, sessionContext, previousTurns, executionLease, runtimePerformance,
         historyReader, toolObserver: closeoutTape.observe, runAuthorization: authorization,
-        isActive: () => acceptsToolUpdates && !analysisAbortScope.signal.aborted &&
+        assertWorkRemaining, workSignal,
+        isActive: () => acceptsToolUpdates && !workSignal.aborted && Date.now() < workDeadlineAt &&
           (!sceneRunDeadline || Date.now() < sceneRunDeadline.current()),
-        sceneDeadlineMs: sceneRunDeadline?.hardDeadlineAt, scenePacing: sceneRunDeadline,
+        sceneDeadlineMs: workDeadlineAt, scenePacing: sceneRunDeadline,
       });
       sourceUse = context.sourceUse;
-      analysisAbortScope.throwIfAborted();
+      assertWorkRemaining();
       const promptPrefix = analysisRunSpec.traceContext.promptSection;
       const effectivePrompt = promptPrefix ? `${promptPrefix}\n\n${query}` : query;
       // Logical turns inherit a product-owned bounded preview, never opaque SDK history.
@@ -722,6 +852,11 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
       const observedFetch = config.protocol === 'chat_completions'
         ? createOpenAiTerminalFetch(nativeFetch, terminal => {chatTerminal = terminal;}) : nativeFetch;
       setTracingDisabled(true);
+      const observedCommonConfig = observeSafely(() => {
+        return buildRuntimeCommonModelConfig(config, {runtime: OPENAI_AGENT_RUNTIME_KIND, sdk: installedOpenAiSdkIdentity()});
+      });
+      let observedMainProfile: ResolvedModelExecutionProfile | undefined;
+      let observedStageProfile: ResolvedModelExecutionProfile | undefined;
       const sdkStartPhase = runtimePerformance.startPhase('sdk_start');
       let runner: Runner;
       let agent: Agent;
@@ -730,12 +865,13 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
           openAIClient: new OpenAI({apiKey: config.apiKey, baseURL: config.baseURL, fetch: observedFetch as any}),
           useResponses: config.protocol === 'responses',
         });
-        runner = new Runner({modelProvider: provider, tracingDisabled: true,
+        runner = new Runner({modelProvider: createRequestIsolatedOpenAiModelProvider(provider), tracingDisabled: true,
           traceIncludeSensitiveData: false, workflowName: 'SmartPerfetto Analysis',
           toolExecution: {maxFunctionToolConcurrency: 1}});
         agent = new Agent({name: 'SmartPerfetto', instructions: context.systemPrompt,
           model: selectedModel, tools: context.tools, toolUseBehavior: 'run_llm_again',
-          modelSettings: buildOpenAIModelSettings(config, selectedModel)});
+          modelSettings: buildOpenAIModelSettings(config, selectedModel, observePolicy,
+            profile => {observedMainProfile = profile;})});
         sdkStartPhase.end('ok');
       } catch (error) {
         sdkStartPhase.end(runtimeOutcomeFromError(error, executionLease.signal));
@@ -746,19 +882,14 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
         ...(turnIntent.status === 'unavailable' ? {modelFallback: 'configured_primary'} : {}),
         message: localize(config.outputLanguage, `AI 分析引擎分析中 (${selectedModel})...`, `AI analysis engine is running (${selectedModel})...`),
       }, timestamp: Date.now()});
-      // The base budget stays the initial deadline; completed tool rounds move it
-      // forward on slow endpoints, never past the hard ceiling fixed here.
-      const runDeadline = sceneRunDeadline ?? createProgressAwareRunDeadline({baseBudgetMs: timeoutMs, perTurnMs,
-        maxRunMs: config.maxRunTimeoutMs});
+      // Completed tool rounds can move the original soft deadline, never its
+      // admission-bound hard ceiling.
       // Set only for the single no-tool delivery call admitted after a timeout.
       let deliveryDeadlineAt: number | undefined;
-      // A completed answer's one protocol repair uses the existing delivery
-      // reserve. Keep it separate from exhausted-budget closeout: its original
-      // completion remains eligible for the normal finalization policy.
-      let completedOutputDeliveryDeadlineAt: number | undefined;
       // Internal diagnostics: which timeout-delivery branch this run took.
       let timeoutDelivery: 'not_needed' | 'attempted' | 'no_returned_data' | 'turn_budget_exhausted' |
-        'delivery_window_too_short' | 'template_unavailable' | 'recovery_in_progress' = 'not_needed';
+        'delivery_window_too_short' | 'template_unavailable' | 'recovery_in_progress' |
+        'configuration_unsupported' = 'not_needed';
       let conclusion = '';
       let outputOrigin: AnalysisOutputOrigin = 'assistant_stream';
       let finish: Pick<AnalysisCompletion, 'status' | 'reason' | 'sdkFinishReason'> = {status: 'unknown'};
@@ -766,19 +897,28 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
       let terminationMessage: string | undefined;
       let observedToolCalls = 0;
       let emittedAnswer = '';
+      let retainedLineage: ObservedCandidateLineage | undefined;
+      // The last native inspection, reused when projection leaves that exact text unchanged.
+      let nativeInspection: {raw: string; protocol: ReturnType<typeof inspectCandidateProtocol>} | undefined;
       let recoveryCandidate: {
         conclusion: string; attemptId: string; outputOrigin: AnalysisOutputOrigin;
-        finish: typeof finish; hadDeclarations: boolean; terminationMessage: string | undefined;
-        declarationRequest?: NativeDeclarationCompletionRequest;
+        finish: typeof finish; terminationMessage: string | undefined;
+        observedLineage?: ObservedCandidateLineage;
       } | undefined;
       // Internal performance receipt: why the next attempt's model calls are made.
-      let attemptCall: {purpose: RuntimeModelCallPurpose; trigger?: RuntimeModelCallTrigger;
-        reasoning?: 'provider_default' | 'disabled'} = {purpose: 'answer_turn'};
+      const analysisReasoning: Pick<RuntimeModelCallStart, 'reasoning' | 'reasoningEffort'> =
+        config.analysisReasoningEffort === undefined ? {reasoning: 'provider_default'}
+          : config.analysisReasoningEffort === 'none' ? {reasoning: 'disabled'}
+            : {reasoning: 'enabled', reasoningEffort: config.analysisReasoningEffort};
+      let attemptCall: Pick<RuntimeModelCallStart, 'purpose' | 'trigger' | 'reasoning' | 'reasoningEffort'> =
+        {purpose: 'answer_turn', ...analysisReasoning};
       const restoreRecoveryCandidate = () => {
         if (!recoveryCandidate) return;
         ({conclusion, attemptId, outputOrigin, finish, terminationMessage} = recoveryCandidate);
+        retainedLineage = recoveryCandidate.observedLineage;
       };
       for (;;) {
+        requestPurpose = {purpose: attemptCall.purpose, trigger: attemptCall.trigger};
         analysisAbortScope.throwIfAborted();
         // A continuation or retry replaces what the previous attempt streamed.
         answerDraft.reset();
@@ -788,11 +928,24 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
         const reserveDeliveryTurn = !recoveringOutputLimit && turnBudget.deliveryTurns === 1 && remainingTurns > 1;
         const attemptMaxTurns = recoveringOutputLimit ? 1 : remainingTurns - (reserveDeliveryTurn ? 1 : 0);
         attemptId = randomUUID();
+        const observedAttemptId = attemptId;
+        const observedAttemptKey = observeSafely(() => runtimeObservationHash(JSON.stringify({runId, attemptId: observedAttemptId}))) ?? '';
+        const observedPurpose = attemptCall.purpose;
+        const observedAttemptProfile = observedStageProfile ?? observedMainProfile;
+        const observedProfileRole = observedStageProfile ? 'stage_policy' as const : 'main_controls' as const;
+        const observedTerminal: {eventKey?: string} = {};
+        let frozenNativeFact: ObservedNativeFact | undefined;
+        let logicalCallOrdinal = 0;
+        let observedLogicalCallKey: string | undefined;
+        let observedResponse: {logicalCallKey: string; response: ObservedNativeFact['response']; actualModel: ObservedNativeFact['actualModel']} | undefined;
         chatTerminal = {};
         const linked = analysisAbortScope.createLinkedController();
         const controller = linked.controller;
         let active = true;
         let timedOut = false;
+        const onTaskDeadline = () => {timedOut = true; controller.abort(task?.deadlineSignal.reason);};
+        task?.deadlineSignal.addEventListener('abort', onTaskDeadline, {once: true});
+        if (task?.deadlineSignal.aborted) onTaskDeadline();
         let rejectCancellation!: (reason: unknown) => void;
         const cancellation = new Promise<never>((_resolve, reject) => {rejectCancellation = reject;});
         const onCancellation = () => rejectCancellation(analysisAbortScope.signal.reason);
@@ -804,22 +957,67 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
         let attemptDispatched = false;
         let lastResponse: unknown;
         let streamCompleted = false;
-        // One record per native model response; the first starts at dispatch so it includes connection setup.
+        let rawRun: Promise<unknown> | undefined;
+        let nativeDrain: Promise<void> | undefined;
+        let consumeWork: Promise<void> | undefined;
+        let attemptContractFault: OpenAiNativeDrainUnavailableError | undefined;
+        // The first span starts at SDK handoff. Later spans start at the authorized fetch after a native terminal event.
         const attemptInputBucket = runtimeModelCallInputBytesBucket(serializedByteLength(runInput) +
           Buffer.byteLength(context.systemPrompt));
-        const startAttemptModelCall = () => runtimePerformance.startModelCall({reasoning: 'provider_default',
-          ...attemptCall, model: selectedModel, providerOrigin: config.baseURL, inputBytesBucket: attemptInputBucket});
+        const startAttemptModelCall = () => {
+          observeSafely(() => {
+            observedLogicalCallKey = runtimeObservationHash(JSON.stringify({runId, attemptId: observedAttemptId, logicalCallOrdinal: ++logicalCallOrdinal}));
+            observedResponse = undefined;
+          });
+          return runtimePerformance.startModelCall({reasoning: 'provider_default',
+            ...attemptCall, model: selectedModel, providerOrigin: config.baseURL, inputBytesBucket: attemptInputBucket});
+        };
         let modelCall: RuntimeModelCallSpan | undefined;
-        let modelCallResponded = false;
-        const answerStreamFilter = createOpenAiReasoningFilterState();
+        let modelCallDone = false;
+        let completedModel: string | undefined;
+        const endModelCall = (input: RuntimeModelCallEnd) => {
+          const model = modelCallDone ? completedModel : chatTerminal.model;
+          modelCall?.end({...input, ...(model ? {model} : {})});
+        };
+        const advanceModelCall = () => {
+          if (!modelCallDone) return; // SDK retries without a native terminal event remain one logical call.
+          endModelCall({outcome: 'ok'});
+          modelCall = startAttemptModelCall();
+          modelCallDone = false;
+          completedModel = undefined;
+        };
+        const observeAttemptDispatch = (): void => {
+          if (!active || controller.signal.aborted || analysisAbortScope.signal.aborted || executionLease.signal.aborted ||
+              modelCallDispatchContext.getStore() !== dispatchObservationScope) return;
+          advanceModelCall();
+          observeSafely(() => {
+            const providerOrigin = runtimeProviderOrigin(config.baseURL);
+            if (!providerOrigin || !observedCommonConfig || !observedLogicalCallKey ||
+                observedPurpose !== 'answer_turn' && observedPurpose !== 'continuation') return;
+            const profiles = [];
+            if (observedAttemptProfile) {
+              const profile = buildRuntimeExecutionProfileObservation(observedAttemptProfile, {role: observedProfileRole, purpose: observedPurpose});
+              if (!profile) return;
+              profiles.push(profile);
+            }
+            const controls = buildRuntimeAppliedModelControls({requestedOutput: ANALYSIS_OUTPUT_CONFIG,
+              commonConfig: observedCommonConfig, appliedSettings: agent.modelSettings, profiles});
+            if (!controls) return;
+            recordRuntimeFinalTransportEvent(options.runManifestAttributionSink, {kind: 'main_dispatch',
+              attemptKey: observedAttemptKey, logicalCallKey: observedLogicalCallKey, purpose: observedPurpose,
+              configuredModelHash: runtimeObservationHash(selectedModel), providerOriginHash: runtimeObservationHash(providerOrigin), controls});
+          });
+        };
+        const dispatchObservationScope: OpenAiDispatchObservationScope = Object.freeze({onAuthorizedDispatch: observeAttemptDispatch});
+        const answerStreamFilter = createAnswerReasoningFilterState();
         const answerTextProjection = analysisHasPrivateContext(options)
           ? createCodeAwareStreamingTextProjection(sessionId, `openai-answer-${attemptId}`, 'owner') : undefined;
         // A recovery candidate is delivered atomically by the final conclusion event.
         const attemptDraft = recoveringOutputLimit
           ? SILENT_ANSWER_DRAFT : createProjectedAnswerDraft(answerDraft, answerTextProjection);
-        const toolInputsByTaskId = new Map<string, {toolName: string; args: Record<string, unknown>}>();
+        const toolInputsByTaskId = new Map<string, {toolName: string; args: Record<string, unknown>; role?: RuntimeToolRole}>();
         const processedToolResultIds = new Set<string>();
-        const attemptDeliveryDeadlineAt = deliveryDeadlineAt ?? completedOutputDeliveryDeadlineAt;
+        const attemptDeliveryDeadlineAt = deliveryDeadlineAt;
         const requestTimeout = createDeadlineRuntimeTimeout({
           deadlineAt: () => attemptDeliveryDeadlineAt ?? runDeadline.current(),
           ...(attemptDeliveryDeadlineAt === undefined ? {tryExtend: (now: number) => runDeadline.extendIfStreaming(now)} : {}),
@@ -833,14 +1031,31 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
         void requestTimeout.promise.catch(() => undefined);
         void providerIdleTimeout.promise.catch(() => undefined);
         const providerPhase = runtimePerformance.startPhase('provider');
+        let providerOutcome: RuntimePerformanceOutcome = 'ok';
         try {
           if (Date.now() >= (attemptDeliveryDeadlineAt ?? runDeadline.current())) {timedOut = true; throw new Error('OpenAI request deadline elapsed');}
           commitEvaluationSdkHandoffIfActive();
           attemptDispatched = true;
           modelCall = startAttemptModelCall();
+          const started = modelCallDispatchContext.run(dispatchObservationScope, () => runner.run(agent, runInput, {stream: true, maxTurns: attemptMaxTurns,
+            context: {signal: controller.signal}, signal: controller.signal}));
+          rawRun = started;
+          // Keep startup and its actual background lifetime even if the race loses
+          // before a stream arrives. A known startup rejection started no loop.
+          nativeDrain = started.then(stream => {
+            let drain: Promise<void>;
+            try { drain = requireOpenAiNativeDrain(stream); }
+            catch {
+              nativeDrainUnknown = true;
+              attemptContractFault = this.nativeDrainContractFault = new OpenAiNativeDrainUnavailableError();
+              controller.abort();
+              throw attemptContractFault;
+            }
+            return drain;
+          });
+          void nativeDrain.catch(() => undefined);
           const stream = await Promise.race([
-            runner.run(agent, runInput, {stream: true, maxTurns: attemptMaxTurns,
-              context: {signal: controller.signal}, signal: controller.signal}),
+            started,
             requestTimeout.promise, providerIdleTimeout.promise, cancellation,
           ]);
           const consume = async () => {
@@ -854,27 +1069,34 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
               if (event.type === 'raw_model_stream_event') {
                 const data = event.data as any;
                 if (data?.type === 'response_started') {
-                  if (modelCallResponded) {
-                    modelCall?.end({outcome: 'ok', ...(chatTerminal.model ? {model: chatTerminal.model} : {})});
-                    modelCall = startAttemptModelCall();
-                  }
-                  modelCallResponded = true;
+                  // Mock/non-fetch SDK streams expose only this boundary. A real fetch already advanced the span.
+                  advanceModelCall();
                   attemptModelTurns++;
                   // Text of the previous response preceded a tool call: it was
                   // not the answer. Revoke it, including any withheld suffix.
                   attemptDraft.boundary();
                   runAnswer = '';
                   lastResponse = undefined;
-                  Object.assign(answerStreamFilter, createOpenAiReasoningFilterState());
+                  Object.assign(answerStreamFilter, createAnswerReasoningFilterState());
                 } else if (data?.type === 'response_done') {
                   lastResponse = data.response;
-                  modelCall?.markDone(data.response?.usage ?? chatTerminal.usage);
+                  // The next chat fetch resets chatTerminal before authorizedFetch. Keep this response's facts now.
+                  if (!modelCallDone) {
+                    observeSafely(() => {
+                      if (observedLogicalCallKey) observedResponse = Object.freeze({logicalCallKey: observedLogicalCallKey,
+                        response: Object.freeze(observedHash(data.response?.id)), actualModel: Object.freeze(observedHash(chatTerminal.model))});
+                    });
+                    completedModel = chatTerminal.model;
+                    modelCall?.markDone(data.response?.usage ?? chatTerminal.usage);
+                    modelCallDone = true;
+                  }
                 }
               }
               const answerDelta = this.handleStreamEvent(event, config.outputLanguage, {
                 sessionId, quickMode, answerStreamFilter, answerTextProjection, runtimePerformance,
                 answerDraft: attemptDraft,
                 toolInputsByTaskId, processedToolResultIds,
+                toolRoles: context.toolRoles,
                 tracePairContext: options.tracePairContext, onToolCalled: () => {observedToolCalls++;},
                 onToolOutput: () => runDeadline.recordProgress(),
               });
@@ -886,7 +1108,9 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
             streamCompleted = true;
             recordEvaluationTokenDeltaIfPresent((stream as any).runContext?.usage ?? (stream as any).context?.usage ?? (stream as any).state?.usage);
           };
-          await Promise.race([consume(), requestTimeout.promise, providerIdleTimeout.promise, cancellation]);
+          consumeWork = modelCallDispatchContext.run(dispatchObservationScope, consume);
+          void consumeWork.catch(() => undefined);
+          await Promise.race([consumeWork, requestTimeout.promise, providerIdleTimeout.promise, cancellation]);
           analysisAbortScope.throwIfAborted();
           if (recoveringOutputLimit) {
             authorization.assertCurrent();
@@ -900,44 +1124,33 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
           outputOrigin = streamCompleted && finalOutput !== undefined ? 'sdk_final' : 'assistant_stream';
           finish = resolveOpenAiNativeCompletion({protocol: config.protocol, response: lastResponse,
             chatTerminal, streamCompleted, conclusion});
-          providerPhase.end('ok');
-          const modelOutput = inspectCandidateProtocol(conclusion);
-          modelCall?.end({outcome: 'ok', ...(chatTerminal.model ? {model: chatTerminal.model} : {}),
-            output: {bodyChars: modelOutput.canonicalBody.length,
-              sidecarChars: Math.max(0, conclusion.length - modelOutput.canonicalBody.length)}});
-          // A declaration completion delivers the restored body with its new declaration.
-          const repairedDeclarationCandidate = recoveryCandidate?.declarationRequest
-            ? acceptNativeDeclarationCompletion({request: recoveryCandidate.declarationRequest,
-              completion: finish, candidate: conclusion}) : undefined;
-          if (repairedDeclarationCandidate) conclusion = repairedDeclarationCandidate;
-          const nativeProtocol = repairedDeclarationCandidate ? inspectCandidateProtocol(conclusion) : modelOutput;
+          const nativeProtocol = inspectCandidateProtocol(conclusion);
+          nativeInspection = {raw: conclusion, protocol: nativeProtocol};
+          observeSafely(() => {
+            if (!observedLogicalCallKey) return;
+            const response = observedResponse?.logicalCallKey === observedLogicalCallKey ? observedResponse : undefined;
+            frozenNativeFact = Object.freeze({attemptKey: runtimeObservationHash(JSON.stringify({runId, attemptId: observedAttemptId})), logicalCallKey: observedLogicalCallKey,
+              response: response?.response ?? Object.freeze({status: 'unknown' as const}),
+              actualModel: response?.actualModel ?? Object.freeze({status: 'unknown' as const}),
+              nativeStatus: finish.status, finish: observedFinish(finish.sdkFinishReason),
+              rawMaterial: Object.freeze({status: 'observed' as const, hash: runtimeObservationHash(conclusion)}),
+              nativeContract: 'openai_native_completion_observer@1', sdkStreamCompleted: streamCompleted});
+            retainedLineage = {terminal: observedTerminal, bodyPresent: nativeProtocol.canonicalBody.trim().length > 0};
+          });
+          endModelCall({outcome: 'ok',
+            output: {bodyChars: nativeProtocol.canonicalBody.length,
+              sidecarChars: Math.max(0, conclusion.length - nativeProtocol.canonicalBody.length)}});
           const candidateProtocolDiagnostic = buildCandidateProtocolDiagnostic(nativeProtocol, 'native', recoveringOutputLimit ? 2 : 1);
           this.emitUpdate({type: 'progress', content: {phase: 'candidate_protocol',
             candidateProtocolDiagnostic}, timestamp: Date.now()});
-          const protocolInvalid = nativeProtocol.status === 'invalid';
           const bodyEmpty = !nativeProtocol.canonicalBody.trim();
-          const declarationRequest = requestNativeDeclarationCompletion({
-            intent: turnIntent, completion: finish, candidate: conclusion,
-            remainingDeliveryTurns: rounds < maxTurns ? turnBudget.deliveryTurns : 0,
-            // A well-framed rejected declaration is repaired alone; the body is kept as delivered.
-            repairInvalid: true,
-          });
-          const declarationRepairRejected = recoveryCandidate?.declarationRequest && !repairedDeclarationCandidate;
-          const completedOutputRepair = finish.status === 'completed' && !bodyEmpty &&
-            (Boolean(declarationRequest) || protocolInvalid);
-          const recoveryDeadlineAt = completedOutputRepair
-            ? runDeadline.completedOutputRepairDeadlineAt() : runDeadline.current();
           const exhaustedBudget = recoveryCandidate?.finish.reason === 'turn_limit' || recoveryCandidate?.finish.reason === 'timeout'
             ? recoveryCandidate.finish.reason : undefined;
-          if (recoveringOutputLimit && (finish.status !== 'completed' || bodyEmpty || declarationRepairRejected ||
-              protocolInvalid && !exhaustedBudget ||
-              recoveryCandidate?.hadDeclarations && nativeProtocol.status === 'absent')) {
+          if (recoveringOutputLimit && (finish.status !== 'completed' || bodyEmpty)) {
             restoreRecoveryCandidate();
           } else if (recoveringOutputLimit && exhaustedBudget) {
             // The new SDK candidate is real, but completing its prose does not
             // complete the investigation that exhausted its acquisition budget.
-            // Retain invalid declarations for the shared quality gate rather
-            // than erase an available partial body to hide its failed checks.
             finish = {...finish, status: 'incomplete', reason: exhaustedBudget};
             terminationMessage = exhaustedBudget === 'turn_limit'
               ? localize(config.outputLanguage,
@@ -946,43 +1159,43 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
               : localize(config.outputLanguage,
                 '调查时间预算已耗尽；仅依据已返回的证据生成有限结论，未完成项仍需继续核查。',
                 'The investigation time budget was exhausted; this limited conclusion uses only returned evidence, and unfinished questions still need investigation.');
-          } else if (!recoveringOutputLimit && (finish.status === 'incomplete' && finish.reason === 'output_limit' ||
-              finish.status === 'completed' && (bodyEmpty || protocolInvalid || declarationRequest)) &&
-              streamCompleted && rounds < maxTurns && Date.now() < recoveryDeadlineAt) {
-            // A declaration-only request wins over a full-answer continuation; framing
-            // failures (no request) keep the continuation.
-            const recoveryReason = finish.reason === 'output_limit' ? 'output_limit' : declarationRequest
-              ? declarationRequest.reason : protocolInvalid ? 'invalid_protocol' : 'empty_body';
+          } else if (!recoveringOutputLimit &&
+              (finish.status === 'incomplete' && finish.reason === 'output_limit' || finish.status === 'completed' && bodyEmpty) &&
+              streamCompleted && rounds < maxTurns && Date.now() < runDeadline.current()) {
+            const recoveryReason = finish.reason === 'output_limit' ? 'output_limit' : 'empty_body';
             const recoveryInput = buildOpenAiOutputLimitRecoveryInput(stream.history, config.maxHistoryBytes,
-              observedToolCalls, turnIntent, config.outputLanguage, recoveryReason, candidateProtocolDiagnostic,
-              declarationRequest);
+              observedToolCalls, turnIntent, config.outputLanguage, recoveryReason);
             if (recoveryInput && admitDeliveryCall(resolveRuntimePerformanceRecorder(options.runManifestAttributionSink), {
-              providerOrigin: config.baseURL, model: selectedModel,
-              purpose: declarationRequest && recoveryReason === declarationRequest.reason ? 'declaration_repair' : 'continuation',
+              providerOrigin: config.baseURL, model: selectedModel, purpose: 'continuation',
               inputBytes: serializedByteLength(recoveryInput) + Buffer.byteLength(context.systemPrompt),
-              remainingMs: recoveryDeadlineAt - Date.now(),
+              remainingMs: runDeadline.current() - Date.now(),
               failOpen: deliveryCallFailsOpen(turnIntent, {bodyMissing: recoveryReason === 'empty_body'})})) {
               acceptsToolUpdates = false;
-              const repairsDeclaration = recoveryReason === MISSING_NATIVE_DECLARATION || recoveryReason === INVALID_NATIVE_DECLARATION;
-              if (completedOutputRepair) completedOutputDeliveryDeadlineAt = recoveryDeadlineAt;
-              const repairProviderData = repairsDeclaration ? outputOnlyProviderData(config, 'declaration_repair') : undefined;
-              attemptCall = {purpose: repairsDeclaration ? 'declaration_repair' : 'continuation', trigger: recoveryReason,
-                ...(repairProviderData ? {reasoning: 'thinking' in repairProviderData || 'reasoning' in repairProviderData
-                  ? 'disabled' : 'provider_default'} : {})};
+              attemptCall = {purpose: 'continuation', trigger: recoveryReason, ...analysisReasoning};
               recoveryCandidate = {conclusion, attemptId, outputOrigin, finish, terminationMessage,
-                hadDeclarations: nativeProtocol.status !== 'absent', ...(declarationRequest ? {declarationRequest} : {})};
-              agent = agent.clone({tools: [], modelSettings: {...agent.modelSettings, toolChoice: 'none',
-                ...(repairProviderData ? {providerData: {...agent.modelSettings.providerData, ...repairProviderData}} : {})}});
+                observedLineage: retainedLineage};
+              observedStageProfile = undefined;
+              agent = agent.clone({tools: [], modelSettings: {...agent.modelSettings, toolChoice: 'none'}});
               runInput = recoveryInput;
               continue;
             }
           }
           break;
         } catch (error) {
-          providerPhase.end(runtimeOutcomeFromError(error, executionLease.signal));
-          modelCall?.end({outcome: timedOut ? 'cancelled' : runtimeOutcomeFromError(error, executionLease.signal)});
+          observeSafely(() => {
+            if (frozenNativeFact || !observedLogicalCallKey) return;
+            const response = observedResponse?.logicalCallKey === observedLogicalCallKey ? observedResponse : undefined;
+            frozenNativeFact = Object.freeze({attemptKey: runtimeObservationHash(JSON.stringify({runId, attemptId: observedAttemptId})), logicalCallKey: observedLogicalCallKey,
+              response: response?.response ?? Object.freeze({status: 'unknown' as const}),
+              actualModel: response?.actualModel ?? Object.freeze({status: 'unknown' as const}),
+              nativeStatus: 'unknown', finish: 'unknown', rawMaterial: Object.freeze({status: 'observed' as const, hash: runtimeObservationHash(runAnswer)}),
+              nativeContract: 'openai_native_completion_observer@1', sdkStreamCompleted: streamCompleted});
+          });
+          providerOutcome = runtimeOutcomeFromError(error, executionLease.signal);
+          endModelCall({outcome: timedOut ? 'cancelled' : runtimeOutcomeFromError(error, executionLease.signal)});
           analysisAbortScope.throwIfAborted();
           conclusion = runAnswer;
+          retainedLineage = {terminal: observedTerminal, bodyPresent: runAnswer.trim().length > 0};
           terminationMessage = compactProviderErrorMessage(error);
           outputOrigin = 'assistant_stream';
           finish = timedOut ? {status: 'incomplete', reason: 'timeout'}
@@ -995,10 +1208,8 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
               rounds < maxTurns && Date.now() < runDeadline.current()) {
             let history: AgentInputItem[] | undefined;
             try { history = error.state?.history; } catch { /* Unreadable history cannot authorize recovery. */ }
-            const nativeProtocol = inspectCandidateProtocol(conclusion);
             const completeRecoveryInput = history && buildOpenAiOutputLimitRecoveryInput(history,
-              config.maxHistoryBytes, observedToolCalls, turnIntent, config.outputLanguage, 'turn_limit',
-              buildCandidateProtocolDiagnostic(nativeProtocol, 'native', 1));
+              config.maxHistoryBytes, observedToolCalls, turnIntent, config.outputLanguage, 'turn_limit');
             const boundedPrompt = closeoutTape.buildPrompt({query, priorConclusion: emittedAnswer || conclusion,
               outputLanguage: config.outputLanguage});
             const boundedInput = boundedPrompt ? [{role: 'user' as const, content: boundedPrompt}] : undefined;
@@ -1007,9 +1218,10 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
               ? combinedInput : boundedInput ?? completeRecoveryInput;
             if (recoveryInput) {
               acceptsToolUpdates = false;
-              attemptCall = {purpose: 'continuation', trigger: 'turn_limit'};
+              attemptCall = {purpose: 'continuation', trigger: 'turn_limit', ...analysisReasoning};
               recoveryCandidate = {conclusion, attemptId, outputOrigin, finish, terminationMessage,
-                hadDeclarations: nativeProtocol.status !== 'absent'};
+                observedLineage: retainedLineage};
+              observedStageProfile = undefined;
               agent = agent.clone({tools: [], modelSettings: {...agent.modelSettings, toolChoice: 'none'}});
               runInput = recoveryInput;
               continue;
@@ -1033,15 +1245,24 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
               acceptsToolUpdates = false;
               // The exhausted investigation cannot restart: this call only
               // renders already-returned evidence within the fixed reserve.
-              const closeoutProviderData = outputOnlyProviderData(config, 'continuation');
+              let closeoutProviderData: OpenAITextRequestPurposeOptions | undefined;
+              let closeoutProfile: ResolvedModelExecutionProfile | undefined;
+              try { closeoutProviderData = outputOnlyProviderData(config, 'continuation', selectedModel, observePolicy,
+                profile => {closeoutProfile = profile;}); }
+              catch (error) {
+                if (!(error instanceof OpenAITextPolicyConfigurationError)) throw error;
+                timeoutDelivery = 'configuration_unsupported';
+                break;
+              }
               attemptCall = {purpose: 'continuation', trigger: 'timeout',
-                ...(closeoutProviderData ? {reasoning: 'thinking' in closeoutProviderData || 'reasoning' in closeoutProviderData
-                  ? 'disabled' : 'provider_default'} : {})};
+                ...outputOnlyReasoningReceipt(closeoutProviderData)};
               recoveryCandidate = {conclusion, attemptId, outputOrigin, finish, terminationMessage,
-                hadDeclarations: inspectCandidateProtocol(conclusion).status !== 'absent'};
+                observedLineage: retainedLineage};
+              observedStageProfile = closeoutProfile;
               deliveryDeadlineAt = Date.now() + deliveryWindowMs;
-              agent = agent.clone({tools: [], modelSettings: {...agent.modelSettings, toolChoice: 'none',
-                ...(closeoutProviderData ? {providerData: {...agent.modelSettings.providerData, ...closeoutProviderData}} : {})}});
+              const closeoutSettings = buildOpenAIBaseModelSettings(config, selectedModel);
+              agent = agent.clone({tools: [], modelSettings: withOpenAITextPurposeOptions(
+                {...closeoutSettings, toolChoice: 'none'}, closeoutProviderData)});
               runInput = [{role: 'user' as const, content: boundedPrompt}];
               continue;
             }
@@ -1049,12 +1270,26 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
           if (recoveringOutputLimit) restoreRecoveryCandidate();
           break;
         } finally {
+          // Revoke the exact callback captured by this attempt's async chain; never disable another attempt's context.
           active = false;
           controller.abort();
           requestTimeout.clear();
           providerIdleTimeout.clear();
           linked.dispose();
+          task?.deadlineSignal.removeEventListener('abort', onTaskDeadline);
           analysisAbortScope.signal.removeEventListener('abort', onCancellation);
+          // Rejection of one known operation must never skip draining the others.
+          // In particular, a continue cannot overlap the old loop with recovery.
+          const observedDrainResults = await Promise.allSettled([rawRun, nativeDrain, consumeWork]);
+          observeSafely(() => {
+            if (!frozenNativeFact) return;
+            const drainStatus = !rawRun || !nativeDrain || !consumeWork ? 'unavailable'
+              : observedDrainResults.some(outcome => outcome.status === 'rejected') ? 'rejected' : 'fulfilled';
+            observedTerminal.eventKey = recordRuntimeFinalTransportEvent(options.runManifestAttributionSink,
+              {kind: 'native_terminal', fact: frozenNativeFact, drainStatus});
+          });
+          providerPhase.end(attemptContractFault ? 'error' : providerOutcome);
+          if (attemptContractFault) throw attemptContractFault;
         }
       }
       analysisAbortScope.throwIfAborted();
@@ -1088,30 +1323,28 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
           contextInjected: {conversationTurns: countCompletedQuickConversationTurns(previousTurns)},
         }) : undefined,
       };
-      const {result, deliveryContext, conclusionProjection, protocolProjection} = finalizeOpenAiCandidate({
+      const {result, deliveryContext, conclusionProjection} = finalizeOpenAiCandidate({
         result: nativeResult, runId, attemptId, finish, outputOrigin,
         sourceUse,
+        observeCandidate: ({nativeCandidate, displayCandidate, productStatus}) => {
+          const terminalEventKey = retainedLineage?.terminal.eventKey;
+          if (!retainedLineage || !displayCandidate || !terminalEventKey) return;
+          // Declarations are retired: the answer is one body, and no declaration is classified.
+          recordRuntimeFinalTransportEvent(options.runManifestAttributionSink, {kind: 'candidate_retained',
+            nativeCandidateKey: runtimeCandidateObservationKey(nativeCandidate), carrier: 'assistant_text', transform: 'native',
+            authors: [{role: 'body', terminalEventKey}],
+            declaredBody: retainedLineage.bodyPresent ? 'present' : 'absent', declaredClaims: 'unknown', productStatus});
+        },
       });
       // Finalization gets the deadline this run reached plus the reserved time its
       // evidence reads need; it cannot extend it and never passes the hard deadline.
-      const semanticCall = result.completion?.reason !== 'turn_limit' && result.completion?.reason !== 'timeout';
-      const finalizationDeadlineAt = runDeadline.finalizationDeadlineAt(Date.now(), deliveryDeadlineAt, {
-        useRemainingBudget: reportReviewUsesRemainingBudget({semanticCall, turnIntent: resolvedTurnIntent, result})});
-      const retainedProtocol = inspectCandidateProtocol(result.conclusion);
-      // Report the retained candidate, including rejected repairs and calls
-      // skipped by budget/history admission. Native completion stays separate.
-      const declarationNotice = turnIntent.taskKind !== 'acknowledgement' && retainedProtocol.canonicalBody.trim() &&
-          retainedProtocol.status !== 'valid' ? localize(config.outputLanguage,
-          retainedProtocol.status === 'absent'
-            ? '结论正文已保留，但未能提交有效断言声明；本轮断言未完成独立核验。'
-            : '结论正文已保留，但断言声明未通过完整校验；未通过的条目仍未核验。',
-          retainedProtocol.status === 'absent'
-            ? 'The answer was retained, but no valid claim declaration was submitted; independent claim verification is incomplete.'
-            : 'The answer was retained, but its claim declaration did not fully pass validation; rejected entries remain unchecked.') : undefined;
+      const finalizationDeadlineAt = runDeadline.finalizationDeadlineAt(Date.now(), deliveryDeadlineAt);
+      // Report the retained candidate's protocol facts; native completion stays separate.
       this.emitUpdate({type: 'progress', content: {phase: 'candidate_protocol',
-        candidateProtocolDiagnostic: buildCandidateProtocolDiagnostic(retainedProtocol, 'runtime_projected',
-          recoveryCandidate && attemptId !== recoveryCandidate.attemptId ? 2 : 1, conclusionProjection.disposition),
-        ...(declarationNotice ? {message: declarationNotice} : {})}, timestamp: Date.now()});
+        candidateProtocolDiagnostic: buildCandidateProtocolDiagnostic(nativeInspection?.raw === result.conclusion
+          ? nativeInspection.protocol : inspectCandidateProtocol(result.conclusion), 'runtime_projected',
+          recoveryCandidate && attemptId !== recoveryCandidate.attemptId ? 2 : 1, conclusionProjection.disposition)},
+        timestamp: Date.now()});
       analysisAbortScope.throwIfAborted();
       const closingProvider = provider;
       return await commitAfterProviderClose(() => closingProvider.close().catch(() => undefined), analysisAbortScope, () => {
@@ -1125,22 +1358,13 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
         this.emitUpdate({type: 'answer_token', content: {done: true, totalChars: result.conclusion.length}, timestamp: Date.now()});
         attachFinalizationContext(result, {
           runId, sessionId, deadlineMs: finalizationDeadlineAt, turnIntent: resolvedTurnIntent,
-          deliveryCall: {providerOrigin: finalizationConfig.baseURL, model: finalizationConfig.lightModel},
           providerQuery: {text: analysisRunSpec.query.text, analysisContextFingerprint: options.analysisContextFingerprint},
           strategyRegistry: intentResolver.strategyRegistry,
-          selection: analysisRunSpec.selection,
-          traceIdentity, deliveryContext, protocolProjection,
+          traceIdentity, deliveryContext,
           ...sourceUseFinalizationFields(sourceUse),
           evidenceReadView: this.artifactStores.get(sessionId)?.createEvidenceReadView({
             allowedTraces, ownerKey: evidenceOwnerKey, currentRunId: runId,
           }),
-          // No SDK/session state survives this closure. The shared context supplies
-          // the finalization caller's signal and clamps the original absolute deadline.
-          dispatchText: !semanticCall
-            ? undefined : input => runOpenAiIntentTransport({...input,
-            config: finalizationConfig, purpose: openAiTextRequestPurposeFor('review'),
-            ...(finalizationConfig.maxOutputTokens !== undefined
-              ? {maxOutputTokens: finalizationConfig.maxOutputTokens} : {})}),
         });
         return result;
       });
@@ -1148,13 +1372,16 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
       runtimePerformanceOutcome = runtimeOutcomeFromError(error, executionLease.signal);
       throwIfRunAuthorizationRevoked(executionLease.signal);
       analysisAbortScope.throwIfAborted();
+      if (error instanceof OpenAiNativeDrainUnavailableError) throw error;
+      const deadlineExceeded = error instanceof RuntimeTaskDeadlineExceededError ||
+        admission?.admission.task?.deadlineSignal.aborted === true;
       const message = compactProviderErrorMessage(error);
       const attemptId = randomUUID();
       const {result} = finalizeOpenAiCandidate({
         result: {sessionId, success: false, findings: [], hypotheses: [],
           conclusion: '', confidence: 0, rounds, totalDurationMs: Date.now() - startTime,
-          turnIntent, partial: true, terminationReason: 'execution_error', terminationMessage: message},
-        runId, attemptId, finish: {status: 'failed', reason: 'provider_error'},
+          turnIntent, partial: true, terminationReason: deadlineExceeded ? 'timeout' : 'execution_error', terminationMessage: message},
+        runId, attemptId, finish: deadlineExceeded ? {status: 'incomplete', reason: 'timeout'} : {status: 'failed', reason: 'provider_error'},
         outputOrigin: 'runtime_fallback', sourceUse,
       });
       // No answer to finalize, but what the run delivered before failing still counts.
@@ -1164,11 +1391,12 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
     } finally {
       acceptsToolUpdates = false;
       await provider?.close().catch(() => undefined);
+      admission?.disposeOwned();
       const finalizationPhase = runtimePerformance.startPhase('finalization');
       executionLease.signal.removeEventListener('abort', bridgeExecutionAbort);
       unregisterAnalysisAbortHandle();
       this.activeAnalyses.delete(sessionId);
-      executionLease.settle();
+      if (!nativeDrainUnknown) executionLease.settle();
       finalizationPhase.end(runtimePerformanceOutcome);
       runtimePerformance.finalize(runtimePerformanceOutcome);
     }
@@ -1290,14 +1518,15 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
       this.artifactStores.set(sessionId, ArtifactStore.fromSnapshot(snapshot.artifacts));
     }
     if (snapshot.architecture) {
-      setLruCacheEntry(this.architectureCache, traceId, snapshot.architecture);
+      this.restoreArchitectureCache(traceId, snapshot.architecture);
     }
   }
 
-  private resetAnalysisSessionState(sessionId: string, traceId: string, options: AnalysisOptions): OpenAIAnalysisSessionState {
-    const artifactStore = resolveRuntimeEvidenceStore(options, {sessionId, traceId},
+  private resetAnalysisSessionState(sessionId: string, traceId: string, options: AnalysisOptions,
+    preparedArtifactStore?: ArtifactStore): OpenAIAnalysisSessionState {
+    const artifactStore = preparedArtifactStore ?? resolveRuntimeEvidenceStore(options, {sessionId, traceId},
       () => this.artifactStores.get(sessionId) ?? new ArtifactStore());
-    this.artifactStores.set(sessionId, artifactStore);
+    if (!preparedArtifactStore) this.artifactStores.set(sessionId, artifactStore);
 
     let notes = this.sessionNotes.get(sessionId);
     if (!notes) {
@@ -1358,18 +1587,23 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
       toolObserver?: RuntimeToolObserver;
       runAuthorization?: RunAuthorizationCheck;
       isActive?: () => boolean;
+      assertWorkRemaining?: () => void;
+      workSignal?: AbortSignal;
       sceneDeadlineMs?: number;
       scenePacing?: ScenePacingInputs;
     },
   ) {
     const {config, sceneType, policy, analysisRunSpec, sessionContext, executionLease} = runtime;
     const knowledgeScope = analysisRunSpec.scopes.knowledge;
+    const selectionContext = analysisRunSpec.selection.present ? analysisRunSpec.selection.context : undefined;
     const preflight = async <T>(name: Parameters<RuntimePerformanceRun['startPhase']>[0], work: () => Promise<T>): Promise<T> => {
       executionLease?.throwIfAborted();
+      runtime.assertWorkRemaining?.();
       const phase = runtime.runtimePerformance?.startPhase(name);
       try {
         const value = await work();
         executionLease?.throwIfAborted();
+        runtime.assertWorkRemaining?.();
         phase?.end('ok');
         return value;
       } catch (error) {
@@ -1377,15 +1611,58 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
         throw error;
       }
     };
+    const canInvokeTool = () => runtime.isActive?.() !== false && !executionLease?.signal.aborted;
+    const sceneEvidenceInput = {runId: runtime.runId, traceId, referenceTraceId: options.referenceTraceId,
+      tracePairContext: options.tracePairContext,
+      conversationTraceAttached: conversationTraceAttachedOption(options), turnIntent: runtime.turnIntent, policy,
+      strategyRegistry: runtime.strategyRegistry, userPackageName: options.packageName,
+      selectionContext, traceProcessorService: this.traceProcessorService,
+      outputLanguage: config.outputLanguage, canInvokeTool, executionLease,
+      runAuthorization: runtime.runAuthorization, deadlineMs: runtime.sceneDeadlineMs,
+      runtimePerformance: runtime.runtimePerformance};
+    const createEvidenceResources = (artifactStore: ArtifactStore) => {
+      const skillExecutor = createSkillExecutor(this.traceProcessorService);
+      const effectiveSkillRegistry = resolveEffectiveSkillRegistryForRuntime(skillRegistry);
+      const sceneCoverageRegistry = resolveSceneProductScope(options, {sessionId, traceId, runId: options.runId ?? ''})
+        ? snapshotSceneCoverageRegistry(effectiveSkillRegistry, runtime.strategyRegistry, runtime.turnIntent.sceneId) : undefined;
+      skillExecutor.registerSkills(sceneCoverageRegistry ? [...sceneCoverageRegistry.skills] : effectiveSkillRegistry.getAllSkills());
+      skillExecutor.setFragmentRegistry(sceneCoverageRegistry ? new Map(sceneCoverageRegistry.fragments) : effectiveSkillRegistry.getFragmentCache());
+      return {artifactStore, skillExecutor, effectiveSkillRegistry, sceneCoverageRegistry};
+    };
+    let earlyResources: ReturnType<typeof createEvidenceResources> | undefined;
+    let earlyEvidence: Awaited<ReturnType<typeof collectSelectedEvidenceForPrompt>> | undefined;
+    if (shouldCollectSelectedEvidenceFoundation(sceneEvidenceInput)) {
+      runtime.runAuthorization?.assertCurrentInTurn();
+      await preflight('skill_registry', () => ensureSkillRegistryInitialized());
+      runtime.runAuthorization?.assertCurrentInTurn();
+      const earlyStore = resolveRuntimeEvidenceStore(options, {sessionId, traceId},
+        () => this.artifactStores.get(sessionId) ?? new ArtifactStore());
+      this.artifactStores.set(sessionId, earlyStore);
+      earlyResources = createEvidenceResources(earlyStore);
+      const selectedLease = executionLease && runtime.workSignal
+        ? {signal: AbortSignal.any([executionLease.signal, runtime.workSignal])} : executionLease;
+      // Native witnesses must be issued before generic focus/probe INCLUDEs taint this processor.
+      earlyEvidence = await collectSelectedEvidenceForPrompt({...sceneEvidenceInput,
+        artifactStore: earlyStore, skillExecutor: earlyResources.skillExecutor,
+        skillRegistry: earlyResources.effectiveSkillRegistry, executionLease: selectedLease});
+      executionLease?.throwIfAborted();
+      runtime.assertWorkRemaining?.();
+      runtime.runAuthorization?.assertCurrentInTurn();
+    }
     const focusResult = await detectRunFocusApps({
       traceProcessorService: this.traceProcessorService, traceId, preflight: policy.preflight,
-      selectionContext: options.selectionContext, measure: detect => preflight('focus', detect),
+      selectionContext, measure: detect => preflight('focus', detect),
     });
     const focusTarget = resolveFocusAppTarget({userPackageName: options.packageName, focusResult});
     const effectivePackageName = focusTarget.packageName;
-    const architecture = policy.preflight !== 'none'
-      ? await preflight('architecture', () => this.detectArchitecture(traceId, effectivePackageName)) : undefined;
+    const ambiguousTarget = isAmbiguousFocusTarget(focusTarget);
+    if (ambiguousTarget) this.architectureCache.delete(traceId);
+    const cachedArchitecture = architectureForPackage(this.architectureCache, traceId, effectivePackageName);
+    const architecture = !ambiguousTarget && policy.preflight !== 'none'
+      ? await preflight('architecture', async () => cachedArchitecture ?? this.detectArchitecture(traceId, effectivePackageName))
+      : undefined;
     executionLease?.throwIfAborted();
+    runtime.assertWorkRemaining?.();
     const traceCompleteness = policy.preflight !== 'none'
       ? await preflight('completeness', () => this.detectCompleteness(traceId, architecture)) : undefined;
     const comparisonContext = options.referenceTraceId && policy.allowMemoryPrefetch
@@ -1396,9 +1673,10 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
           try {return (await getExtendedKnowledgeBase()).getContextForAI(query, 8);} catch {return undefined;}
         }) : undefined;
     // Registry loading is local capability discovery, not new trace/source evidence.
-    await preflight('skill_registry', () => ensureSkillRegistryInitialized());
+    if (!earlyResources) await preflight('skill_registry', () => ensureSkillRegistryInitialized());
     executionLease?.throwIfAborted();
-    const {artifactStore, notes, analysisPlan, hypotheses, uncertaintyFlags} = this.resetAnalysisSessionState(sessionId, traceId, options);
+    const {artifactStore, notes, analysisPlan, hypotheses, uncertaintyFlags} =
+      this.resetAnalysisSessionState(sessionId, traceId, options, earlyResources?.artifactStore);
     // The detector's primary app becomes citable current-run evidence.
     const citedFocusTarget = registerFocusAppEvidence({store: artifactStore, traceId, focusResult, focusTarget});
     const sqlErrorPartition = analysisContextMemoryPartitionKey(options);
@@ -1410,25 +1688,15 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
       ? loadLearnedSqlFixPairs(5, knowledgeScope) : []);
     this.sessionSqlErrors.set(sessionId, sqlErrors);
     const entityStore = sessionContext.getEntityStore();
-    const skillExecutor = createSkillExecutor(this.traceProcessorService);
-    const effectiveSkillRegistry = resolveEffectiveSkillRegistryForRuntime(skillRegistry);
-    const sceneCoverageRegistry = resolveSceneProductScope(options, {sessionId, traceId, runId: options.runId ?? ''})
-      ? snapshotSceneCoverageRegistry(effectiveSkillRegistry, runtime.strategyRegistry, runtime.turnIntent.sceneId) : undefined;
-    skillExecutor.registerSkills(sceneCoverageRegistry ? [...sceneCoverageRegistry.skills] : effectiveSkillRegistry.getAllSkills());
-    skillExecutor.setFragmentRegistry(sceneCoverageRegistry ? new Map(sceneCoverageRegistry.fragments) : effectiveSkillRegistry.getFragmentCache());
-    const canInvokeTool = () => runtime.isActive?.() !== false && !executionLease?.signal.aborted;
+    const {skillExecutor, effectiveSkillRegistry, sceneCoverageRegistry} = earlyResources ?? createEvidenceResources(artifactStore);
     // Product-owned scene entry evidence settles before any acquisition-capable MCP server exists.
-    const sceneEvidence = await collectSceneEvidenceForPrompt({runId: runtime.runId, traceId,
-      referenceTraceId: options.referenceTraceId, conversationTraceAttached: conversationTraceAttachedOption(options),
-      turnIntent: runtime.turnIntent, policy, strategyRegistry: runtime.strategyRegistry,
-      skillRegistry: effectiveSkillRegistry, skillExecutor, traceProcessorService: this.traceProcessorService,
-      artifactStore, focusTarget, userPackageName: options.packageName, selectionContext: options.selectionContext,
-      outputLanguage: config.outputLanguage, canInvokeTool, executionLease, runAuthorization: runtime.runAuthorization,
-      deadlineMs: runtime.sceneDeadlineMs, runtimePerformance: runtime.runtimePerformance});
+    const sceneEvidence = earlyEvidence?.handled ? earlyEvidence.data
+      : await collectSceneEvidenceForPrompt({...sceneEvidenceInput,
+        skillRegistry: effectiveSkillRegistry, skillExecutor, artifactStore, focusTarget});
     executionLease?.throwIfAborted();
     const sceneRunContext = await activateSceneRuntime(options, {sessionId, traceId, runId: options.runId ?? '',
       deadlineMs: runtime.sceneDeadlineMs ?? 0, traceProcessorService: this.traceProcessorService,
-      artifactStore, sceneCoverageRegistry, signal: executionLease?.signal, canInvokeTool, pacing: runtime.scenePacing});
+      artifactStore, sceneCoverageRegistry, signal: runtime.workSignal ?? executionLease?.signal, canInvokeTool, pacing: runtime.scenePacing});
     const mcp = createClaudeMcpServer({
       sceneRunContext,
       runId: runtime.runId,
@@ -1470,14 +1738,17 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
       architecture, packageName: effectivePackageName, focusTarget: citedFocusTarget,
       ...(sceneEvidence ? {sceneEvidence} : {}),
       knowledgeBaseContext, sceneType,
-      selectionContext: options.selectionContext, comparison: comparisonContext, traceCompleteness,
+      selectionContext, comparison: comparisonContext, traceCompleteness,
       traceOs: traceInfo?.traceOs, traceFormat: traceInfo?.traceFormat,
       outputLanguage: config.outputLanguage, codeAwareMode: options.codeAwareMode, codebaseIds: options.codebaseIds,
       sourceAuthorization: mcp.sourceAuthorization,
     };
+    const tools = createOpenAIToolsFromMcpDefinitions(mcp.toolDefinitions);
+    const toolRoles = new Map(mcp.toolDefinitions.filter(definition => definition.role !== undefined)
+      .map(definition => [definition.name, definition.role!]));
     return {
       systemPrompt: buildSystemPrompt(promptContext),
-      tools: createOpenAIToolsFromMcpDefinitions(mcp.toolDefinitions), allowedTools: mcp.allowedTools,
+      tools, toolRoles, allowedTools: mcp.allowedTools,
       sessionContext, previousTurns: runtime.previousTurns, architecture, hypotheses,
       effectivePackageName, sourceUse: mcp.sourceUse,
     };
@@ -1486,8 +1757,9 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
   private async detectArchitecture(
     traceId: string,
     packageName?: string,
+    side: 'current' | 'reference' = 'current',
   ): Promise<ArchitectureInfo | undefined> {
-    const cached = getLruCacheEntry(this.architectureCache, traceId);
+    const cached = architectureForPackage(this.architectureCache, traceId, packageName);
     if (cached) return cached;
     try {
       const detector = createArchitectureDetector();
@@ -1497,8 +1769,10 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
         packageName,
       });
       if (architecture) {
-        setLruCacheEntry(this.architectureCache, traceId, architecture);
-        this.emitUpdate({ type: 'architecture_detected', content: { architecture }, timestamp: Date.now() });
+        this.restoreArchitectureCache(traceId, architecture);
+        if (side === 'current' && architecture.type !== 'UNKNOWN') {
+          this.emitUpdate({ type: 'architecture_detected', content: { architecture }, timestamp: Date.now() });
+        }
       }
       return architecture;
     } catch (error) {
@@ -1531,7 +1805,7 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
       currentTraceId: traceId,
       referenceTraceId,
       ...(tracePairContext ? {tracePairContext} : {}),
-      detectReferenceArchitecture: id => this.detectArchitecture(id, undefined),
+      detectReferenceArchitecture: (id, pkg) => this.detectArchitecture(id, pkg, 'reference'),
       onCapabilityQueryError: (side, error) => {
         console.warn(
           `[OpenAIRuntime] Capability query failed for ${side} trace:`,
@@ -1567,12 +1841,13 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
     streamContext: {
       sessionId: string;
       quickMode: boolean;
-      answerStreamFilter: OpenAiReasoningFilterState;
+      answerStreamFilter: AnswerReasoningFilterState;
       answerTextProjection?: CodeAwareStreamingTextProjection;
       runtimePerformance?: RuntimePerformanceRun;
       /** The attempt's projected view of the run draft; tool calls revoke its segment. */
       answerDraft: ProjectedAnswerDraft;
-      toolInputsByTaskId: Map<string, { toolName: string; args: Record<string, unknown> }>;
+      toolInputsByTaskId: Map<string, { toolName: string; args: Record<string, unknown>; role?: RuntimeToolRole }>;
+      toolRoles?: ReadonlyMap<string, RuntimeToolRole>;
       processedToolResultIds?: Set<string>;
       tracePairContext?: TracePairContext;
       onToolCalled?: () => void;
@@ -1584,7 +1859,7 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
     if (event.type === 'raw_model_stream_event') {
       const data = event.data as any;
       if (data?.type === 'output_text_delta' && typeof data.delta === 'string') {
-        const delta = filterOpenAiVisibleAnswerDelta(data.delta, streamContext.answerStreamFilter);
+        const delta = filterAnswerReasoningDelta(data.delta, streamContext.answerStreamFilter);
         if (!delta) return '';
         if (streamContext.answerDraft.write(delta, now)) streamContext.runtimePerformance?.recordFirstOutput();
         return delta;
@@ -1610,22 +1885,27 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
 
     const rawItem = (event.item as any)?.rawItem;
     if (event.name === 'tool_called') {
-      const args = parseJsonObject(rawItem?.arguments) || {};
       const toolName: string = rawItem?.name || 'unknown';
+      const role = streamContext.toolRoles?.get(toolName);
+      const args = role === 'final_candidate_submission'
+        ? projectRuntimeToolEventPayload(role, {params: {}}).params
+        : parseJsonObject(rawItem?.arguments) || {};
       const callKey = openAiToolCallKey(rawItem);
       if (callKey && (streamContext.toolInputsByTaskId.has(callKey) || streamContext.processedToolResultIds?.has(callKey))) return '';
       streamContext.onToolCalled?.();
       // Text this response already streamed preceded a tool call, so it was
       // not the answer: revoke the draft and whatever the projection withheld.
       streamContext.answerDraft.boundary(now);
-      if (callKey) streamContext.toolInputsByTaskId.set(callKey, {toolName, args});
+      if (callKey) streamContext.toolInputsByTaskId.set(callKey, {toolName, args, ...(role ? {role} : {})});
       this.emitUpdate({
         type: 'agent_task_dispatched',
         content: {
           taskId: callKey ?? 'unknown',
           toolName,
           args,
-          message: formatToolCallNarration(toolName, args, outputLanguage, {
+          message: role === 'final_candidate_submission'
+            ? localize(outputLanguage, '正在提交答复，等待核验', 'Submitting the answer for verification.')
+            : formatToolCallNarration(toolName, args, outputLanguage, {
             tracePairContext: streamContext.tracePairContext,
           }),
         },
@@ -1636,24 +1916,30 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
       const callKey = openAiToolCallKey(rawItem);
       if (callKey && streamContext.processedToolResultIds?.has(callKey)) return '';
       if (callKey) streamContext.processedToolResultIds?.add(callKey);
-      streamContext.onToolOutput?.();
       const cached = callKey ? streamContext.toolInputsByTaskId.get(callKey) : undefined;
       const toolName = cached?.toolName || rawItem?.name || 'unknown';
+      const role = cached?.role ?? streamContext.toolRoles?.get(toolName);
+      if (role !== 'final_candidate_submission') streamContext.onToolOutput?.();
       // Read failure from the raw result: projection replaces a sensitive
       // tool's payload with a rejection envelope that has no success field.
       const resultIsFailure = toolResultIsFailure({toolName, result: rawOutput});
-      const projectedOutput = projectToolResultForExternalSurface(toolName, rawOutput);
+      const roleOutput = projectRuntimeToolEventPayload(role, {result: rawOutput}).result;
+      const projectedOutput = projectToolResultForExternalSurface(toolName, roleOutput);
       const privateToolResultReceipt = issuePrivateToolResultNarrationReceipt({
         toolName, result: projectedOutput, isError: resultIsFailure,
       });
       const resultText = summarizeToolOutput(projectedOutput);
       // Narrate from the projected object while it is still intact; resultText
       // is byte-truncated and can end mid-JSON.
-      const resultNarration = formatToolResultNarration({
+      const resultNarration = role === 'final_candidate_submission'
+        ? resultIsFailure
+          ? localize(outputLanguage, '答复提交未被接受，核验尚未完成', 'Answer submission was rejected; verification is incomplete.')
+          : localize(outputLanguage, '已收到答复，等待核验', 'Answer received; verification is pending.')
+        : formatToolResultNarration({
         toolName,
         args: cached?.args,
         result: projectedOutput,
-        ownerResult: rawOutput,
+        ownerResult: role === 'final_candidate_submission' ? projectedOutput : rawOutput,
         isError: resultIsFailure,
         language: outputLanguage,
       });
@@ -1661,6 +1947,7 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
       if (toolName !== 'unknown') {
         recordPlanOrPrePlanToolCall(this.sessionPlans.get(streamContext.sessionId), {
           toolName,
+          ...(role ? {role} : {}),
           toolCallId: callKey,
           onPhaseAutoCompleted: phase => this.emitUpdate({
             type: 'plan_phase_updated',
@@ -1721,7 +2008,7 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
         complexity: input.result.turnIntent?.recommendedComplexity === 'full' ? 'complex' : 'simple',
         followUpType: input.previousTurnCount > 0 ? 'extend' : 'initial',
       },
-      {
+      bindMemoryResult({
         agentId: 'openai-agent',
         success: input.result.success,
         findings: input.result.findings,
@@ -1734,7 +2021,7 @@ export class OpenAIRuntime extends EventEmitter implements IOrchestrator {
         analysisContextFingerprint: input.analysisContextFingerprint,
         terminationReason: input.result.terminationReason,
         terminationMessage: input.result.terminationMessage,
-      },
+      }),
       input.result.findings,
     );
 

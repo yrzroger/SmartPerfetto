@@ -25,12 +25,12 @@ test('native dependencies and launchers retain hosted platform coverage', () => 
     'backend/src/runtimePaths.ts', 'backend/src/services/providerManager/localSecretStore.ts',
     'backend/src/agentRuntime/runtimeHealth.ts', 'backend/src/services/startupCleanupPolicy.ts',
     'backend/src/cli-user/services/traceProcessorInstaller.ts',
-    'backend/src/agentRuntime/engines/opencode/openCodeRuntime.ts', 'perfetto']) {
+    'backend/src/agentRuntime/engines/pi/piAgentCoreRuntime.ts', 'perfetto']) {
     assert.equal(classifyChangedPaths([file]).platform, true, file);
   }
   for (const file of ['Dockerfile', 'rust/flamegraph-analyzer/src/main.rs', 'frontend/v1/frontend_bundle.js',
     'backend/public/assistant-shell/app.js', 'backend/scripts/copy-runtime-assets.cjs',
-    'scripts/trace-processor-pin.env', 'backend/package-lock.json']) {
+    'scripts/trace-processor-pin.env', 'scripts/frontend-build-version.cjs', 'backend/package-lock.json']) {
     assert.equal(classifyChangedPaths([file]).docker, true, file);
   }
   assert.equal(classifyChangedPaths(['rust/flamegraph-analyzer/Cargo.lock']).rust, true);

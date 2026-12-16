@@ -20,12 +20,22 @@
  */
 
 import { jest, describe, it, expect } from '@jest/globals';
+import * as producerCatalog from '../../services/skillEngine/investigationProducerCatalog';
+import {createOpenAIToolsFromMcpDefinitions} from '../../agentRuntime/engines/openai/openAiToolAdapter';
+import {createPiAgentCoreToolFromSharedSpec} from '../../agentRuntime/engines/pi/piAgentCoreRuntime';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import net from 'net';
 import Database from 'better-sqlite3';
 import type {QueryResult} from '../../services/traceProcessorService';
+import {OriginalTraceEvidenceRefusal, OriginalTraceEvidenceQueryUnknownError, type OriginalTraceEvidenceQueryOptions} from '../../services/originalTraceEvidence';
+import {withMemoryConsumption, withdrawMemory, MAX_MEMORY_SOURCE_RUN_IDS, memoryGovernancePath} from '../../services/memory/memoryGovernance';
+import {StoreUnreadableError} from '../../utils/storedData';
+import {createRuntimeRunAuthorization} from '../../agentRuntime/runAuthorizationFence';
+import {RuntimeExecutionGuard} from '../../agentRuntime/runtimeExecutionGuard';
+import {getDefaultCodebaseRegistry, resetDefaultCodebaseRegistryForTests} from '../../services/codebase/defaultCodebaseServices';
+import {resolveKnowledgeScope} from '../../services/scopedKnowledgeStore';
+import {summarizeToolCallInput} from '../toolCallSummary';
 import type {SkillDefinition} from '../../services/skillEngine/types';
 import type { AnalysisPlanV3, AnalysisNote, Hypothesis, TracePairContext, UncertaintyFlag } from '../types';
 import type { OutputLanguage } from '../outputLanguage';
@@ -39,14 +49,16 @@ import {projectPrivateStructuredValue} from '../../services/security/privateAnal
 import {buildStrategyRegistrySnapshotFromDefinitions, getRegisteredScenes} from '../strategyLoader';
 import {recordPlanOrPrePlanToolCall} from '../planToolCallRecorder';
 import {planPhaseUpdatedContent} from '../planPhaseEvents';
-import {readRuntimeToolResultFacts} from '../../agentRuntime/runtimeToolResult';
+import {decodeRuntimeToolResult, readRuntimeToolResultFacts} from '../../agentRuntime/runtimeToolResult';
 import * as runtimeToolSpec from '../../agentRuntime/runtimeToolSpec';
+import {createClaudeSdkMcpServer} from '../../agentRuntime/engines/claude/claudeSdkTools';
 import {sanitizeSourceReference} from '../../services/codebase/sourceUseDecision';
 import {verifySourceClaimBindings} from '../../services/codebase/sourceClaimVerifier';
 import * as resolvedAnalysisContext from '../../services/resolvedAnalysisContext';
 import * as criticalPathAnalyzer from '../../services/criticalPathAnalyzer';
 import {isPolicyRefusalResult} from '../toolNarration';
 import {NO_PRIVATE_CONTEXT, privateContextRestrictsAudience} from '../../services/security/analysisPrivateContext';
+import {caseInjectionRef} from '../../services/caseEvolution/caseInjection';
 import {caseCurationGrantForMarkdownIngest} from '../../services/security/caseCuration';
 import {writeCaseFileWithoutAttestations} from '../../../tests/helpers/caseStoreFixture';
 import {CaseLibrary} from '../../services/caseLibrary';
@@ -231,6 +243,8 @@ jest.mock('../sqlSummarizer', () => ({
 }));
 
 jest.mock('../analysisPatternMemory', () => ({
+  patternMemoryReference: (entry: unknown) => jest.requireActual<typeof import('../analysisPatternMemory')>('../analysisPatternMemory')
+    .patternMemoryReference(entry as never),
   matchPatterns: jest.fn(() => []),
   matchNegativePatterns: jest.fn(() => []),
   extractTraceFeatures: jest.fn(() => ['arch:Standard']),
@@ -271,7 +285,7 @@ jest.mock('fs', () => {
       const p = args[0] as string;
       if (typeof p === 'string' && p.includes('perfettoSqlIndex.light.json')) return schemaFixture;
       if (typeof p === 'string' && p.includes('perfettoSqlIndex')) return '{"version":"1","generatedAt":"","templates":[]}';
-      if (typeof p === 'string' && p.includes('sql_learning')) return '[]';
+      if (typeof p === 'string' && p.includes('sql_learning') && p.endsWith('error_fix_pairs.json')) return '[]';
       return (actual as any).readFileSync(p, args[1]);
     }),
   };
@@ -282,15 +296,19 @@ import {
   MCP_NAME_PREFIX,
   loadLearnedSqlFixPairs,
   normalizeOptionalToolString,
-  requireToolDescription,
 } from '../claudeMcpServer';
+import {requirePromptSegment} from '../strategyLoader';
 import {resolveRuntimeToolConcurrencyPolicy} from '../../agentRuntime/runtimeToolConcurrency';
 import {
+  admitLearnedEntry,
   resolveDurableLearningPermission,
   withDurableLearningPermission,
   type DurableLearningPermission,
 } from '../../services/security/durableLearning';
 import {matchPatterns} from '../analysisPatternMemory';
+import {ProjectMemory} from '../projectMemory';
+import * as skillNotesInjector from '../selfImprove/skillNotesInjector';
+import {patternMemoryContentHash} from '../../services/selfEvolution/memoryIdentity';
 import {normalizeWaitChainSelectors} from '../../services/criticalPathSelectors';
 import {createJsonSchemaFromZodRawShape} from '../../agentRuntime/runtimeToolSpec';
 import {SMARTPERFETTO_ADMITTED_RUNTIME_CANDIDATES_ENV} from '../../agentRuntime/runtimeCandidateAdmission';
@@ -325,6 +343,7 @@ import {makeSparkProvenance, type CaseNode} from '../../types/sparkContracts';
 import {
   assertEvaluationExposureMatchesContract,
   createEvaluationRoleInjectionContract,
+  registerEvaluationInjection,
   sealEvaluationExposureReceipt,
   withEvaluationInjectionContext,
 } from '../../services/selfEvolution/evaluationInjectionContext';
@@ -393,6 +412,7 @@ function createDeferred<T = void>() {
 }
 
 function createTestServer(options: {
+  emitUpdates?: boolean;
   runId?: string;
   canInvokeTool?: () => boolean;
   runAuthorization?: any;
@@ -431,6 +451,7 @@ function createTestServer(options: {
   sourceDepthDecision?: SourceDepthDecisionV1;
   sourceDepthPolicy?: SourceDepthPolicy;
   durableLearning?: DurableLearningPermission;
+  skillNotesBudget?: Parameters<typeof createClaudeMcpServer>[0]['skillNotesBudget'];
 } = {}) {
   const analysisNotes: AnalysisNote[] = [];
   const hypotheses: Hypothesis[] = [];
@@ -446,6 +467,10 @@ function createTestServer(options: {
 
   const mockTpService = {
     query: jest.fn(async (_traceId: string, _sql: string): Promise<QueryResult> => ({ columns: ['id'], rows: [[1]], durationMs: 5 })),
+    queryOriginalTraceEvidence: jest.fn(async (_traceId: string, _sql: string, queryOptions: OriginalTraceEvidenceQueryOptions): Promise<QueryResult> => {
+      queryOptions.assertAuthorized();
+      return {columns: ['dur'], rows: [[33]], durationMs: 5};
+    }),
   };
   const mockSkillExecutor = {
     prepareInvocation: jest.fn(async (_skillId: string, _traceId: string, params: Record<string, any> = {}, inherited: Record<string, any> = {}) =>
@@ -481,7 +506,7 @@ function createTestServer(options: {
   };
 
   const artifactStore = options.artifactStore === null ? undefined : options.artifactStore || new ArtifactStore() as any;
-  const { server, allowedTools, toolDefinitions, sourceUse, sourceAuthorization } = createClaudeMcpServer({
+  const serverOptions = {
     traceId: 'test-trace-123',
     userQuery: options.userQuery,
     traceProcessorService: mockTpService as any,
@@ -493,7 +518,7 @@ function createTestServer(options: {
     artifactStore,
     packageName: options.packageName,
     focusTarget: options.focusTarget,
-    emitUpdate: (u: any) => emittedUpdates.push(u),
+    emitUpdate: options.emitUpdates === false ? undefined : (u: any) => emittedUpdates.push(u),
     sceneType: options.sceneType,
     cachedArchitecture: options.cachedArchitecture,
     codeAwareMode: options.codeAwareMode,
@@ -510,6 +535,7 @@ function createTestServer(options: {
     analysisResultSnapshotRepository: options.analysisResultSnapshotRepository,
     knowledgeScope: options.knowledgeScope,
     durableLearning: options.durableLearning,
+    skillNotesBudget: options.skillNotesBudget,
     sessionId: options.sessionId,
     runId: options.runId,
     canInvokeTool: options.canInvokeTool,
@@ -536,7 +562,10 @@ function createTestServer(options: {
         commonCapabilities: ['slice'],
       },
     } : {}),
-  } as any);
+  } as any;
+  const { allowedTools, toolDefinitions, sourceUse, sourceAuthorization } = createClaudeMcpServer(serverOptions);
+  // The in-process SDK server the Claude runtime builds from the run's definitions.
+  const server = createClaudeSdkMcpServer(toolDefinitions);
 
   // Extract tool handlers from the mock SDK server
   const tools: Map<string, ToolDef> = new Map();
@@ -548,6 +577,7 @@ function createTestServer(options: {
   }
 
   return {
+    serverOptions,
     tools,
     allowedTools,
     toolDefinitions,
@@ -765,6 +795,321 @@ function analysisSnapshot(
 
 // ── Tests ────────────────────────────────────────────────────────────────
 
+describe('MCP original trace SQL context', () => {
+  let sequence = 0;
+  const publicRun = () => {
+    const lease = new RuntimeExecutionGuard().begin({runtime: 'openai-agents-sdk', sessionId: `original-${++sequence}`});
+    return {lease, ...createRuntimeRunAuthorization({options: {}, executionLease: lease})};
+  };
+  const variants = [
+    ['execute_sql', 'current', false], ['execute_sql', 'current', true],
+    ['execute_sql_on', 'current', false], ['execute_sql_on', 'current', true],
+    ['execute_sql_on', 'reference', false], ['execute_sql_on', 'reference', true],
+  ] as const;
+
+  it.each(variants)('passes literal SQL and the same result through %s/%s summary=%s', async (toolName, trace, summary) => withMemoryConsumption({}, async () => {
+    const {fence, lease} = publicRun();
+    const h = createTestServer({runAuthorization: fence, referenceTraceId: 'original-reference'});
+    const nativeResult = {columns: ['dur'], rows: [[33]], durationMs: 7};
+    const evidence = jest.requireActual<typeof import('../../services/evidence/evidenceCapture')>('../../services/evidence/evidenceCapture');
+    // The real service/managed-source/native proof boundary has its separate real-TP owner.
+    const capture = jest.spyOn(evidence, 'captureRawSqlEvidence');
+    h.mockTpService.queryOriginalTraceEvidence.mockResolvedValue(nativeResult);
+    const sql = ' \nSELECT dur FROM slice WHERE id = 1; -- retain literal bytes\n';
+    try {
+      expect(fence.enforced).toBe(false);
+      const payload = await callTool(h.tools, toolName, {sql, summary, executionContext: 'original_trace',
+        ...(toolName === 'execute_sql_on' ? {trace} : {})});
+      const target = trace === 'reference' ? 'original-reference' : 'test-trace-123';
+      expect(h.mockTpService.queryOriginalTraceEvidence).toHaveBeenCalledWith(target, sql,
+        expect.objectContaining({assertAuthorized: expect.any(Function)}));
+      expect(h.mockTpService.query).not.toHaveBeenCalled();
+      expect(capture.mock.calls[0][0]).toBe(nativeResult);
+      expect(capture.mock.calls[0][1]).toEqual({traceId: target, traceSide: trace});
+      expect(payload).toMatchObject({success: true, executionContext: 'original_trace', executableSql: sql,
+        stdlibInjectedModules: [], traceId: target, traceSide: trace,
+        queryReview: {observedExecution: {executed: true, executionContext: 'original_trace'}}});
+      expect(payload).not.toHaveProperty('sqlRewrites');
+      if (summary) expect((toolName === 'execute_sql_on' ? payload.summary : payload).sampleRows[0].values).toEqual([33]);
+      else expect(payload.rows).toEqual([[33]]);
+      expect(nativeResult).toEqual({columns: ['dur'], rows: [[33]], durationMs: 7});
+      const envelopes = h.emittedUpdates.filter(update => update.type === 'data').flatMap(update => update.content);
+      expect(envelopes.some(envelope => envelope.meta?.queryReview?.observedExecution.executionContext === 'original_trace')).toBe(true);
+    } finally {capture.mockRestore(); lease.settle();}
+  }));
+
+  it.each(['execute_sql', 'execute_sql_on'])('keeps omitted %s params hash and working namespace unchanged', async toolName => withMemoryConsumption({}, async () => {
+    const {fence, lease} = publicRun();
+    const h = createTestServer({runAuthorization: fence, referenceTraceId: 'original-reference'});
+    h.mockTpService.query.mockResolvedValue({columns: ['dur'], rows: [[999]], durationMs: 1});
+    const sql = 'SELECT dur FROM slice WHERE id = 1';
+    const params = {...(toolName === 'execute_sql_on' ? {trace: 'reference'} : {}), sql, summary: false};
+    try {
+      const omitted = await callTool(h.tools, toolName, params);
+      const working = await callTool(h.tools, toolName, {...params, executionContext: 'working'});
+      const original = await callTool(h.tools, toolName, {...params, executionContext: 'original_trace'});
+      expect(omitted.paramsHash).toBe(summarizeToolCallInput(toolName, params).paramsHash);
+      expect(working.paramsHash).toBe(summarizeToolCallInput(toolName, {...params, executionContext: 'working'}).paramsHash);
+      expect(new Set([omitted.paramsHash, working.paramsHash, original.paramsHash]).size).toBe(3);
+      expect(omitted.rows).toEqual([[999]]);
+      expect(working.rows).toEqual([[999]]);
+      expect(original.rows).toEqual([[33]]);
+      expect(omitted.executionContext).toBe('working');
+      expect(h.mockTpService.query).toHaveBeenCalledTimes(2);
+      const definition = h.toolDefinitions.find(item => item.name === toolName)!;
+      const schema = runtimeToolSpec.createJsonSchemaFromZodRawShape(definition.shared.inputSchema);
+      expect(schema).toMatchObject({properties: {executionContext: {enum: ['working', 'original_trace']}}});
+      expect(schema).toMatchObject({properties: {sql: {description: expect.stringMatching(
+        /android_input_events=android\.input\|[^|]*dispatch_ts[^|]*receive_ts/,
+      )}}});
+      expect(schema).toMatchObject({properties: {sql: {description: expect.stringMatching(
+        /android_garbage_collection_events=android\.garbage_collection\|[^|]*gc_type[^|]*gc_ts,gc_dur/,
+      )}}});
+      expect(schema).toMatchObject({properties: {sql: {description: expect.stringContaining(
+        'Compute LAG/LEAD in a SELECT, then filter or aggregate in an outer SELECT.',
+      )}}});
+      expect(schema).not.toHaveProperty('properties.executionContext.default');
+      expect(schema).not.toHaveProperty('required', expect.arrayContaining(['executionContext']));
+      expect(definition.shared.evidenceEffect).toBe('acquire');
+      expect(definition.shared.role).toBeUndefined();
+    } finally {lease.settle();}
+  }));
+
+  it.each(['execute_sql', 'execute_sql_on'])('preserves %s artifact context without an SSE emitter', async toolName => withMemoryConsumption({}, async () => {
+    const {fence, lease} = publicRun();
+    const h = createTestServer({runAuthorization: fence, referenceTraceId: 'original-reference', emitUpdates: false});
+    h.mockTpService.queryOriginalTraceEvidence.mockResolvedValue({columns: ['dur'], rows: Array.from({length: 51}, () => [33]), durationMs: 1});
+    try {
+      const payload = await callTool(h.tools, toolName, {sql: 'SELECT dur FROM slice', executionContext: 'original_trace',
+        ...(toolName === 'execute_sql_on' ? {trace: 'reference'} : {})});
+      expect(payload.artifactId).toBeDefined();
+      const stored = h.artifactStore.fetch(payload.artifactId, 'full');
+      expect(stored.queryReview.observedExecution.executionContext).toBe('original_trace');
+      expect(payload.artifact.queryReview.observedExecution.executionContext).toBe('original_trace');
+      expect(h.emittedUpdates).toHaveLength(0);
+    } finally {lease.settle();}
+  }));
+
+  it.each(['invalid-context', null, {kind: 'original_trace'}])('does not reroute an invalid explicit context to working: %j', async executionContext => withMemoryConsumption({}, async () => {
+    const h = createTestServer();
+    const payload = await callTool(h.tools, 'execute_sql', {sql: 'SELECT dur FROM slice', executionContext});
+    expect(payload).toMatchObject({success: false, error: 'invalid_sql_execution_context', executed: false});
+    expect(payload).not.toHaveProperty('queryReview');
+    expect(h.mockTpService.query).not.toHaveBeenCalled();
+    expect(h.mockTpService.queryOriginalTraceEvidence).not.toHaveBeenCalled();
+  }));
+
+  it.each(['missing', 'shape', 'spread', 'json'])('refuses a %s fence before original reader dispatch', async kind => withMemoryConsumption({}, async () => {
+    const {fence, lease} = publicRun();
+    const fake = kind === 'missing' ? undefined : kind === 'shape'
+      ? {...fence, enforced: true} : kind === 'spread' ? {...fence} : JSON.parse(JSON.stringify(fence));
+    const h = createTestServer({runAuthorization: fake});
+    try {
+      const payload = await callTool(h.tools, 'execute_sql', {sql: 'SELECT dur FROM slice', executionContext: 'original_trace'});
+      expect(payload).toMatchObject({success: false, executed: false, requestedExecutionContext: 'original_trace', unsupportedReason: 'reader_unavailable'});
+      expect(payload).not.toHaveProperty('executionContext');
+      expect(payload).not.toHaveProperty('queryReview');
+      expect(h.mockTpService.queryOriginalTraceEvidence).not.toHaveBeenCalled();
+      expect(h.mockTpService.query).not.toHaveBeenCalled();
+      expect(h.artifactStore.store).not.toHaveBeenCalled();
+    } finally {lease.settle();}
+  }));
+
+  it.each([false, true])('captures the original options fence once, initially present=%s', async present => withMemoryConsumption({}, async () => {
+    const {fence, lease} = publicRun();
+    const h = createTestServer({runAuthorization: present ? fence : undefined});
+    h.serverOptions.runAuthorization = present ? {...fence} : fence;
+    try {
+      const payload = await callTool(h.tools, 'execute_sql', {sql: 'SELECT dur FROM slice', executionContext: 'original_trace'});
+      expect(payload.success).toBe(present);
+      expect(h.mockTpService.queryOriginalTraceEvidence).toHaveBeenCalledTimes(present ? 1 : 0);
+    } finally {lease.settle();}
+  }));
+
+  it.each(['execute_sql', 'execute_sql_on'])('keeps %s acquisition blocked under existing_only', async toolName => withMemoryConsumption({}, async () => {
+    const {fence, lease} = publicRun();
+    const h = createTestServer({runAuthorization: fence, referenceTraceId: 'original-reference', allowNewEvidence: false});
+    try {
+      expect(h.toolDefinitions.some(item => item.name === toolName)).toBe(false);
+      expect(h.mockTpService.queryOriginalTraceEvidence).not.toHaveBeenCalled();
+    } finally {lease.settle();}
+  }));
+
+  it.each(['reader_unavailable', 'trace_not_authorized', 'source_unavailable', 'unsupported_query', 'processor_unavailable', 'capacity_unavailable'] as const)(
+    'returns closed %s refusal without fallback or executed review', async reason => withMemoryConsumption({}, async () => {
+      const {fence, lease} = publicRun();
+      const h = createTestServer({runAuthorization: fence, referenceTraceId: 'original-reference'});
+      const evidence = jest.requireActual<typeof import('../../services/evidence/evidenceCapture')>('../../services/evidence/evidenceCapture');
+      const capture = jest.spyOn(evidence, 'captureRawSqlEvidence');
+      h.mockTpService.queryOriginalTraceEvidence.mockRejectedValue(new OriginalTraceEvidenceRefusal(reason));
+      try {
+        for (const toolName of ['execute_sql', 'execute_sql_on']) {
+          const sql = 'INCLUDE PERFETTO MODULE android.frames.timeline; SELECT * FROM slice JOIN thread USING(utid)';
+          const payload = await callTool(h.tools, toolName, {sql, executionContext: 'original_trace',
+            ...(toolName === 'execute_sql_on' ? {trace: 'reference'} : {})});
+          expect(payload).toMatchObject({success: false, executed: false, unsupportedReason: reason, requestedExecutionContext: 'original_trace'});
+          expect(payload).not.toHaveProperty('queryReview');
+          expect(payload).not.toHaveProperty('executionContext');
+          if (reason === 'unsupported_query') {
+            expect(payload.recovery).toMatchObject({action: 'omit_executionContext_for_working_query'});
+            expect(payload.recovery.hint).toContain('executionContext');
+          } else {
+            expect(payload).not.toHaveProperty('recovery');
+          }
+          const calls = h.mockTpService.queryOriginalTraceEvidence.mock.calls;
+          expect(calls[calls.length - 1][1]).toBe(sql);
+        }
+        expect(capture).not.toHaveBeenCalled();
+        expect(h.mockTpService.query).not.toHaveBeenCalled();
+        expect(h.artifactStore.store).not.toHaveBeenCalled();
+        expect(h.emittedUpdates.some(update => update.type === 'data')).toBe(false);
+      } finally {capture.mockRestore(); lease.settle();}
+  }),
+  );
+
+  it.each([new OriginalTraceEvidenceQueryUnknownError(), new Error('PRIVATE_NATIVE_PATH_CANARY')])(
+    'keeps native failure without QueryResult execution unknown', async failure => withMemoryConsumption({}, async () => {
+      const {fence, lease} = publicRun();
+      const h = createTestServer({runAuthorization: fence});
+      h.mockTpService.queryOriginalTraceEvidence.mockRejectedValue(failure);
+      try {
+        const payload = await callTool(h.tools, 'execute_sql', {sql: 'SELECT dur FROM slice', executionContext: 'original_trace'});
+        expect(payload).toMatchObject({success: false, execution: 'unknown', error: 'original_trace_execution_unknown'});
+        expect(payload).not.toHaveProperty('executed');
+        expect(payload).not.toHaveProperty('executionContext');
+        expect(payload).not.toHaveProperty('queryReview');
+        expect(JSON.stringify(payload)).not.toContain('PRIVATE_NATIVE_PATH_CANARY');
+        expect(h.artifactStore.store).not.toHaveBeenCalled();
+        expect(h.mockTpService.query).not.toHaveBeenCalled();
+      } finally {lease.settle();}
+  }),
+  );
+
+  it.each(['execute_sql', 'execute_sql_on'])('propagates %s owner changes without relying on cancellation wording', async toolName => withMemoryConsumption({}, async () => {
+    const {fence, lease} = publicRun();
+    const h = createTestServer({runAuthorization: fence, referenceTraceId: 'original-reference'});
+    try {
+      for (const message of ['Analysis run is no longer current', 'CLI run is no longer current',
+        'Conversation run is no longer current', 'Analysis TraceProcessor leases released', 'Analysis Trace changed during execution']) {
+        const failure = new DOMException(message, 'AbortError');
+        h.mockTpService.queryOriginalTraceEvidence.mockRejectedValue(failure);
+        await expect(callTool(h.tools, toolName, {sql: 'SELECT dur FROM slice', executionContext: 'original_trace',
+          ...(toolName === 'execute_sql_on' ? {trace: 'reference'} : {})})).rejects.toBe(failure);
+      }
+      expect(h.mockTpService.query).not.toHaveBeenCalled();
+      expect(h.artifactStore.store).not.toHaveBeenCalled();
+      expect(h.emittedUpdates.some(update => update.type === 'data')).toBe(false);
+    } finally {lease.settle();}
+  }));
+
+  it.each(variants)('records actual QueryResult error context for %s/%s summary=%s', async (toolName, trace, summary) => withMemoryConsumption({}, async () => {
+    const {fence, lease} = publicRun();
+    const h = createTestServer({runAuthorization: fence, referenceTraceId: 'original-reference'});
+    h.mockTpService.queryOriginalTraceEvidence.mockResolvedValue({columns: [], rows: [], durationMs: 1, error: 'query error'});
+    try {
+      const payload = await callTool(h.tools, toolName, {sql: 'SELECT missing FROM slice', summary,
+        executionContext: 'original_trace', ...(toolName === 'execute_sql_on' ? {trace} : {})});
+      expect(payload).toMatchObject({success: false, executionContext: 'original_trace',
+        queryReview: {observedExecution: {executed: true, executionContext: 'original_trace'}}});
+      expect(h.mockTpService.query).not.toHaveBeenCalled();
+    } finally {lease.settle();}
+  }));
+
+  it('keeps context from the actual branch when the caller changes its tag during the await', async () => withMemoryConsumption({}, async () => {
+    const {fence, lease} = publicRun();
+    const h = createTestServer({runAuthorization: fence});
+    let finish!: (value: QueryResult) => void;
+    let start!: () => void;
+    const started = new Promise<void>(resolve => {start = resolve;});
+    h.mockTpService.queryOriginalTraceEvidence.mockImplementation(() => new Promise(resolve => {finish = resolve; start();}));
+    const args = {sql: 'SELECT dur FROM slice', executionContext: 'original_trace'};
+    try {
+      const pending = callTool(h.tools, 'execute_sql', args);
+      await started;
+      args.executionContext = 'working';
+      finish({columns: ['dur'], rows: [[33]], durationMs: 1});
+      expect(await pending).toMatchObject({executionContext: 'original_trace', rows: [[33]]});
+    } finally {lease.settle();}
+  }));
+
+  it('propagates public-run cancellation during the original read without capture', async () => withMemoryConsumption({}, async () => {
+    const {fence, lease} = publicRun();
+    const h = createTestServer({runAuthorization: fence});
+    const controller = new AbortController();
+    let finish!: () => void;
+    let start!: () => void;
+    const waiting = new Promise<void>(resolve => {finish = resolve;});
+    const started = new Promise<void>(resolve => {start = resolve;});
+    h.mockTpService.queryOriginalTraceEvidence.mockImplementation(async (_trace, _sql, options) => {
+      options.assertAuthorized(); start(); await waiting;
+      options.signal?.throwIfAborted(); options.assertAuthorized();
+      return {columns: ['dur'], rows: [[33]], durationMs: 1};
+    });
+    const evidence = jest.requireActual<typeof import('../../services/evidence/evidenceCapture')>('../../services/evidence/evidenceCapture');
+    const capture = jest.spyOn(evidence, 'captureRawSqlEvidence');
+    try {
+      const call = callToolWithExtra(h.tools, 'execute_sql', {sql: 'SELECT dur FROM slice', executionContext: 'original_trace'},
+        {signal: controller.signal});
+      await started;
+      controller.abort(new Error('public run cancelled'));
+      finish();
+      await expect(call).rejects.toMatchObject({code: 'TRACE_PROCESSOR_QUERY_CANCELLED'});
+      expect(capture).not.toHaveBeenCalled();
+      expect(h.artifactStore.store).not.toHaveBeenCalled();
+      expect(h.mockTpService.query).not.toHaveBeenCalled();
+    } finally {finish(); capture.mockRestore(); lease.settle();}
+  }));
+
+  it.each(['before', 'during'])('uses a real private factory fence and registry revoke %s original query', async when => withMemoryConsumption({}, async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'original-mcp-auth-'));
+    const previousLogDir = process.env.SMARTPERFETTO_BACKEND_LOG_DIR;
+    process.env.SMARTPERFETTO_BACKEND_LOG_DIR = directory;
+    resetDefaultCodebaseRegistryForTests();
+    const lease = new RuntimeExecutionGuard().begin({runtime: 'openai-agents-sdk', sessionId: `private-${++sequence}`});
+    let finish: () => void = () => undefined;
+    const evidence = jest.requireActual<typeof import('../../services/evidence/evidenceCapture')>('../../services/evidence/evidenceCapture');
+    const capture = jest.spyOn(evidence, 'captureRawSqlEvidence');
+    try {
+      const registry = getDefaultCodebaseRegistry();
+      const sourcePath = fs.mkdtempSync(path.join(directory, 'source-'));
+      const source = registry.register({kind: 'app_source', displayName: 'Fixture', rootPath: sourcePath, sendToProvider: true});
+      const selection = {codeAwareMode: 'provider_send' as const, codebaseIds: [source.codebaseId]};
+      const options = {...selection, analysisContextFingerprint:
+        resolvedAnalysisContext.buildAnalysisContextAuthorizationFingerprint(selection, resolveKnowledgeScope({}))};
+      const {fence} = createRuntimeRunAuthorization({options, executionLease: lease});
+      expect(fence.enforced).toBe(true);
+      const h = createTestServer({...selection, codebaseRegistry: registry, runAuthorization: fence});
+      let start!: () => void;
+      const started = new Promise<void>(resolve => {start = resolve;});
+      const waiting = new Promise<void>(resolve => {finish = resolve;});
+      h.mockTpService.queryOriginalTraceEvidence.mockImplementation(async (_trace, _sql, queryOptions) => {
+        queryOptions.assertAuthorized(); start(); await waiting;
+        queryOptions.assertAuthorized();
+        return {columns: ['dur'], rows: [[33]], durationMs: 1};
+      });
+      if (when === 'before') registry.setProviderConsent(source.codebaseId, {}, false, 'owner');
+      const call = callTool(h.tools, 'execute_sql', {sql: 'SELECT dur FROM slice', executionContext: 'original_trace'});
+      if (when === 'during') {
+        await started;
+        registry.setProviderConsent(source.codebaseId, {}, false, 'owner');
+        finish();
+      }
+      await expect(call).rejects.toThrow('analysis_context_changed_restart_required');
+      expect(lease.signal.aborted).toBe(true);
+      expect(h.mockTpService.queryOriginalTraceEvidence).toHaveBeenCalledTimes(when === 'before' ? 0 : 1);
+      expect(capture).not.toHaveBeenCalled();
+      expect(h.mockTpService.query).not.toHaveBeenCalled();
+      expect(h.artifactStore.store).not.toHaveBeenCalled();
+    } finally {
+      finish(); capture.mockRestore(); lease.settle();
+      if (previousLogDir === undefined) delete process.env.SMARTPERFETTO_BACKEND_LOG_DIR;
+      else process.env.SMARTPERFETTO_BACKEND_LOG_DIR = previousLogDir;
+      resetDefaultCodebaseRegistryForTests();
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
+  }));
+});
+
 describe('createClaudeMcpServer', () => {
   it.each([
     ['artifact results', {}],
@@ -808,77 +1153,12 @@ describe('createClaudeMcpServer', () => {
   });
 
   describe('tool registration', () => {
-    it('exposes bounded diagnostic-only draft feedback within the existing-only tool scope', async () => {
-      const {ArtifactStore: RealArtifactStore} = jest.requireActual('../artifactStore') as typeof import('../artifactStore');
-      const {toolDefinitions, mockTpService, mockSkillExecutor, emittedUpdates, artifactStore} = createTestServer({
-        runId: 'diagnostic-run', sessionId: 'diagnostic-session', allowNewEvidence: false, artifactStore: new RealArtifactStore()});
-      const definition = toolDefinitions.find(item => item.name === 'check_conclusion_draft')!;
-      expect(definition.exposure).toBe('internal');
-      expect(definition.evidenceEffect).toBe('read_existing');
-      expect(definition.shared.description.length).toBeLessThanOrEqual(1000);
-      expect(definition.shared.description).toBe(requireToolDescription('prompt-draft-declaration-diagnostics-tool-description'));
-      expect(definition.shared.description).toContain('Full body+JSON string claim batches');
-      expect(definition.shared.description).not.toContain('Report labels');
-      expect(definition.shared.description).toContain('coverageNotChecked');
-      expect(definition.shared.description).toContain('never final verification');
-      const before = JSON.stringify(artifactStore.serialize());
-      const result = await definition.shared.handler({body: 'Draft', declarationJson: '{}'}, {});
-      expect(JSON.parse((result.content[0] as {text: string}).text)).toMatchObject({diagnosticOnly: true, coverageNotChecked: true,
-        finalCertification: false, success: false, reason: 'invalid_declaration',
-        diagnosticGuidance: requireToolDescription('prompt-draft-declaration-diagnostics-feedback')});
-      expect(mockTpService.query).not.toHaveBeenCalled();
-      expect(mockSkillExecutor.execute).not.toHaveBeenCalled();
-      expect(emittedUpdates).toEqual([]);
-      expect(JSON.stringify(artifactStore.serialize())).toBe(before);
-    });
-    it('returns bounded fixed draft guidance after processing a valid declaration, without certifying it', async () => {
-      const {ArtifactStore: RealArtifactStore} = jest.requireActual('../artifactStore') as typeof import('../artifactStore');
-      const server = createTestServer({runId: 'diagnostic-run', sessionId: 'diagnostic-session',
-        allowNewEvidence: false, artifactStore: new RealArtifactStore()});
-      const definition = server.toolDefinitions.find(item => item.name === 'check_conclusion_draft')!;
-      const declarationJson = JSON.stringify({schemaVersion: 'conclusion_contract_v1', mode: 'focused_answer',
-        conclusions: [], clusters: [], evidenceChain: [], claims: [], uncertainties: [], nextSteps: []});
-      const result = await definition.shared.handler({body: 'No finding established.', declarationJson}, {});
-      const feedback = JSON.parse((result.content[0] as {text: string}).text);
-      expect(feedback).toMatchObject({state: 'diagnosed', success: true, diagnosticOnly: true,
-        coverageNotChecked: true, finalCertification: false, evaluatedClaimCount: 0,
-        diagnosticGuidance: requireToolDescription('prompt-draft-declaration-diagnostics-feedback')});
-      expect(feedback.diagnosticGuidance.length).toBeLessThanOrEqual(1000);
-      expect(feedback.diagnosticGuidance).toContain('declarationJson is JSON text, not a nested object');
-      expect(feedback.diagnosticGuidance).toContain('retaining every claim in the final declaration');
-      expect(feedback.diagnosticGuidance).not.toContain('No finding established.');
-      expect(server.mockTpService.query).not.toHaveBeenCalled();
-      expect(server.mockSkillExecutor.execute).not.toHaveBeenCalled();
-      expect(server.emittedUpdates).toEqual([]);
-    });
-    it.each([
-      {artifactStore: null, reason: 'evidence_store_missing'},
-      {runId: undefined, reason: 'run_context_missing'},
-      {conversationTraceAttached: false, reason: 'trace_not_attached'},
-      {userQuery: 'Do not read raw rows.', reason: 'artifact_row_access_restricted'},
-      {userQuery: 'Read summary first.', reason: 'artifact_row_access_restricted'},
-    ])('refuses unavailable or restricted draft evidence: %j', async settings => {
-      const {reason, ...options} = settings;
-      const server = createTestServer({runId: 'diagnostic-run', sessionId: 'diagnostic-session', ...options});
-      const definition = server.toolDefinitions.find(item => item.name === 'check_conclusion_draft')!;
-      const result = await definition.shared.handler({body: 'Draft', declarationJson: '{}'}, {});
-      const feedback = JSON.parse((result.content[0] as {text: string}).text);
-      expect(feedback).toMatchObject({state: 'unavailable', reason, finalCertification: false});
-      expect(feedback).not.toHaveProperty('diagnosticGuidance');
-      expect(server.mockTpService.query).not.toHaveBeenCalled();
-    });
-    it('cannot read draft evidence after the lease closes or authorization is revoked', async () => {
-      const closed = createTestServer({runId: 'run', sessionId: 'session', canInvokeTool: () => false});
-      const closedResult = await closed.toolDefinitions.find(item => item.name === 'check_conclusion_draft')!.shared.handler(
-        {body: 'Draft', declarationJson: '{}'}, {});
-      expect(JSON.parse((closedResult.content[0] as {text: string}).text)).toMatchObject({unsupportedReason: 'acquisition_closed'});
-      const assertCurrentInTurn = jest.fn(() => {throw new Error('authorization_revoked');});
-      const revoked = createTestServer({runId: 'run', sessionId: 'session', runAuthorization: {
-        enforced: true, assertCurrentInTurn, settled: async () => {},
-      }});
-      await expect(revoked.toolDefinitions.find(item => item.name === 'check_conclusion_draft')!.shared.handler(
-        {body: 'Draft', declarationJson: '{}'}, {})).rejects.toThrow('authorization_revoked');
-      expect(revoked.mockTpService.query).not.toHaveBeenCalled();
+    it('registers neither a final submission role nor a draft declaration checker', () => {
+      const server = createTestServer({allowNewEvidence: false});
+      expect(server.toolDefinitions.some(item => item.role === 'final_candidate_submission')).toBe(false);
+      const names = server.toolDefinitions.map(item => item.name);
+      expect(names).not.toContain('check_conclusion_draft');
+      expect(names).not.toContain('submit_final_document');
     });
 
     it('should register the full MCP toolset (range guard, not exact count)', () => {
@@ -983,6 +1263,35 @@ describe('createClaudeMcpServer', () => {
           },
         });
         expect(byEvidence.hits.map((hit: any) => [hit.caseId, hit.matchStrength])).toEqual([['case-shader', 'strong']]);
+
+        const selected = caseNode('case-selected', 'Selected case');
+        caseLibrary.saveCase({...selected, status: 'reviewed', tags: ['shader_compile']}, grant);
+        caseLibrary.publishCase(selected.caseId, {reviewer: 'perf-team'}, grant);
+        const [admitted] = caseLibrary.listAdmittedCases().filter(node => node.caseId === selected.caseId);
+        const {id, contentHash} = caseInjectionRef(admitted);
+        const recallUnder = (cases: Array<{id: string; contentHash: string}>, args: object) =>
+          withEvaluationInjectionContext({contract: createEvaluationRoleInjectionContract({
+            role: 'baseline',
+            mode: 'selective',
+            selected: {patterns: [], skillNotes: [], cases, phaseHints: [], knowledgeDocs: []},
+            reservedTreatmentNamespace: [], expectedMaterializedRefs: [], expectedObservedRefs: [],
+            forbiddenObservedRefs: [],
+          })}, async () => {
+            const result = await callTool(tools, 'recall_similar_case', args);
+            return {hits: result.hits, observed: sealEvaluationExposureReceipt().observed};
+          });
+        const tagArgs = {tags: ['shader_compile', 'scrolling'], top_k: 1};
+        const evidenceArgs = {root_cause: 'shader_compile', top_k: 1,
+          evidence_signatures: {reason_code: 'shader_compile', render_slices: ['makePipeline']}};
+        for (const args of [tagArgs, evidenceArgs]) {
+          expect(await recallUnder([], args)).toEqual({hits: [], observed: []});
+          const selectedRecall = await recallUnder([{id, contentHash}], args);
+          expect(selectedRecall.hits.map((hit: any) => hit.caseId)).toEqual([id]);
+          expect(selectedRecall.observed).toEqual([expect.objectContaining({
+            category: 'cases', id, contentHash, guarantee: 'sdk_handoff_observed',
+          })]);
+          expect(await recallUnder([{id, contentHash: '0'.repeat(64)}], args)).toEqual({hits: [], observed: []});
+        }
       } finally {
         fs.rmSync(tmpDir, {recursive: true, force: true});
       }
@@ -1232,6 +1541,118 @@ describe('createClaudeMcpServer', () => {
       }
     });
 
+    describe('exact investigation producer discovery', () => {
+      const metricId = 'workspace.fixture.duration';
+      function producerServer(count = 7, options: Parameters<typeof createTestServer>[0] = {}) {
+        const definitions: SkillDefinition[] = Array.from({length: count}, (_, index) => ({
+          name: `workspace_producer_${index}`, version: '1', type: 'atomic',
+          meta: {display_name: 'Workspace producer', description: 'PRIVATE_LONG_DESCRIPTION'},
+          sql: 'SELECT PRIVATE_SQL_BODY', process_scope: {role: 'global_context'},
+          inputs: [{name: 'range_begin', type: 'timestamp', required: true}, {name: 'thread_id', type: 'integer', required: false}],
+          investigation_evidence: {window: {start: 'begin', end: 'end'},
+            metrics: [{metric_id: metricId, domain: 'fixture', value: 'duration', unit: 'ns', status: 'status'}]},
+        }));
+        const pinned = {registryFingerprint: `producers-${count}`, overlayGeneration: 'discovery',
+          getAllSkills: () => definitions, getFragmentCache: () => new Map(), getSkill: (id: string) => definitions.find(s => s.name === id)};
+        jest.mocked(createSkillAnalysisAdapter).mockReturnValueOnce({adaptSkillResult: (value: unknown) => value,
+          setSkillRegistry: jest.fn(), listSkills: async () => definitions.map((s, index) => ({id: s.name,
+            displayName: s.name, description: s.meta.description, type: s.type, keywords: [index === 0 ? 'selected' : 'other']})),
+        } as unknown as ReturnType<typeof createSkillAnalysisAdapter>);
+        const server = withEffectiveRuntimeRegistrySnapshot({scope: {tenantId: 'catalog', workspaceId: 'workspace'},
+          baseSkillRegistryFingerprint: 'base', baseStrategyRegistryFingerprint: 'strategy', overlayGeneration: 'discovery',
+          skillRegistry: pinned, strategyRegistry: {} as never} as never, () => createTestServer(options));
+        return server;
+      }
+
+      it.each([false, true])('pages all exact matches from the pinned registry without executing them (lightweight=%s)', async lightweight => {
+        const server = producerServer(7, {lightweight});
+        const first = await callTool(server.tools, 'list_skills', {metricId});
+        const second = await callTool(server.tools, 'list_skills', {metricId, offset: first.nextOffset});
+        expect(first).toMatchObject({metricId, total: 7, offset: 0, hasMore: true, nextOffset: 5,
+          invocation: {tool: 'invoke_skill', exposed: true}});
+        expect(second).toMatchObject({total: 7, offset: 5, hasMore: false});
+        expect(second).not.toHaveProperty('nextOffset');
+        expect([...first.producers, ...second.producers].map(card => card.skillId))
+          .toEqual(Array.from({length: 7}, (_, index) => `workspace_producer_${index}`));
+        expect(first.producers[0]).toMatchObject({requiredWithoutDefault: ['range_begin'], availability: 'not_checked',
+          inputs: [{name: 'range_begin', required: true}, {name: 'thread_id', required: false}], exactProcessScope: {supported: true}});
+        expect(JSON.stringify(first)).not.toMatch(/PRIVATE_SQL_BODY|PRIVATE_LONG_DESCRIPTION/);
+        expect(server.mockSkillExecutor.execute).not.toHaveBeenCalled();
+        expect(server.mockTpService.query).not.toHaveBeenCalled();
+        const narrowed = await callTool(server.tools, 'list_skills', {metricId, category: 'selected'});
+        expect(narrowed.total).toBe(1);
+        const emptyWorkspace = producerServer(0);
+        expect((await callTool(emptyWorkspace.tools, 'list_skills', {metricId})).total).toBe(0);
+      });
+
+      it.each([{allowNewEvidence: false}, {conversationTraceAttached: false}])('does not advertise acquisition outside the exposed tool set: %j', async options => {
+        const server = producerServer(1, options);
+        const result = await callTool(server.tools, 'list_skills', {metricId});
+        expect(result).toMatchObject({total: 1, invocation: {exposed: false}});
+        expect(server.allowedTools).not.toContain(MCP_NAME_PREFIX + 'invoke_skill');
+        expect(server.mockSkillExecutor.execute).not.toHaveBeenCalled();
+      });
+
+      it.each(['', 'None', 'null', 'undefined', 'unknown.metric'])('keeps an exact miss distinct from a broad catalog: %j', async metricId => {
+        const server = producerServer(1);
+        expect(await callTool(server.tools, 'list_skills', {metricId}))
+          .toMatchObject({metricId, total: 0, producers: [], hasMore: false});
+      });
+
+      it.each(['openai', 'pi'] as const)('preserves exact metric strings through the actual shared %s adapter', async adapter => {
+        const server = producerServer(1);
+        const definition = server.toolDefinitions.find(item => item.name === 'list_skills')!;
+        const openai = createOpenAIToolsFromMcpDefinitions([definition])[0] as any;
+        const pi = createPiAgentCoreToolFromSharedSpec(definition.shared, {allowedToolNames: new Set([definition.name])});
+        const project = jest.spyOn(producerCatalog, 'investigationProducerCatalog');
+        try {
+          for (const metricId of ['', 'None', 'null', 'undefined']) {
+            const args = {metricId, category: null, offset: null};
+            project.mockClear();
+            if (adapter === 'openai') await openai.invoke({}, JSON.stringify(args));
+            else await pi.execute('exact-metric', args, new AbortController().signal, undefined);
+            expect(project).toHaveBeenCalledWith(expect.any(Array), metricId);
+            expect(project.mock.results[0].value).toEqual([]);
+          }
+        } finally {project.mockRestore();}
+      });
+
+      it.each(['openai', 'pi'] as const)('returns the exact Skill contract despite unused fields in a %s call', async adapter => {
+        const server = producerServer(1);
+        const definition = server.toolDefinitions.find(item => item.name === 'list_skills')!;
+        const skillId = 'workspace_producer_0';
+        const args = {skillId, metricId: '', offset: 0, category: null};
+        const result = adapter === 'openai'
+          ? await (createOpenAIToolsFromMcpDefinitions([definition])[0] as any).invoke({}, JSON.stringify(args))
+          : await createPiAgentCoreToolFromSharedSpec(definition.shared, {allowedToolNames: new Set([definition.name])})
+            .execute('exact-skill', args, new AbortController().signal, undefined);
+        const {body} = decodeRuntimeToolResult(typeof result === 'string' ? result : result.content);
+        expect(body).toMatchObject({skillId, parameterContract: {requiredParams: ['range_begin']}});
+        expect(server.mockSkillExecutor.execute).not.toHaveBeenCalled();
+        expect(server.mockTpService.query).not.toHaveBeenCalled();
+      });
+
+      it.each([{metricId}, {offset: 5}])('explains how to recover from a conflicting lookup: %j', async filters => {
+        const server = producerServer(1);
+        const skillId = 'workspace_producer_0';
+        const raw = await server.tools.get('list_skills')!.handler({skillId, ...filters});
+        expect(raw.isError).toBe(true);
+        expect(decodeRuntimeToolResult(raw).body).toMatchObject({success: false, reason: 'conflicting_skill_lookup_filters',
+          action_required: 'retry_list_skills_with_one_lookup',
+          hint: expect.stringMatching(/skillId.*metricId.*offset/)});
+        expect(await callTool(server.tools, 'list_skills', {skillId})).toMatchObject({skillId});
+      });
+
+      it.each([{}, {metricId, offset: -1}, {metricId, offset: 0.5}, {metricId, offset: Infinity},
+        {metricId, offset: Number.MAX_SAFE_INTEGER + 1}])('rejects offsets that cannot name a producer page: %j', async input => {
+        const server = producerServer(1);
+        const params = Object.keys(input).length ? input : {offset: 0};
+        expect(await callTool(server.tools, 'list_skills', params))
+          .toMatchObject({success: false, reason: 'invalid_producer_offset',
+            action_required: 'retry_list_skills_with_valid_producer_offset'});
+      });
+    });
+
     it('binds workspace skill registry for list_skills and invoke_skill', async () => {
       const workspaceSkill = {
         name: 'external_skill',
@@ -1348,7 +1769,8 @@ describe('createClaudeMcpServer', () => {
       const meta = (name: string) => ({display_name: name, description: name});
       // Plain SQL, no SQL at all, a missing reference and a cycle, whose reason depends on where the walk starts.
       const definitions: SkillDefinition[] = [
-        {name: 'plain_sql', type: 'atomic', version: '1', meta: meta('plain'), sql: 'SELECT 1'},
+        {name: 'plain_sql', type: 'atomic', version: '1', meta: meta('plain'), sql: 'SELECT 1',
+          inputs: [{name: 'timeout_ns', type: 'timestamp', required: true, description: 'Timeout (ns)'}]},
         {name: 'empty_skill', type: 'composite', version: '1', meta: meta('empty'), steps: []},
         {name: 'missing_ref', type: 'composite', version: '1', meta: meta('missing'), steps: [{id: 'ref', skill: 'absent_skill'}]},
         {name: 'cycle_a', type: 'composite', version: '1', meta: meta('a'), steps: [{id: 'b', skill: 'cycle_b'}]},
@@ -1380,6 +1802,12 @@ describe('createClaudeMcpServer', () => {
       const listed = await callTool(server.tools, 'list_skills', {});
       const byName = new Map(definitions.map(definition => [definition.name, definition]));
       const fragments = new Map<string, string>();
+      const detail = await callTool(server.tools, 'list_skills', {skillId: 'plain_sql'});
+      expect(detail).toMatchObject({skillId: 'plain_sql', parameterContract: {
+        requiredParams: ['timeout_ns'], allowedParams: ['timeout_ns'],
+        inputs: [{name: 'timeout_ns', description: 'Timeout (ns)'}],
+      }, exactProcessScope: listed.find((skill: any) => skill.id === 'plain_sql').exactProcessScope});
+      expect(server.mockSkillExecutor.execute).not.toHaveBeenCalled();
       for (const definition of definitions) {
         expect([definition.name, listed.find((skill: any) => skill.id === definition.name)?.exactProcessScope])
           .toEqual([definition.name, getExactProcessScopeSupport(definition, byName, fragments)]);
@@ -1453,6 +1881,75 @@ describe('createClaudeMcpServer', () => {
       expect(describedIds.slice(2)).toEqual(filler.slice(0, 13).map(skill => skill.id));
       expect([...describedIds, ...result.otherMatchedIds].sort())
         .toEqual([...filler, ...relevant].map(skill => skill.id).sort());
+    });
+
+    it.each([false, true])('discovers the real PMU producer in the CPU SDK catalog (lightweight=%s)', async lightweight => {
+      const {SkillRegistry} = jest.requireActual<typeof import('../../services/skillEngine/skillLoader')>(
+        '../../services/skillEngine/skillLoader');
+      const realRegistry = new SkillRegistry();
+      await realRegistry.loadSkills(path.resolve(__dirname, '../../../skills'));
+      const realAdapter = jest.requireActual<typeof import('../../services/skillEngine/skillAnalysisAdapter')>(
+        '../../services/skillEngine/skillAnalysisAdapter');
+      (createSkillAnalysisAdapter as jest.MockedFunction<typeof createSkillAnalysisAdapter>)
+        .mockImplementationOnce((processor, eventHandler) => realAdapter.createSkillAnalysisAdapter(processor,
+          eventHandler, {registry: realRegistry, registryFingerprint: 'real-cpu-discovery'}));
+      (getWorkspaceSkillRegistry as jest.MockedFunction<typeof getWorkspaceSkillRegistry>)
+        .mockResolvedValueOnce({registry: realRegistry, registryFingerprint: 'real-cpu-discovery', enabledPacks: [],
+          getSkillOrigin: realRegistry.getSkillOrigin.bind(realRegistry)} as unknown as
+          Awaited<ReturnType<typeof getWorkspaceSkillRegistry>>);
+      const server = createTestServer({lightweight, userQuery: '应用滑动卡顿，分析CPU热点在哪里',
+        knowledgeScope: {tenantId: 'cpu-discovery', workspaceId: 'real-built-ins'}});
+      const definition = server.toolDefinitions.find(tool => tool.name === 'list_skills')!;
+      const native = createPiAgentCoreToolFromSharedSpec(definition.shared,
+        {allowedToolNames: new Set(['list_skills'])});
+
+      const response = await native.execute('real-cpu-catalog', {category: 'cpu'}, undefined);
+      const outer = JSON.parse((response.content[0] as {text: string}).text);
+      const catalog = JSON.parse(outer.content[0].text);
+      expect(outer.truncated ?? false).toBe(false);
+      const described = lightweight ? catalog.skills : catalog;
+      const pmu = described.find((skill: {id: string}) => skill.id === 'linux_perf_counter_hotspots');
+      expect(pmu).toBeDefined();
+      expect(pmu.description).toBeTruthy();
+      expect(realRegistry.getSkill(pmu.id)!.meta.description).toContain(pmu.description.replace(/…$/, ''));
+      expect(pmu.exactProcessScope.supported).toBe(true);
+      if (lightweight) expect(pmu.matchedByQuery).toBe(true);
+      expect(server.mockTpService.query).not.toHaveBeenCalled();
+    });
+
+    it.each([false, true])('discovers the real camera producer in the media SDK catalog (lightweight=%s)', async lightweight => {
+      const {SkillRegistry} = jest.requireActual<typeof import('../../services/skillEngine/skillLoader')>(
+        '../../services/skillEngine/skillLoader');
+      const realRegistry = new SkillRegistry();
+      await realRegistry.loadSkills(path.resolve(__dirname, '../../../skills'));
+      const realAdapter = jest.requireActual<typeof import('../../services/skillEngine/skillAnalysisAdapter')>(
+        '../../services/skillEngine/skillAnalysisAdapter');
+      (createSkillAnalysisAdapter as jest.MockedFunction<typeof createSkillAnalysisAdapter>)
+        .mockImplementationOnce((processor, eventHandler) => realAdapter.createSkillAnalysisAdapter(processor,
+          eventHandler, {registry: realRegistry, registryFingerprint: 'real-camera-discovery'}));
+      (getWorkspaceSkillRegistry as jest.MockedFunction<typeof getWorkspaceSkillRegistry>)
+        .mockResolvedValueOnce({registry: realRegistry, registryFingerprint: 'real-camera-discovery', enabledPacks: [],
+          getSkillOrigin: realRegistry.getSkillOrigin.bind(realRegistry)} as unknown as
+          Awaited<ReturnType<typeof getWorkspaceSkillRegistry>>);
+      const server = createTestServer({lightweight, userQuery: '相机预览卡顿，分析原因',
+        knowledgeScope: {tenantId: 'camera-discovery', workspaceId: 'real-built-ins'}});
+      const definition = server.toolDefinitions.find(tool => tool.name === 'list_skills')!;
+      const native = createPiAgentCoreToolFromSharedSpec(definition.shared,
+        {allowedToolNames: new Set(['list_skills'])});
+      const response = await native.execute('real-media-catalog', {category: 'media'}, undefined);
+      const outer = JSON.parse((response.content[0] as {text: string}).text);
+      const catalog = JSON.parse(outer.content[0].text);
+      expect(outer.truncated ?? false).toBe(false);
+      const described = lightweight ? catalog.skills : catalog;
+      const camera = described.find((item: {id: string}) => item.id === 'camera_trace_evidence');
+      expect(camera).toBeDefined();
+      expect(camera.description).toBeTruthy();
+      // Context can accompany an exact-scoped task; it is not target-filtered evidence.
+      expect(camera.exactProcessScope).toEqual({supported: true, partial: true,
+        limitations: [expect.stringContaining('not filtered to a target UPID')]});
+      expect(described.some((item: {id: string}) => item.id === 'media_codec_activity')).toBe(true);
+      if (lightweight) expect(camera.matchedByQuery).toBe(true);
+      expect(server.mockTpService.query).not.toHaveBeenCalled();
     });
 
     it('audits first-wave safe reads as bounded metadata-only handlers', async () => {
@@ -1670,10 +2167,12 @@ describe('createClaudeMcpServer', () => {
     });
 
     it.each([false, true])('allows existing artifacts but denies held acquisition handlers with lightweight=%s', async lightweight => {
-      const factory = jest.spyOn(runtimeToolSpec, 'createClaudeSdkToolFromSharedSpec');
+      const factory = jest.spyOn(runtimeToolSpec, 'withRuntimeToolConcurrency');
       try {
         const server = createTestServer({lightweight, allowNewEvidence: false});
-        const heldSql = factory.mock.calls.map(([spec]) => spec).find(spec => spec.name === 'execute_sql');
+        // Every registered runtime spec, including the ones the request scope hides.
+        const heldSql = factory.mock.results.map(({value}) => value as runtimeToolSpec.SharedToolSpec)
+          .find(spec => spec.name === 'execute_sql');
         if (!heldSql) throw new Error('Expected registered SQL handler');
         const result = await heldSql.handler({sql: 'SELECT 1'}, {allowNewEvidence: true});
         expect(result.isError).toBe(true);
@@ -1728,15 +2227,17 @@ describe('createClaudeMcpServer', () => {
       expect(description).toMatch(/skip/i);
     });
 
-    it('compacts registered tool descriptions before exposing runtime definitions', () => {
+    it('compacts registered descriptions', () => {
       // A mechanism-depth run is offered every tool, the patch included.
-      const { tools, toolDefinitions } = createTestServer({
+      const scope: Parameters<typeof createTestServer>[0] = {
         referenceTraceId: 'reference-trace-456',
         codeAwareMode: 'metadata_only',
         codebaseIds: ['app-codebase'],
         codebaseRegistry: capableCodebaseRegistry(['app-codebase']),
         sourceDepth: 'mechanism',
-      });
+      };
+      const {tools, toolDefinitions} = createTestServer(scope);
+      expect(toolDefinitions.some(def => def.role === 'final_candidate_submission')).toBe(false);
 
       const runtimeDescriptions = toolDefinitions.map(def => def.shared.description);
       const sdkDescriptions = [...tools.values()].map(tool => String((tool as any).description ?? ''));
@@ -1750,6 +2251,7 @@ describe('createClaudeMcpServer', () => {
       // `find_codebase_files` and by 400 for `locate_trace_anchor`; raise it
       // only for a new tool, never to make an existing description's growth pass.
       expect(totalChars).toBeLessThanOrEqual(14_600);
+      console.info('[ToolDescriptionBudget]', JSON.stringify({totalChars}));
       for (const description of runtimeDescriptions) {
         expect(description.length).toBeLessThanOrEqual(1000);
         expect(description).not.toMatch(/\n\nExamples:/);
@@ -1761,48 +2263,61 @@ describe('createClaudeMcpServer', () => {
         const description = descriptionByName.get(name) ?? '';
         const template = name === 'execute_sql'
           ? 'prompt-execute-sql-tool-description' : 'prompt-execute-sql-on-tool-description';
-        expect(description).toBe(requireToolDescription(template) + '\n\n' +
-          requireToolDescription('prompt-sql-evidence-guidance'));
+        expect(description).toBe(requirePromptSegment(template) + '\n\n' +
+          requirePromptSegment('prompt-sql-evidence-guidance'));
         expect(description).toContain('Qualify JOIN columns');
         expect(description).toContain('schema lookup when needed');
         expect(description).not.toContain('schema lookup first');
-        expect(description).toContain('Prefer Skills; SQL for gaps');
+        expect(description).toContain('Prefer Skills; SQL=gaps');
         expect(description).toContain('Show gaps');
         expect(description).toContain('FrameTimeline: upid');
         expect(description).toContain('is_main_thread');
         expect(description).toContain('Frames=count logical IDs/process');
         expect(description).toContain('MIN(ts+dur,end)-MAX(ts,start)');
-        expect(description).toContain('Handle negative/unfinished dur first');
-        expect(description).toContain('Per-thread state sum<=window');
+        expect(description).toContain('Handle dur<0 first');
+        expect(description).toContain('Thread-state sum<=window');
         expect(description).toContain('ts<end AND ts+dur>start');
-        expect(description).toContain('Sched has idle; busy=is_idle=0, NULL=unknown');
+        expect(description).toContain('JOIN thread USING(utid), busy=thread.is_idle=0; NULL=unknown');
         expect(description).toContain('Zero dur!=zero count');
         expect(description).toContain('parallel CPU!=wall');
         expect(description).toContain('Counters=time-weighted holds+predecessor');
-        expect(description).toContain('numerator/denominator+unrounded REAL ratio');
-        expect(description).toContain('CAST/ROUND only display extras');
-        expect(description).toContain('aliases/formats grant no unit/investigation authority');
+        expect(description).toContain('Unrounded REAL numerator/denominator');
+        expect(description).toContain('CAST/ROUND=display');
+        expect(description).toContain('aliases/formats!=authority');
+        expect(description).toContain('columnUnits=issued;else stdlibColumnDocs=documented;else unknown');
+        expect(description).toContain('modelEvidence=availability, not proof');
+        expect(description).toContain('empty/unknown!=zero/absence');
+        expect(description).toContain('list_skills');
+        expect(description.length).toBeLessThan(1000);
         expect(description).not.toMatch(/COUNT\(\*\)|AVG\(value\)|ts BETWEEN|SUM\(dur\)/);
       }
-      expect(descriptionByName.get('execute_sql')).toContain('Skill steps and art-* ids are not tables');
+      expect(descriptionByName.get('execute_sql')).toContain('steps/art-*!=tables');
       expect(descriptionByName.get('execute_sql')).toContain('fetch_artifact, not VALUES');
       expect(descriptionByName.get('execute_sql')).toContain('Current trace');
+      expect(descriptionByName.get('execute_sql')).toContain('original_trace: native SELECT only');
+      expect(descriptionByName.get('execute_sql')).toContain('no rewrite/INCLUDE/JOIN/CTE/fallback; default working');
+      expect(descriptionByName.get('execute_sql_on')).toContain('see execute_sql');
       expect(descriptionByName.get('execute_sql_on')).toContain('trace=current/reference');
       expect(descriptionByName.get('execute_sql_on')).toContain('summary=true: stats+samples');
       expect(descriptionByName.get('resolve_hypothesis')).toContain('exact immutable statement');
       expect(descriptionByName.get('invoke_skill')).toContain('positive `upid`');
       expect(descriptionByName.get('invoke_skill')).toContain('Never infer an UPID');
+      expect(descriptionByName.get('invoke_skill')).toContain('UPID can still fail');
       expect(descriptionByName.get('invoke_skill')).toContain('raw producer-declared units');
       expect(descriptionByName.get('invoke_skill')).toContain('Missing means unknown');
       // What raw SQL is for, and when a Skill comes first (B.2).
       expect(descriptionByName.get('execute_sql')).toContain('For what Skills and scene_evidence do not cover');
-      expect(descriptionByName.get('invoke_skill')).toContain('Use it first for scene-level measurements');
-      expect(descriptionByName.get('invoke_skill')).toBe(requireToolDescription('prompt-invoke-skill-tool-description'));
+      expect(descriptionByName.get('invoke_skill')).toContain('Use it first for registered metric measurements');
+      expect(descriptionByName.get('invoke_skill')).toBe(requirePromptSegment('prompt-invoke-skill-tool-description'));
       expect(descriptionByName.get('invoke_skill')).toContain('required detail Skills');
+      expect(descriptionByName.get('invoke_skill')).toContain('CPU hotspots with observed `perf_counters`');
+      expect(descriptionByName.get('invoke_skill')).toContain('collect event-track deltas via a registered Skill');
+      expect(descriptionByName.get('invoke_skill')).toContain('Counts != deltas');
+      expect(descriptionByName.get('invoke_skill')).toContain('missing callsites only limit symbol attribution');
       expect(descriptionByName.get('invoke_skill')).toContain('columnUnits');
       expect(descriptionByName.get('invoke_skill')).toContain('`fetch_artifact` its tables instead of re-running it');
       const proposePatchDescription = descriptionByName.get('propose_patch') ?? '';
-      expect(proposePatchDescription).toBe(requireToolDescription('prompt-propose-patch-tool-description'));
+      expect(proposePatchDescription).toBe(requirePromptSegment('prompt-propose-patch-tool-description'));
       expect(proposePatchDescription).toHaveLength(411);
       expect(proposePatchDescription).toContain('result.hits[].chunkId');
       expect(proposePatchDescription).toContain('context_chunk_ids');
@@ -1812,11 +2327,11 @@ describe('createClaudeMcpServer', () => {
     });
 
     it('fails closed for missing or empty required tool-description templates', () => {
-      expect(() => requireToolDescription('missing-tool-description-fixture')).toThrow(
-        'Required tool description template is missing or empty');
-      expect(() => requireToolDescription('comments-only-fixture', '<!-- no tool contract -->')).toThrow(
-        'Required tool description template is missing or empty');
-      expect(requireToolDescription('inline-fixture', '<!-- comment -->\nUse positive `upid`.')).toBe('Use positive `upid`.');
+      expect(() => requirePromptSegment('missing-tool-description-fixture')).toThrow(
+        'Required prompt template is missing or empty');
+      expect(() => requirePromptSegment('comments-only-fixture', '<!-- no tool contract -->')).toThrow(
+        'Required prompt template is missing or empty');
+      expect(requirePromptSegment('inline-fixture', '<!-- comment -->\nUse positive `upid`.')).toBe('Use positive `upid`.');
     });
 
     it('keeps critical tool families available under the broadest scoped request', () => {
@@ -1928,6 +2443,20 @@ describe('createClaudeMcpServer', () => {
   });
 
   describe('fetch_artifact', () => {
+    it('omits formatted row values together with raw previews when rows are forbidden', async () => {
+      const {tools, artifactStore} = createTestServer({userQuery: 'Do not fetch any raw rows for this request.'});
+      artifactStore.generateCompactSummary.mockReturnValueOnce({id: 'art-1', rowCount: 1,
+        preview: {ts: 394346114098058}, previewTimeSeconds: {ts: '394346.114098058'}});
+      const invoked = await callTool(tools, 'invoke_skill', {skillId: 'scrolling_analysis'});
+      expect(invoked.artifacts[0]).not.toHaveProperty('preview');
+      expect(invoked.artifacts[0]).not.toHaveProperty('previewTimeSeconds');
+      artifactStore.fetch.mockReturnValueOnce({id: 'art-1', rowCount: 1, columns: ['ts'],
+        sampleRow: [394346114098058], sampleTimeSeconds: {ts: '394346.114098058'},
+        preview: {ts: 394346114098058}, previewTimeSeconds: {ts: '394346.114098058'}});
+      const fetched = await callTool(tools, 'fetch_artifact', {artifactId: 'art-1', detail: 'summary'});
+      expect(JSON.stringify(fetched)).not.toMatch(/394346|TimeSeconds/);
+    });
+
     it('guides ordinary full runs to summary-first while keeping targeted rows available', async () => {
       const {tools} = createTestServer();
       await callTool(tools, 'submit_plan', {
@@ -2361,7 +2890,11 @@ describe('createClaudeMcpServer', () => {
 
     it('gives overview steps the lightweight inline previews before later detail steps', async () => {
       // sfb_doubao: scrolling_analysis's smoothness verdict was the 12th artifact and lost its preview.
-      const {tools, mockSkillExecutor} = createTestServer({lightweight: true});
+      const {tools, mockSkillExecutor, artifactStore} = createTestServer({lightweight: true});
+      const summarize = artifactStore.generateCompactSummary.getMockImplementation()!;
+      artifactStore.generateCompactSummary.mockImplementation(function(this: any, id: string) {
+        return {...summarize.call(this, id), previewTimeSeconds: {value: '394346.114098058'}};
+      });
       const displayResults = Array.from({length: 13}, (_, index) => ({
         stepId: `step_${index}`, title: `Finding ${index}`, layer: index === 11 ? 'overview' : 'list', format: 'table',
         data: {columns: ['value'], rows: [[index]]},
@@ -2370,6 +2903,9 @@ describe('createClaudeMcpServer', () => {
         skillId: 'scrolling_analysis', success: true, displayResults, diagnostics: [], executionTimeMs: 5,
       } as any);
       const result = await callTool(tools, 'invoke_skill', {skillId: 'scrolling_analysis'});
+      for (const artifact of result.artifacts.filter((item: any) => !item.preview)) {
+        expect(artifact).not.toHaveProperty('previewTimeSeconds');
+      }
       const previewed = result.artifacts.filter((artifact: any) => artifact.preview).map((artifact: any) => artifact.stepId);
       expect(previewed).toEqual(['step_0', 'step_1', 'step_2', 'step_3', 'step_4', 'step_5', 'step_6', 'step_7',
         'step_8', 'step_11']);
@@ -2580,9 +3116,30 @@ describe('createClaudeMcpServer', () => {
         success: false,
         skillId: 'blocking_chain_analysis',
         invalidParams: ['thread_name'],
+        parameterContract: {requiredParams: ['process_name', 'start_ts', 'end_ts'],
+          allowedParams: expect.arrayContaining(['process_name', 'start_ts', 'end_ts'])},
         action_required: 'retry_invoke_skill_with_declared_params',
       });
       expect(mockSkillExecutor.execute).not.toHaveBeenCalled();
+    });
+
+    it.each(['status=unresolved, confidence=0', 'resolver failed (resolver unavailable)'])
+    ('puts the complete identity refusal before the parameter contract: %s', detail => {
+      // The stream keeps only the first 1200 characters. The failure must fit
+      // before a contract, whose size grows with a Skill's declared inputs.
+      const {tools, mockSkillExecutor} = createTestServer();
+      const error = `Process identity could not be verified for skill "blocking_chain_analysis": ${detail}`;
+      mockSkillExecutor.prepareInvocation.mockResolvedValueOnce({
+        allowed: false, error, params: {}, inherited: {}, config: {policy: 'none'},
+      } as never);
+      return callTool(tools, 'invoke_skill', {skillId: 'blocking_chain_analysis',
+        params: {process_name: 'com.example', start_ts: 100, end_ts: 200}}).then(result => {
+        const text = JSON.stringify(result);
+        expect(result.success).toBe(false);
+        expect(text.indexOf('"error"')).toBeLessThan(text.indexOf('"parameterContract"'));
+        expect(text.slice(0, 1200)).toContain(error.replace(/"/g, '\\"'));
+        expect(mockSkillExecutor.execute).not.toHaveBeenCalled();
+      });
     });
 
     it('admits UPID and PID for process identity while rejecting an undeclared thread filter', async () => {
@@ -2842,6 +3399,28 @@ describe('createClaudeMcpServer', () => {
       expect(analysisPlan.current?.phases[0].status).toBe('in_progress');
       expect(analysisPlan.current?.phases[1].status).toBe('pending');
       expect(mockSkillExecutor.execute).not.toHaveBeenCalled();
+    });
+
+    it('abstains before running the unscoped tool when focus is ambiguous', async () => {
+      const {tools} = createTestServer({focusTarget: resolveFocusAppTarget({focusResult: {
+        method: 'oom_adj', confidence: 'ambiguous', apps: [],
+      }})});
+      const result = await callTool(tools, 'detect_architecture', {});
+      expect(result).toMatchObject({type: 'UNKNOWN', evidence: [], additionalInfo: {primaryBasis: 'ambiguous_target'}});
+    });
+
+    it('redetects the package explicitly requested by the delegated tool', async () => {
+      const {createArchitectureDetector} = await import('../../agent/detectors/architectureDetector');
+      const detect = jest.fn(async (_context: unknown) => ({type: 'UNKNOWN' as const, confidence: 0, evidence: []}));
+      jest.mocked(createArchitectureDetector).mockReturnValueOnce({detect});
+      const {tools} = createTestServer({packageName: 'app.a',
+        cachedArchitecture: {type: 'FLUTTER', confidence: 0.9, evidence: []}});
+      const result = await callTool(tools, 'invoke_skill', {
+        skillId: 'detect_architecture', params: {package: 'app.b'},
+      });
+      expect(result).toMatchObject({type: 'UNKNOWN', success: true});
+      expect(result.cached).toBeUndefined();
+      expect(detect).toHaveBeenCalledWith(expect.objectContaining({packageName: 'app.b'}));
     });
 
     it.each([
@@ -3226,6 +3805,53 @@ describe('createClaudeMcpServer', () => {
       expect(mockTpService.query).toHaveBeenCalledTimes(2);
     });
 
+    it('reports evidence availability without promoting raw aliases or changing SQL success', async () => {
+      const {tools, mockTpService} = createTestServer({artifactStore: null});
+      const rows = [[33, 'R']];
+      const raw = {columns: ['duration_ms', 'state'], rows, durationMs: 1,
+        columnUnits: {duration_ms: 'ms'}, modelEvidence: {captureRows: 'available', columnUnits: 'available', registeredMetricBinding: 'present'}};
+      mockTpService.query.mockResolvedValue(raw);
+      const result = await callTool(tools, 'execute_sql', {sql: 'SELECT 33 AS duration_ms, \'R\' AS state'});
+      expect(result).toMatchObject({success: true, rows, modelEvidence: {
+        captureRows: 'available', columnUnits: 'unknown', registeredMetricBinding: 'absent'}});
+      expect(result).not.toHaveProperty('columnUnits');
+      expect(mockTpService.query).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([0, 201])('reports actual raw capture availability without changing empty/truncated result semantics: rows=%s', async rowCount => {
+      const {tools, mockTpService} = createTestServer({artifactStore: null});
+      const rows = Array.from({length: rowCount}, (_, i) => [i]);
+      mockTpService.query.mockResolvedValue({columns: ['value'], rows, durationMs: 1});
+      const result = await callTool(tools, 'execute_sql', {sql: 'SELECT value FROM fixture'});
+      expect(result).toMatchObject({success: true, totalRows: rowCount, truncated: rowCount > 200,
+        modelEvidence: {captureRows: rowCount ? 'available' : 'empty', columnUnits: 'unknown', registeredMetricBinding: 'absent'}});
+      expect(result.rows).toEqual(rows.slice(0, 200));
+    });
+
+    it('contains metadata failure without swallowing query or authorization failures', async () => {
+      const evidence = jest.requireActual<typeof import('../../services/evidence/evidenceCapture')>(
+        '../../services/evidence/evidenceCapture');
+      const projection = jest.spyOn(evidence, 'projectEvidenceCaptureMetadataForModel')
+        .mockImplementation(() => {throw new Error('PRIVATE_METADATA_ERROR');});
+      const {tools, mockTpService} = createTestServer({artifactStore: null});
+      try {
+        mockTpService.query.mockResolvedValue({columns: ['value'], rows: [[1]], durationMs: 1});
+        const result = await callTool(tools, 'execute_sql', {sql: 'SELECT 1 AS value'});
+        expect(result).toMatchObject({success: true, rows: [[1]], modelEvidence: {
+          captureRows: 'unavailable', columnUnits: 'unknown', registeredMetricBinding: 'unknown'}});
+        expect(JSON.stringify(result)).not.toContain('PRIVATE_METADATA_ERROR');
+        mockTpService.query.mockRejectedValue(new Error('query_failed_fixture'));
+        const failed = await callTool(tools, 'execute_sql', {sql: 'SELECT broken'});
+        expect(failed.success).toBe(false);
+        expect(failed).not.toHaveProperty('modelEvidence');
+        const revoked = createTestServer({runAuthorization: {enforced: true,
+          assertCurrentInTurn: () => {throw new Error('authorization_revoked');}, settled: async () => {}}});
+        await expect(revoked.toolDefinitions.find(item => item.name === 'execute_sql')!.shared.handler(
+          {sql: 'SELECT 1'}, {})).rejects.toThrow('authorization_revoked');
+        expect(revoked.mockTpService.query).not.toHaveBeenCalled();
+      } finally {projection.mockRestore();}
+    });
+
     it.each([
       ['execute_sql', 'current', false], ['execute_sql', 'current', true],
       ['execute_sql_on', 'current', false], ['execute_sql_on', 'current', true],
@@ -3254,6 +3880,7 @@ describe('createClaudeMcpServer', () => {
           traceId: trace === 'reference' ? 'reference-unit-trace' : 'test-trace-123', traceSide: trace,
         });
         expect(payload.columnUnits).toEqual({dur: 'ns'});
+        expect(payload.modelEvidence).toEqual({captureRows: 'available', columnUnits: 'available', registeredMetricBinding: 'absent'});
         expect(payload.totalRows).toBe(rows.length);
         if (!summary) expect(payload.rows).toEqual(rows);
         expect(result.rows).toEqual(rows);
@@ -3261,6 +3888,30 @@ describe('createClaudeMcpServer', () => {
         expect(JSON.stringify(payload)).not.toContain('unit-projection-fixture-private');
         expect(JSON.stringify(emittedUpdates)).not.toContain('columnUnits');
       } finally { capture.mockRestore(); }
+    });
+
+    it.each([
+      ['execute_sql', 'current', false], ['execute_sql', 'current', true],
+      ['execute_sql_on', 'reference', false], ['execute_sql_on', 'reference', true],
+    ] as const)('attaches stdlib column docs once per run for %s %s summary=%s', async (toolName, trace, summary) => {
+      const {tools, mockTpService} = createTestServer({referenceTraceId: 'reference-doc-trace', artifactStore: null});
+      const rows = Array.from({length: summary ? 201 : 2}, (_, index) => [50_000_000 + index, 5000]);
+      mockTpService.query.mockResolvedValue({columns: ['timer_delay', 'anr_dur_ms'], rows, durationMs: 1});
+      const call = (sql: string) => callTool(tools, toolName, {sql, summary,
+        ...(toolName === 'execute_sql_on' ? {trace} : {})});
+      const first = await call('SELECT timer_delay, anr_dur_ms FROM android_anrs');
+      expect(first.stdlibColumnDocs).toMatchObject({source: 'perfetto_stdlib_docs', relation: 'android_anrs',
+        module: 'android.anrs', overlaySource: 'smartperfetto_stdlib_column_semantics', columns: [
+          {column: 'timer_delay', description: expect.stringMatching(/timer expiration/), unit: 'ns',
+            semantics: expect.stringMatching(/not the ANR timeout/)},
+          {column: 'anr_dur_ms', unit: 'ms'},
+        ]});
+      // Documentation, overlay units included, never becomes an issued unit or evidence availability fact.
+      expect(first).not.toHaveProperty('columnUnits');
+      expect(first.modelEvidence.columnUnits).toBe('unknown');
+      expect(await call('SELECT timer_delay, anr_dur_ms FROM android_anrs')).not.toHaveProperty('stdlibColumnDocs');
+      mockTpService.query.mockResolvedValue({columns: ['timer_delay'], rows: [[1]], durationMs: 1});
+      expect(await call('SELECT MAX(timer_delay) AS timer_delay FROM android_anrs')).not.toHaveProperty('stdlibColumnDocs');
     });
 
     it.each(['no_native_capture', 'unissued_capture', 'changed_rows'] as const)(
@@ -3284,6 +3935,9 @@ describe('createClaudeMcpServer', () => {
                 ...(toolName === 'execute_sql_on' ? {trace: 'reference'} : {})});
               expect(payload.success).toBe(true);
               expect(payload).not.toHaveProperty('columnUnits');
+              expect(payload.modelEvidence).toEqual(kind === 'no_native_capture'
+                ? {captureRows: 'available', columnUnits: 'unknown', registeredMetricBinding: 'absent'}
+                : {captureRows: 'unavailable', columnUnits: 'unknown', registeredMetricBinding: 'unknown'});
             }
           }
         } finally { capture.mockRestore(); }
@@ -3332,6 +3986,29 @@ describe('createClaudeMcpServer', () => {
         phaseId: 'p1',
         status: 'in_progress',
       });
+    });
+
+    it('auto-summarizes a few raw SQL rows too wide to inline, and keeps small results inline', async () => {
+      const { tools, mockTpService } = createTestServer();
+      await callTool(tools, 'submit_plan', {
+        phases: [{ id: 'p1', name: 'Collect', goal: 'Collect SQL evidence', expectedTools: ['execute_sql', 'fetch_artifact'] }],
+        successCriteria: 'Wide SQL rows remain fetchable without bloating tool context',
+      });
+      await callTool(tools, 'update_plan_phase', { phaseId: 'p1', status: 'in_progress' });
+      const wide = 'x'.repeat(30 * 1024);
+      (mockTpService.query as any).mockResolvedValueOnce({
+        columns: ['id', 'detail'], rows: [[1, wide], [2, wide], [3, wide]], rowCount: 3, durationMs: 1,
+      });
+      const wideResult = await callTool(tools, 'execute_sql', {sql: 'SELECT id, detail FROM wide_rows'});
+      expect(wideResult).toMatchObject({success: true, mode: 'summary', autoSummarized: true, rowsAvailableViaArtifact: true});
+      expect(wideResult.rows).toBeUndefined();
+
+      (mockTpService.query as any).mockResolvedValueOnce({
+        columns: ['id'], rows: [[1], [2], [3]], rowCount: 3, durationMs: 1,
+      });
+      const smallResult = await callTool(tools, 'execute_sql', {sql: 'SELECT id FROM small_rows'});
+      expect(smallResult.rows).toEqual([[1], [2], [3]]);
+      expect(smallResult.artifactId).toBeUndefined();
     });
 
     it('auto-summarizes large raw SQL results and exposes paginated artifact rows with provenance', async () => {
@@ -3693,6 +4370,8 @@ describe('createClaudeMcpServer', () => {
       });
       expect(first.schemaDiagnostic.availableColumns).toEqual(expect.arrayContaining(['client_ts', 'server_ts']));
       expect(first.schemaDiagnostic.closestColumns).toEqual(expect.arrayContaining(['client_ts', 'server_ts']));
+      expect(first.schemaDiagnostic.hint).toContain('Related columns: aidl_ts, client_ts, server_ts.');
+      expect(second.schemaDiagnostic.hint).toBe(first.schemaDiagnostic.hint);
       expect(second.schemaDiagnostic.repeatCount).toBe(2);
 
       // A new server is a new run: its memory starts empty.
@@ -3847,14 +4526,47 @@ describe('createClaudeMcpServer', () => {
     it('lookup_sql_schema marks metric-created entities with RUN_METRIC setup', async () => {
       const { tools } = createTestServer();
       const result = await callTool(tools, 'lookup_sql_schema', { keyword: 'weighted_missed_frames' });
-      const frameMetricEntry = result.entries.find(
+      const catalogEntry = result.entries.find(
         (entry: any) => entry.name === 'android_frame_timeline_metric_per_process'
       );
-
+      expect(catalogEntry.detail).toBe('catalog');
+      const full = await callTool(tools, 'lookup_sql_schema', {detail: 'full', locator: catalogEntry.locator});
+      const frameMetricEntry = full.entries[0];
       expect(frameMetricEntry.requiredMetric).toBe('android/android_frame_timeline_metric.sql');
       expect(frameMetricEntry.setupSql).toBe("SELECT RUN_METRIC('android/android_frame_timeline_metric.sql');");
       expect(frameMetricEntry.dependencies).toContain('metric:android/android_frame_timeline_metric.sql');
       expect(frameMetricEntry.columns.map((column: any) => column.name)).toContain('weighted_missed_frames');
+    });
+
+    it('keeps exact definitions in one call and pages the entire schema catalog with exact full restoration', async () => {
+      const {tools} = createTestServer();
+      const first = await callTool(tools, 'lookup_sql_schema', {keyword: 'thread_state'});
+      const exact = first.entries.find((entry: any) => entry.name === 'thread_state');
+      expect(exact).toMatchObject({detail: 'full', columns: expect.any(Array)});
+      const restored = await callTool(tools, 'lookup_sql_schema', {detail: 'full', locator: exact.locator});
+      expect(restored.entries[0]).toEqual(exact);
+      const catalog = first.entries.find((entry: any) => entry.detail === 'catalog');
+      expect(catalog).toBeDefined();
+      expect(catalog).not.toHaveProperty('columns');
+      const detail = await callTool(tools, 'lookup_sql_schema', {detail: 'full', locator: catalog.locator});
+      expect(detail.entries[0]).toMatchObject({name: catalog.name, locator: catalog.locator, detail: 'full'});
+      const locators: string[] = [];
+      let page = await callTool(tools, 'lookup_sql_schema', {keyword: 'thread', limit: 7});
+      const total = page.totalMatches;
+      expect(total).toBeGreaterThan(30);
+      for (;;) {
+        locators.push(...page.entries.map((entry: any) => JSON.stringify(entry.locator)));
+        if (!page.hasMore) break;
+        expect(page.nextOffset).toBe(locators.length);
+        page = await callTool(tools, 'lookup_sql_schema', {keyword: 'thread', limit: 7, offset: page.nextOffset});
+        expect(page.totalMatches).toBe(total);
+      }
+      expect(locators).toHaveLength(total);
+      expect(new Set(locators).size).toBe(total);
+      expect(await callTool(tools, 'lookup_sql_schema', {detail: 'full', locator: {...exact.locator, module: 'wrong.module'}}))
+        .toMatchObject({success: false, reason: 'schema_definition_unavailable'});
+      expect(await callTool(tools, 'lookup_sql_schema', {keyword: 'zzqvnonexistententity983721'}))
+        .toMatchObject({totalMatches: 0, returned: 0, hasMore: false, entries: []});
     });
   });
 
@@ -3937,6 +4649,7 @@ describe('createClaudeMcpServer', () => {
         partial: false,
         unavailable: true,
         skillId: 'surfaceflinger_display_pipeline',
+        discovery: {tool: 'list_skills', arguments: {}},
       });
       expect(mockSkillExecutor.execute).not.toHaveBeenCalled();
     });
@@ -5853,80 +6566,43 @@ describe('createClaudeMcpServer', () => {
       expect(analysisPlan.current).toBeNull();
     });
 
-    it.each(['disconnect', 'deadline'] as const)(
-      'does not mutate or emit a plan when OpenCode %s aborts deferred registry binding',
-      async abortKind => {
-        const registryStarted = createDeferred<void>();
-        const releaseRegistry = createDeferred<Awaited<ReturnType<typeof getWorkspaceSkillRegistry>>>();
-        (getWorkspaceSkillRegistry as jest.MockedFunction<typeof getWorkspaceSkillRegistry>)
-          .mockImplementationOnce(async () => {
-            registryStarted.resolve();
-            return releaseRegistry.promise;
-          });
-        const testServer = createTestServer({
-          knowledgeScope: {tenantId: 'tenant-a', workspaceId: 'workspace-a'},
+    it('does not mutate or emit a plan when the run aborts deferred registry binding', async () => {
+      const registryStarted = createDeferred<void>();
+      const releaseRegistry = createDeferred<Awaited<ReturnType<typeof getWorkspaceSkillRegistry>>>();
+      (getWorkspaceSkillRegistry as jest.MockedFunction<typeof getWorkspaceSkillRegistry>)
+        .mockImplementationOnce(async () => {
+          registryStarted.resolve();
+          return releaseRegistry.promise;
         });
-        const {__testing: openCodeTesting} = await import(
-          '../../agentRuntime/engines/opencode/openCodeRuntime'
-        );
-        const bridge = await openCodeTesting.startOpenCodeMcpBridge(
-          testServer.toolDefinitions.filter(definition => definition.name === 'submit_plan'),
-          undefined,
-          {timeoutMs: 100},
-        );
-        const socket = net.createConnection({host: '127.0.0.1', port: bridge.port});
-        try {
-          await new Promise<void>((resolve, reject) => {
-            socket.once('connect', resolve);
-            socket.once('error', reject);
-          });
-          socket.write(`${JSON.stringify({
-            token: bridge.token,
-            request: {
-              jsonrpc: '2.0',
-              id: `submit-plan-${abortKind}`,
-              method: 'tools/call',
-              params: {
-                name: 'submit_plan',
-                arguments: {
-                  phases: [{id: 'p1', name: 'Collect', goal: 'Collect evidence', expectedTools: []}],
-                  successCriteria: 'Complete the analysis',
-                },
-              },
-            },
-          })}\n`);
-          await registryStarted.promise;
-          if (abortKind === 'disconnect') {
-            socket.destroy();
-            await new Promise(resolve => setTimeout(resolve, 50));
-          } else {
-            await new Promise(resolve => setTimeout(resolve, 150));
-          }
-          releaseRegistry.resolve({
-            registry: {
-              registryFingerprint: 'deferred-registry',
-              getAllSkills: jest.fn(() => []),
-              getFragmentCache: jest.fn(() => new Map()),
-              getSkill: jest.fn(() => undefined),
-              getVendorOverride: jest.fn(() => undefined),
-              hasVendorOverrides: jest.fn(() => false),
-            },
-            registryFingerprint: 'deferred-registry',
-            enabledPacks: [],
-            getSkillOrigin: jest.fn(() => ({origin: 'built_in'})),
-          } as unknown as Awaited<ReturnType<typeof getWorkspaceSkillRegistry>>);
-          await new Promise(resolve => setImmediate(resolve));
-          await new Promise(resolve => setImmediate(resolve));
+      const testServer = createTestServer({
+        knowledgeScope: {tenantId: 'tenant-a', workspaceId: 'workspace-a'},
+      });
+      const controller = new AbortController();
+      const call = callToolWithExtra(testServer.tools, 'submit_plan', {
+        phases: [{id: 'p1', name: 'Collect', goal: 'Collect evidence', expectedTools: []}],
+        successCriteria: 'Complete the analysis',
+      }, {signal: controller.signal});
+      await registryStarted.promise;
+      controller.abort('cancelled');
+      releaseRegistry.resolve({
+        registry: {
+          registryFingerprint: 'deferred-registry',
+          getAllSkills: jest.fn(() => []),
+          getFragmentCache: jest.fn(() => new Map()),
+          getSkill: jest.fn(() => undefined),
+          getVendorOverride: jest.fn(() => undefined),
+          hasVendorOverrides: jest.fn(() => false),
+        },
+        registryFingerprint: 'deferred-registry',
+        enabledPacks: [],
+        getSkillOrigin: jest.fn(() => ({origin: 'built_in'})),
+      } as unknown as Awaited<ReturnType<typeof getWorkspaceSkillRegistry>>);
+      await expect(call).rejects.toThrow();
 
-          expect(testServer.analysisPlan.current).toBeNull();
-          expect(testServer.emittedUpdates.filter(update => update.type === 'plan_submitted'))
-            .toEqual([]);
-        } finally {
-          socket.destroy();
-          await bridge.close();
-        }
-      },
-    );
+      expect(testServer.analysisPlan.current).toBeNull();
+      expect(testServer.emittedUpdates.filter(update => update.type === 'plan_submitted'))
+        .toEqual([]);
+    });
 
     it('should create a plan with phases', async () => {
       const { tools, analysisPlan } = createTestServer();
@@ -5940,6 +6616,44 @@ describe('createClaudeMcpServer', () => {
       expect(result.success).toBe(true);
       expect(analysisPlan.current?.phases).toHaveLength(2);
       expect(analysisPlan.current?.successCriteria).toBe('Identify jank root cause');
+    });
+
+    it('accepts structured expectedTools while retaining every generic and skill-scoped obligation', async () => {
+      const {tools, analysisPlan} = createTestServer();
+      const phases = [{id: 'p', name: 'Collect', goal: 'Read evidence',
+        expectedTools: ['execute_sql', {tool: 'invoke_skill', skillId: 'scrolling_analysis'}],
+        expectedCalls: [{tool: 'fetch_artifact'}]}];
+      expect(tools.get('submit_plan')?.schema?.phases?.safeParse(phases).success).toBe(true);
+      expect((await callTool(tools, 'submit_plan', {phases, successCriteria: 'Resolve'})).success).toBe(true);
+      expect(analysisPlan.current?.phases[0]).toMatchObject({expectedTools: ['execute_sql'],
+        expectedCalls: [{tool: 'fetch_artifact'}, {tool: 'invoke_skill', skillId: 'scrolling_analysis'}]});
+      const blocked = await callTool(tools, 'update_plan_phase', {phaseId: 'p', status: 'completed'});
+      expect(blocked).toMatchObject({success: false, error: 'missing_phase_evidence',
+        missingCalls: [{tool: 'fetch_artifact'}, {tool: 'invoke_skill', skillId: 'scrolling_analysis'}, {tool: 'execute_sql'}]});
+    });
+
+    it.each([
+      {tool: 'invoke_skill'},
+      {tool: 'fetch_artifact', skillId: 'scrolling_analysis'},
+      {tool: 'lookup_strategy_detail'},
+      {},
+    ])('rejects invalid structured expectedTools without dropping their requirements: %j', async call => {
+      const {tools, analysisPlan} = createTestServer();
+      const result = await callTool(tools, 'submit_plan', {phases: [{id: 'p', name: 'Collect', goal: 'Read', expectedTools: [call]}],
+        successCriteria: 'Resolve'});
+      expect(result.success).toBe(false);
+      expect(analysisPlan.current).toBeNull();
+    });
+
+    it('normalizes structured expectedTools during revision without weakening existing calls', async () => {
+      const {tools, analysisPlan} = createTestServer();
+      const phase = {id: 'p', name: 'Collect', goal: 'Read', expectedCalls: [{tool: 'invoke_skill', skillId: 'scrolling_analysis'}]};
+      await callTool(tools, 'submit_plan', {phases: [phase], successCriteria: 'Resolve'});
+      const {expectedCalls, ...rest} = phase;
+      const revised = await callTool(tools, 'revise_plan', {reason: 'Retain obligation in compatible input shape',
+        updatedPhases: [{...rest, expectedTools: expectedCalls}]});
+      expect(revised.success).toBe(true);
+      expect(analysisPlan.current?.phases[0].expectedCalls).toEqual(expectedCalls);
     });
 
     it('accepts JSON-string phases from OpenAI-compatible tool callers', async () => {
@@ -6292,6 +7006,17 @@ describe('createClaudeMcpServer', () => {
       expect(result.unavailableExpectedSkills).toEqual([
         'p1.expectedCalls[0] references unavailable analysis skill "surfaceflinger_display_pipeline"',
       ]);
+      expect(analysisPlan.current).toBeNull();
+    });
+
+    it('applies the same unavailable-skill check to structured expectedTools', async () => {
+      const {tools, analysisPlan} = createTestServer();
+      (skillRegistry.getSkill as jest.MockedFunction<typeof skillRegistry.getSkill>).mockImplementationOnce(() => undefined);
+      const result = await callTool(tools, 'submit_plan', {phases: [{id: 'p', name: 'Collect', goal: 'Read',
+        expectedTools: [{tool: 'invoke_skill', skillId: 'surfaceflinger_display_pipeline'}]}], successCriteria: 'Resolve'});
+      expect(result.success).toBe(false);
+      expect(result.unavailableExpectedSkills).toEqual([
+        'p.expectedCalls[0] references unavailable analysis skill "surfaceflinger_display_pipeline"']);
       expect(analysisPlan.current).toBeNull();
     });
 
@@ -6875,6 +7600,44 @@ describe('createClaudeMcpServer', () => {
       expect(result.success).toBe(false);
       expect(result.action_required).toBe('run_expected_calls_before_completing_phase');
       expect(result.missingExpectedCalls).toEqual([{ tool: 'invoke_skill', skillId: 'scrolling_analysis' }]);
+      expect(result.missingCalls).toEqual(result.missingExpectedCalls);
+    });
+
+    it('names all generic and structured requirements and excludes successful evidence from the missing calls', async () => {
+      const {tools, analysisPlan} = createTestServer();
+      await callTool(tools, 'submit_plan', {phases: [{id: 'p', name: 'Collect', goal: 'Collect',
+        expectedTools: ['invoke_skill', 'execute_sql', 'fetch_artifact'],
+        expectedCalls: [{tool: 'invoke_skill', skillId: 'scrolling_analysis'}]}], successCriteria: 'Resolve'});
+      analysisPlan.current!.toolCallLog.push({toolName: 'fetch_artifact', timestamp: 1, success: true, matchedPhaseId: 'p'});
+      const result = await callTool(tools, 'update_plan_phase', {phaseId: 'p', status: 'completed'});
+      expect(result).toMatchObject({success: false, error: 'missing_phase_evidence',
+        missingCalls: [{tool: 'invoke_skill', skillId: 'scrolling_analysis'}, {tool: 'execute_sql'}]});
+      expect(analysisPlan.current!.phases[0].status).toBe('pending');
+    });
+
+    it('lists only successful evidence calls from this phase without substituting them for missing obligations', async () => {
+      const {tools, analysisPlan} = createTestServer();
+      await callTool(tools, 'submit_plan', {phases: [{id: 'p', name: 'Collect', goal: 'Read',
+        expectedCalls: [{tool: 'invoke_skill', skillId: 'scrolling_analysis'}]}], successCriteria: 'Resolve'});
+      analysisPlan.current!.toolCallLog.push(
+        {toolName: 'execute_sql', toolCallId: 'ok', timestamp: 1, success: true, matchedPhaseId: 'p', inputSummary: 'PRIVATE_SQL'},
+        {toolName: 'execute_sql', toolCallId: 'failed', timestamp: 2, success: false, matchedPhaseId: 'p'},
+        {toolName: 'execute_sql', toolCallId: 'unknown', timestamp: 3, matchedPhaseId: 'p'},
+        {toolName: 'execute_sql', toolCallId: 'other', timestamp: 4, success: true, matchedPhaseId: 'other'},
+        {toolName: 'lookup_strategy_detail', toolCallId: 'info', timestamp: 5, success: true, matchedPhaseId: 'p'},
+      );
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const blocked = await callTool(tools, 'update_plan_phase', {phaseId: 'p', status: 'completed'});
+        expect(blocked).toMatchObject({success: false, error: 'missing_phase_evidence',
+          missingCalls: [{tool: 'invoke_skill', skillId: 'scrolling_analysis'}],
+          successfulPhaseCalls: [{tool: 'execute_sql', toolCallId: 'ok'}],
+          failedPhaseCalls: [{tool: 'execute_sql', toolCallId: 'failed'}]});
+        expect(JSON.stringify(blocked)).not.toContain('PRIVATE_SQL');
+        expect(analysisPlan.current?.phases[0].status).toBe('pending');
+      }
+      analysisPlan.current!.toolCallLog.push({toolName: 'invoke_skill', skillId: 'scrolling_analysis',
+        toolCallId: 'required', timestamp: 6, success: true, matchedPhaseId: 'p'});
+      expect((await callTool(tools, 'update_plan_phase', {phaseId: 'p', status: 'completed'})).success).toBe(true);
     });
 
     it.each(['not_applicable', 'evidence_unavailable', 'deferred'] as const)('records %s skips without manufacturing success', async kind => {
@@ -7926,12 +8689,13 @@ describe('createClaudeMcpServer', () => {
     });
 
     it('denies retained RAG handlers before any retrieval under existing_only', async () => {
-      const factory = jest.spyOn(runtimeToolSpec, 'createClaudeSdkToolFromSharedSpec');
+      const factory = jest.spyOn(runtimeToolSpec, 'withRuntimeToolConcurrency');
       try {
         const search = jest.fn<RagStore['search']>();
         createTestServer({allowNewEvidence: false, ragStore: {search}});
         for (const toolName of ['lookup_aosp_source', 'lookup_oem_sdk']) {
-          const spec = factory.mock.calls.map(([registered]) => registered).find(entry => entry.name === toolName);
+          const spec = factory.mock.results.map(({value}) => value as runtimeToolSpec.SharedToolSpec)
+            .find(entry => entry.name === toolName);
           expect(spec).toBeDefined();
           const result = await spec!.handler({query: 'query'}, {allowNewEvidence: true});
           expect(readRuntimeToolResultFacts(result)).toEqual({success: false});
@@ -8590,7 +9354,12 @@ describe('createClaudeMcpServer', () => {
       const run = createTestServer({codeAwareMode: 'provider_send', codebaseIds: ['app-codebase'],
         codebaseRegistry: capable, sourceDepth: 'mechanism'});
       expect(depthLines(run.emittedUpdates).map(update => update.content.message))
-        .toEqual(['本轮源码深度：机制分析（按你的选择；检索 16 次、读取 12 次）']);
+        .toEqual(['本轮源码深度：机制分析（按你的选择；最多可检索 16 次、读取 12 次）']);
+      const english = createTestServer({codeAwareMode: 'provider_send', codebaseIds: ['app-codebase'],
+        codebaseRegistry: capable, sourceDepth: 'mechanism', outputLanguage: 'en'});
+      expect(english.emittedUpdates).toContainEqual(expect.objectContaining({
+        content: expect.objectContaining({message: expect.stringContaining('budget: up to 16 searches and 12 reads')}),
+      }));
       // How auto decided is stated, and stored with the run's source use.
       const auto = createTestServer({codeAwareMode: 'provider_send', codebaseIds: ['app-codebase'], codebaseRegistry: capable,
         sourceDepthDecision: {requested: 'auto', effective: 'locate', origin: 'intent'}});
@@ -9906,6 +10675,70 @@ describe('createClaudeMcpServer', () => {
 });
 
 describe('recall_patterns', () => {
+  it('selects stored memory independently from a model-generated recall query and records both projections', async () => {
+    const pattern = {id: 'stable-pattern', keyInsights: ['Stable stored lesson'], sceneType: 'scrolling',
+      architectureType: 'Standard', matchCount: 1, traceFeatures: ['scene:scrolling']};
+    const identity = {category: 'patterns' as const, id: pattern.id, contentHash: patternMemoryContentHash(pattern)};
+    const contract = createEvaluationRoleInjectionContract({role: 'candidate', mode: 'selective',
+      selected: {patterns: [identity], skillNotes: [], cases: [], phaseHints: [], knowledgeDocs: []},
+      reservedTreatmentNamespace: [identity], expectedMaterializedRefs: [identity], expectedObservedRefs: [],
+      optionalObservedRefs: [{ref: identity, minimumGuarantee: 'sdk_handoff_observed'}], forbiddenObservedRefs: []});
+    await withEvaluationInjectionContext({contract}, async () => {
+      const {tools} = createTestServer();
+      for (const [score, keywords] of [[0.35, ['binder']], [0.91, ['renderthread']]] as const) {
+        jest.mocked(matchPatterns).mockReturnValueOnce([{...pattern, score}] as never);
+        expect((await callTool(tools, 'recall_patterns', {keywords})).positivePatterns).toHaveLength(1);
+      }
+      const receipt = sealEvaluationExposureReceipt();
+      expect(receipt.observed).toHaveLength(2);
+      expect(new Set(receipt.observed.map(item => item.contentHash))).toEqual(new Set([identity.contentHash]));
+      expect(new Set(receipt.observed.map(item => item.projectionHash)).size).toBe(2);
+      expect(() => assertEvaluationExposureMatchesContract({contract, receipt})).not.toThrow();
+    });
+  });
+
+  it('discards note exposure queued by an injection that fails before attaching its prefix', async () => {
+    const load = jest.spyOn(skillNotesInjector, 'loadSkillNotes').mockReturnValue([{id: 'failed-note'}] as never);
+    const note = {category: 'skillNotes' as const, id: 'failed-note', contentHash: 'a'.repeat(64)};
+    const contract = createEvaluationRoleInjectionContract({role: 'baseline', mode: 'on',
+      selected: {patterns: [], skillNotes: [], cases: [], phaseHints: [], knowledgeDocs: []},
+      reservedTreatmentNamespace: [], expectedMaterializedRefs: [], expectedObservedRefs: [], forbiddenObservedRefs: []});
+    try {
+      await withEvaluationInjectionContext({contract}, async () => {
+        const {tools} = createTestServer({skillNotesBudget: {tryConsume: () => {
+          registerEvaluationInjection({...note, placement: 'skill:scrolling_analysis'});
+          throw new Error('fixture injection failure');
+        }} as never});
+        const result = await callTool(tools, 'invoke_skill', {skillId: 'scrolling_analysis', params: {process_name: 'com.example'}});
+        expect(JSON.stringify(result)).not.toContain('failed-note');
+        expect(sealEvaluationExposureReceipt()).toMatchObject({observed: [], pendingDiscarded: 1});
+      });
+    } finally { load.mockRestore(); }
+  });
+
+  it.each(['on', 'off'] as const)('accounts for both recall tools under evaluation mode %s', async mode => {
+    const entry = {entryId: 'project-test', scope: 'project', tags: ['scrolling'], insight: 'PROJECT_MEMORY_CANARY',
+      confidence: 0.7, status: 'provisional', createdAt: 1};
+    const project = jest.spyOn(ProjectMemory.prototype, 'recallProjectMemory').mockReturnValue([{entry, score: 0.7}] as never);
+    jest.mocked(matchPatterns).mockReturnValueOnce([{id: 'pattern-test', keyInsights: ['PATTERN_MEMORY_CANARY'],
+      score: 0.8, matchCount: 1, sceneType: 'scrolling'}] as never);
+    const contract = createEvaluationRoleInjectionContract({role: 'baseline', mode,
+      selected: {patterns: [], skillNotes: [], cases: [], phaseHints: [], knowledgeDocs: []},
+      reservedTreatmentNamespace: [], expectedMaterializedRefs: [], expectedObservedRefs: [], forbiddenObservedRefs: []});
+    try {
+      await withEvaluationInjectionContext({contract}, async () => {
+        const {tools} = createTestServer();
+        const patterns = await callTool(tools, 'recall_patterns', {sceneType: 'scrolling'});
+        const projects = await callTool(tools, 'recall_project_memory', {tags: ['scrolling']});
+        expect(patterns.positivePatterns).toHaveLength(mode === 'on' ? 1 : 0);
+        expect(projects.hits).toHaveLength(mode === 'on' ? 1 : 0);
+        const receipt = sealEvaluationExposureReceipt();
+        expect(receipt.observed).toHaveLength(mode === 'on' ? 2 : 0);
+        if (mode === 'on') expect(receipt.observed.map(item => item.id).sort()).toEqual(['pattern-test', 'project_memory:project-test']);
+      });
+    } finally { project.mockRestore(); }
+  });
+
   it('returns admitted experience to a private run as to a public one, without learned misdiagnosis', async () => {
     const knowledgeScope = {tenantId: 'tenant-a', workspaceId: 'workspace-a', userId: 'user-a'};
     const admitted = {id: 'pat-admitted', traceFeatures: ['arch:Standard'], sceneType: 'scrolling',
@@ -9930,27 +10763,43 @@ describe('durable SQL learning admission', () => {
   const fixedSql = "SELECT custom_metric FROM my_widget_stats WHERE widget_name = 'hero_banner'";
   let logDir: string;
   let previousLogDir: string | undefined;
+  let previousDataDir: string | undefined;
 
   beforeEach(() => {
     previousLogDir = process.env.SMARTPERFETTO_BACKEND_LOG_DIR;
+    previousDataDir = process.env.SMARTPERFETTO_BACKEND_DATA_DIR;
     logDir = realFs.mkdtempSync(path.join(os.tmpdir(), 'sql-learning-'));
     process.env.SMARTPERFETTO_BACKEND_LOG_DIR = logDir;
+    process.env.SMARTPERFETTO_BACKEND_DATA_DIR = path.join(logDir, 'data');
   });
   afterEach(() => {
     if (previousLogDir === undefined) delete process.env.SMARTPERFETTO_BACKEND_LOG_DIR;
     else process.env.SMARTPERFETTO_BACKEND_LOG_DIR = previousLogDir;
+    if (previousDataDir === undefined) delete process.env.SMARTPERFETTO_BACKEND_DATA_DIR;
+    else process.env.SMARTPERFETTO_BACKEND_DATA_DIR = previousDataDir;
     realFs.rmSync(logDir, {recursive: true, force: true});
   });
 
-  const grant = () => resolveDurableLearningPermission(
-    withDurableLearningPermission({runId: 'run-public-sql'}, NO_PRIVATE_CONTEXT))!;
+  const grant = (scoped = true, runId = 'run-public-sql') => resolveDurableLearningPermission(
+    withDurableLearningPermission({runId, ...(scoped ? scope : {})}, NO_PRIVATE_CONTEXT))!;
   const pairsFile = () => path.join(logDir, 'sql_learning', scope.tenantId, scope.workspaceId, 'error_fix_pairs.json');
   const storedPairs = () => realFs.existsSync(pairsFile()) ? JSON.parse(realFs.readFileSync(pairsFile(), 'utf-8')) : [];
+  const writePairs = (rows: unknown[]) => {
+    realFs.mkdirSync(path.dirname(pairsFile()), {recursive: true});
+    realFs.writeFileSync(pairsFile(), JSON.stringify(rows));
+  };
+  const readPairs = (requireReadable = true) => {
+    jest.mocked(fs.readFileSync).mockImplementationOnce(realFs.readFileSync);
+    return loadLearnedSqlFixPairs(200, scope, {requireReadable});
+  };
+  const admittedPair = (sources: string[], overrides = {}) => ({errorSql, fixedSql,
+    errorMessage: 'no such column: custom_metric_ms', timestamp: Date.now() - 1000,
+    learningAdmission: admitLearnedEntry(grant(true, sources[0])), sourceRunIds: sources, ...overrides});
 
-  async function failThenFix(durableLearning?: DurableLearningPermission): Promise<void> {
+  async function failThenFix(durableLearning?: DurableLearningPermission, failedSql = errorSql): Promise<void> {
     const {tools, mockTpService} = createTestServer({knowledgeScope: scope, durableLearning});
     mockTpService.query.mockResolvedValueOnce({columns: [], rows: [], durationMs: 1, error: 'no such column: custom_metric_ms'});
-    expect((await callTool(tools, 'execute_sql', {sql: errorSql})).success).toBe(false);
+    expect((await callTool(tools, 'execute_sql', {sql: failedSql})).success).toBe(false);
     expect((await callTool(tools, 'execute_sql', {sql: fixedSql})).success).toBe(true);
   }
 
@@ -9981,7 +10830,7 @@ describe('durable SQL learning admission', () => {
 
     // A skill's own SQL error is kept for this turn's matching only. (Unscoped,
     // so the direct workspace skill registry is not consulted.)
-    const {tools, mockSkillExecutor} = createTestServer({durableLearning: grant()});
+    const {tools, mockSkillExecutor} = createTestServer({durableLearning: grant(false)});
     mockSkillExecutor.execute.mockResolvedValueOnce({skillId: 'scrolling_analysis', success: false,
       error: 'SQL error: no such table: missing', displayResults: [], diagnostics: [], executionTimeMs: 1} as never);
     await callTool(tools, 'invoke_skill', {skillId: 'scrolling_analysis', params: {process_name: 'com.example'}});
@@ -9989,11 +10838,97 @@ describe('durable SQL learning admission', () => {
     expect(realFs.existsSync(path.join(logDir, 'sql_learning', 'error_fix_pairs.json'))).toBe(false);
     expect(storedPairs()).toHaveLength(2);
   });
+
+  it('stops at the lineage cap without truncation or re-creating the same identity, and preserves source withdrawal', async () => {
+    const sources = Array.from({length: MAX_MEMORY_SOURCE_RUN_IDS - 1}, (_, index) => `source-${index}`);
+    writePairs([admittedPair(sources)]);
+    await failThenFix(grant(true, 'source-last'));
+    expect(storedPairs()[0].sourceRunIds).toEqual([...sources, 'source-last']);
+    const saturated = realFs.readFileSync(pairsFile(), 'utf8');
+    await failThenFix(grant(true, 'source-overflow'));
+    expect(realFs.readFileSync(pairsFile(), 'utf8')).toBe(saturated);
+    expect(readPairs()).toHaveLength(1);
+    await failThenFix(grant(true, 'source-last'));
+    expect(storedPairs()[0].sourceRunIds).toHaveLength(MAX_MEMORY_SOURCE_RUN_IDS);
+    withdrawMemory({kind: 'pattern', id: 'source-pattern', sourceRunIds: [sources[0]], actor: 'curator'}, scope);
+    expect(readPairs()).toEqual([]);
+  });
+
+  it('uses error SQL as part of identity even when the message and corrected SQL match', async () => {
+    await failThenFix(grant(true, 'source-first'));
+    const otherSql = errorSql.replace('SELECT custom_metric_ms', 'SELECT custom_metric_ms, widget_name');
+    await failThenFix(grant(true, 'source-second'), otherSql);
+    expect(storedPairs().map((row: {errorSql: string}) => row.errorSql)).toEqual([errorSql, otherSql]);
+    expect(readPairs()).toHaveLength(2);
+  });
+
+  it('quarantines malformed rows while healthy writes and reads continue, preserving the original lineage', async () => {
+    const tooMany = Array.from({length: MAX_MEMORY_SOURCE_RUN_IDS + 1}, (_, index) => `old-${index}`);
+    const corrupt = admittedPair(tooMany, {errorSql: 'SELECT old_bad_column'});
+    const malformed = [null, {learningAdmission: corrupt.learningAdmission, sourceRunIds: 'invalid'}, corrupt];
+    writePairs(malformed);
+    await failThenFix(grant());
+    expect(storedPairs().slice(0, malformed.length)).toEqual(malformed);
+    expect(readPairs().map(row => row.errorSql)).toEqual([errorSql]);
+    // The same quarantined identity must not be re-created with only the new run's source.
+    writePairs([admittedPair(tooMany)]);
+    const before = realFs.readFileSync(pairsFile(), 'utf8');
+    const diagnostic = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    await failThenFix(grant(true, 'fresh-run'));
+    expect(realFs.readFileSync(pairsFile(), 'utf8')).toBe(before);
+    expect(diagnostic).toHaveBeenCalledWith('[ClaudeMCP] SQL repair learning skipped: matching identity has quarantined lineage');
+    diagnostic.mockRestore();
+  });
+
+  it('bounds retention, evicts ordinary legacy rows first, and never discards quarantined admitted lineage', async () => {
+    const sources = Array.from({length: MAX_MEMORY_SOURCE_RUN_IDS + 1}, (_, index) => `old-${index}`);
+    const quarantined = admittedPair(sources, {errorSql: 'SELECT quarantined'});
+    const legacy = Array.from({length: 200}, (_, index) => ({errorSql: `SELECT legacy_${index}`, fixedSql,
+      errorMessage: 'legacy', timestamp: Date.now()}));
+    writePairs([quarantined, ...legacy]);
+    await failThenFix(grant());
+    expect(storedPairs()).toHaveLength(200);
+    expect(storedPairs()).toContainEqual(quarantined);
+    expect(readPairs().map(row => row.errorSql)).toEqual([errorSql]);
+    // A pre-existing store filled with unresolved admitted rows cannot grow on ordinary new writes.
+    writePairs(Array.from({length: 200}, (_, index) => ({...quarantined, errorSql: `SELECT quarantined_${index}`})));
+    const before = realFs.readFileSync(pairsFile(), 'utf8');
+    const diagnostic = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    await failThenFix(grant());
+    expect(realFs.readFileSync(pairsFile(), 'utf8')).toBe(before);
+    expect(readPairs()).toEqual([]);
+    expect(diagnostic).toHaveBeenCalledWith('[ClaudeMCP] SQL repair learning skipped: quarantined store capacity reached');
+    diagnostic.mockRestore();
+  });
+
+  it('preserves the original admission run as withdrawal lineage for older stamped rows', () => {
+    const {sourceRunIds: _sources, ...older} = admittedPair(['original-source']);
+    writePairs([older]);
+    expect(readPairs()[0].sourceRunIds).toEqual(['original-source']);
+    withdrawMemory({kind: 'pattern', id: 'old-source-pattern', sourceRunIds: ['original-source'], actor: 'curator'}, scope);
+    expect(readPairs()).toEqual([]);
+  });
+
+  it.each(['{bad JSON with private text', '{"not":"an array"}'])('refuses an unreadable store without overwriting its content', async body => {
+    realFs.mkdirSync(path.dirname(pairsFile()), {recursive: true});
+    realFs.writeFileSync(pairsFile(), body);
+    expect(() => readPairs()).toThrow(StoreUnreadableError);
+    expect(readPairs(false)).toEqual([]);
+    await failThenFix(grant());
+    expect(realFs.readFileSync(pairsFile(), 'utf8')).toBe(body);
+  });
+
+  it('does not hide an unreadable withdrawal authority as an empty SQL corpus', async () => {
+    await failThenFix(grant());
+    withdrawMemory({kind: 'pattern', id: 'unrelated', actor: 'curator'}, scope);
+    realFs.writeFileSync(memoryGovernancePath(process.env, scope), '{broken');
+    expect(() => readPairs()).toThrow('memory withdrawal journal');
+    expect(() => readPairs(false)).toThrow('memory withdrawal journal');
+  });
 });
 
 describe('loadLearnedSqlFixPairs', () => {
   it('reads only pairs a public run admitted', () => {
-    jest.mocked(fs.existsSync).mockImplementationOnce(() => true);
     jest.mocked(fs.readFileSync).mockImplementationOnce((() => JSON.stringify([
       {errorSql: 'LEGACY_CANARY', errorMessage: 'no such column', fixedSql: 'SELECT fixed', timestamp: Date.now()},
       {errorSql: 'SELECT admitted', errorMessage: 'no such column', fixedSql: 'SELECT fixed', timestamp: Date.now(),
@@ -10763,7 +11698,7 @@ describe('analyze_wait_chain', () => {
     // opening sentence: no selectors, no unavailable reasons, no routing.
     const {toolDefinitions} = createTestServer();
     const description = toolDefinitions.find(def => def.name === 'analyze_wait_chain')?.shared.description;
-    expect(description).toBe(requireToolDescription('prompt-analyze-wait-chain-tool-description'));
+    expect(description).toBe(requirePromptSegment('prompt-analyze-wait-chain-tool-description'));
     expect(description).toContain('attributableMs');
     expect(description).toContain('wait_open_at_trace_end');
   });

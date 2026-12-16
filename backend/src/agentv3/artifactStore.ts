@@ -12,9 +12,9 @@
  *
  * Supports 3 detail levels via fetch_artifact:
  * - summary: compact metadata + bounded column aggregates
- * - rows: paginated rows (offset/limit) with totalRows + hasMore metadata; each
- *   row carries its artifact-wide rowIndex (offset + position)
- * - full: complete original data structure
+ * - rows: paginated rows (offset/limit, bounded by MODEL_ROW_PAGE_MAX_BYTES) with totalRows,
+ *   hasMore and nextOffset metadata; each row carries its artifact-wide rowIndex
+ * - full: the original structure, row- and byte-capped (truncated: true when cut)
  */
 
 import type { TraceProcessorQueryProvenance } from '../services/traceProcessorConnectionModel';
@@ -24,13 +24,14 @@ import type {RuntimeToolInvocationEvent} from '../agentRuntime/runtimeToolObserv
 import {captureInvestigationToolObservation, recordCaptureToolCall,
   type InvestigationToolObservation} from '../services/evidence/investigationEvidenceLedger';
 import {currentRuntimeToolInvocation} from '../agentRuntime/runtimeToolInvocationContext';
+import {MODEL_ROW_PAGE_MAX_BYTES, serializedByteLength} from '../agentRuntime/runtimeLimits';
 import {resolveRuntimePerformanceRecorder, runtimePerformanceRunId} from '../agentRuntime/runtimePerformanceContext';
 import {currentRunManifestAttributionSink} from '../services/selfEvolution/runManifestLifecycle';
 import {createDataEnvelope} from '../types/dataContract';
 import {capturedEvidenceTable, freezeEvidenceValue, type CapturedEvidenceTable, type EvidenceTableWitness, INDEXED_ROW_SHAPE, indexEvidenceRows,
   MODEL_EVIDENCE_TRUNCATED_CELL_LIMIT, type ModelEvidenceProjectionStatus,
-  type ModelEvidenceProjectionUnavailableReason,
-  projectEvidenceColumnUnitsForModel} from '../services/evidence/evidenceCapture';
+  type ModelEvidenceProjectionUnavailableReason} from '../services/evidence/evidenceCapture';
+import {projectModelEvidenceMetadata, type ModelEvidenceMetadata} from '../services/evidence/modelEvidenceMetadata';
 import {createEvidenceReadView, MAX_EVIDENCE_READ_REFERENCES, type EvidenceReadView, type EvidenceReadViewOptions,
   type EvidenceReadRecord} from '../services/evidence/evidenceReadView';
 import { scopeMetadata, type IdentityResolutionV1, type EvidenceScopeMetadata, type EvidenceScopeProvenanceV1 } from '../types/identityContract';
@@ -79,6 +80,8 @@ export interface ArtifactSummary extends EvidenceScopeMetadata {
   rowCount: number;
   columns: string[];
   sampleRow?: any[];
+  /** Exact seconds for the same sample row, only from live issued ns units. */
+  sampleTimeSeconds?: Record<string, string>;
   diagnosticCount: number;
   planPhaseId?: string;
   planPhaseTitle?: string;
@@ -94,6 +97,7 @@ export interface ArtifactSummary extends EvidenceScopeMetadata {
   executionError?: string;
   modelProjection?: ModelEvidenceProjectionStatus;
   columnUnits?: Readonly<Record<string, string>>;
+  modelEvidence?: ModelEvidenceMetadata['modelEvidence'];
 }
 
 export interface ArtifactQueryReviewRef {
@@ -106,7 +110,7 @@ export interface ArtifactQueryReviewRef {
   >;
   observedExecution: Pick<
     QueryReviewV1['observedExecution'],
-    'executed' | 'durationMs' | 'rowCount' | 'truncated'
+    'executed' | 'executionContext' | 'durationMs' | 'rowCount' | 'truncated'
   >;
   counts: {
     reads: number;
@@ -225,6 +229,18 @@ function sanitizeModelProjection(value: ModelEvidenceProjectionStatus | undefine
       ? {truncatedCellsOmitted: truncatedCellCount - truncatedCells.length} : {})};
 }
 
+/** The leading rows whose serialized size fits `maxBytes`; at least one, so pagination always advances. */
+function rowsWithinByteBudget<T>(rows: readonly T[], maxBytes: number): T[] {
+  let bytes = 0;
+  let count = 0;
+  for (const row of rows) {
+    bytes += serializedByteLength(row) + 1;
+    if (count > 0 && bytes > maxBytes) break;
+    count++;
+  }
+  return rows.slice(0, count);
+}
+
 function queryReviewRefForArtifact(review: QueryReviewV1): ArtifactQueryReviewRef {
   const limitations = review.limitations
     .slice(0, 2)
@@ -240,6 +256,9 @@ function queryReviewRefForArtifact(review: QueryReviewV1): ArtifactQueryReviewRe
     },
     observedExecution: {
       executed: true,
+      ...(review.observedExecution.executionContext === undefined ? {} : {
+        executionContext: review.observedExecution.executionContext,
+      }),
       durationMs: review.observedExecution.durationMs,
       rowCount: review.observedExecution.rowCount,
       truncated: review.observedExecution.truncated,
@@ -268,6 +287,7 @@ export interface CompactArtifactSummary extends EvidenceScopeMetadata {
   rowCount: number;
   /** First row as {column: value} object — self-describing, no separate columns array needed. */
   preview?: Record<string, any>;
+  previewTimeSeconds?: Record<string, string>;
   /** Only present when diagnostics exist (> 0). */
   diagnosticCount?: number;
   /** Origin phase for explaining why this artifact/table exists. */
@@ -282,12 +302,35 @@ export interface CompactArtifactSummary extends EvidenceScopeMetadata {
   executionError?: string;
   modelProjection?: ModelEvidenceProjectionStatus;
   columnUnits?: Readonly<Record<string, string>>;
+  modelEvidence?: ModelEvidenceMetadata['modelEvidence'];
 }
 
 // Origin belongs to the issued execution witness, not the latest artifact registration.
 const captureOriginRuns = new WeakMap<EvidenceTableWitness, string | undefined>();
 
 export const EVIDENCE_RETENTION_CELLS_ENV = 'SMARTPERFETTO_EVIDENCE_RETENTION_CELLS';
+
+/** Display only: preserve raw cells, their clock basis, and unfinished dur=-1. */
+function timeSecondsForRow(columns: readonly string[], row: readonly unknown[],
+  units: Readonly<Record<string, string>> | undefined): Record<string, string> | undefined {
+  if (!units) return undefined;
+  const entries = columns.flatMap((column, index) => {
+    const value = row[index];
+    if (units[column] !== 'ns' || typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) return [];
+    const ns = BigInt(value);
+    const fraction = (ns % 1_000_000_000n).toString().padStart(9, '0').replace(/0+$/, '');
+    return [[column, `${ns / 1_000_000_000n}${fraction ? `.${fraction}` : ''}`]];
+  });
+  return entries.length ? Object.fromEntries(entries) : undefined;
+}
+
+function timeSecondsForRows(columns: readonly string[], rows: readonly (readonly unknown[])[],
+  units: Readonly<Record<string, string>> | undefined, offset = 0) {
+  return rows.flatMap((row, index) => {
+    const seconds = timeSecondsForRow(columns, row, units);
+    return seconds ? [{rowIndex: offset + index, seconds}] : [];
+  });
+}
 
 /**
  * Retained witnesses are bounded by cells — columns x rows — because a witness
@@ -332,6 +375,8 @@ function sameCapturedTable(left: CapturedEvidenceTable | undefined, right: Captu
 }
 
 export class ArtifactStore {
+  /** Multi-step Skills can emit many artifacts per call; keep a bounded long-run working set. */
+  static readonly DEFAULT_MAX_ARTIFACTS = 256;
   private artifacts: Map<string, StoredArtifact> = new Map();
   private readonly executionCaptures = new Map<string, EvidenceReadRecord>();
   private readonly investigationToolObservations = new Map<string, InvestigationToolObservation & {originRunId?: string}>();
@@ -344,7 +389,7 @@ export class ArtifactStore {
   private retainedEvidenceCells = 0;
   private readonly maxRetainedEvidenceCells: number;
 
-  constructor(maxArtifacts = 50) {
+  constructor(maxArtifacts = ArtifactStore.DEFAULT_MAX_ARTIFACTS) {
     this.maxArtifacts = maxArtifacts;
     this.maxRetainedEvidenceCells = resolveRetainedEvidenceCells();
   }
@@ -544,7 +589,8 @@ export class ArtifactStore {
     const data = artifact.data;
     const columns: string[] = data?.columns || [];
     const rows: any[][] = data?.rows || [];
-    const columnUnits = projectEvidenceColumnUnitsForModel(data, this.executionCaptures.get(id)?.witness);
+    const evidenceMetadata = projectModelEvidenceMetadata(data, this.executionCaptures.get(id)?.witness);
+    const sampleTimeSeconds = rows[0] && timeSecondsForRow(columns, rows[0], evidenceMetadata.columnUnits);
 
     return {
       id: artifact.id,
@@ -555,6 +601,7 @@ export class ArtifactStore {
       rowCount: rows.length,
       columns,
       sampleRow: rows.length > 0 ? rows[0] : undefined,
+      ...(sampleTimeSeconds ? {sampleTimeSeconds} : {}),
       diagnosticCount: Array.isArray(artifact.diagnostics) ? artifact.diagnostics.length : 0,
       planPhaseId: artifact.planPhaseId,
       planPhaseTitle: artifact.planPhaseTitle,
@@ -570,7 +617,7 @@ export class ArtifactStore {
       ...(artifact.executionMessage ? { executionMessage: artifact.executionMessage } : {}),
       ...(artifact.executionError ? { executionError: artifact.executionError } : {}),
       ...(artifact.modelProjection ? {modelProjection: artifact.modelProjection} : {}),
-      ...(columnUnits ? {columnUnits} : {}),
+      ...evidenceMetadata,
     };
   }
 
@@ -800,6 +847,7 @@ export class ArtifactStore {
       title: full.title,
       rowCount: full.rowCount,
       ...(preview ? { preview } : {}),
+      ...(full.sampleTimeSeconds ? {previewTimeSeconds: full.sampleTimeSeconds} : {}),
       ...(full.diagnosticCount > 0 ? { diagnosticCount: full.diagnosticCount } : {}),
       ...(full.planPhaseId ? { planPhaseId: full.planPhaseId } : {}),
       ...(full.planPhaseTitle ? { planPhaseTitle: full.planPhaseTitle } : {}),
@@ -812,6 +860,7 @@ export class ArtifactStore {
       ...(artifact?.executionError ? { executionError: artifact.executionError } : {}),
       ...(artifact?.modelProjection ? {modelProjection: artifact.modelProjection} : {}),
       ...(full.columnUnits ? {columnUnits: full.columnUnits} : {}),
+      modelEvidence: full.modelEvidence,
     };
   }
 
@@ -828,22 +877,29 @@ export class ArtifactStore {
       case 'summary':
         return this.generateDetailedSummary(id);
       case 'rows': {
-        const columnUnits = projectEvidenceColumnUnitsForModel(artifact.data, this.executionCaptures.get(id)?.witness);
+        const evidenceMetadata = projectModelEvidenceMetadata(artifact.data, this.executionCaptures.get(id)?.witness);
         const allRows: any[][] = artifact.data?.rows || [];
         const totalRows = allRows.length;
         const effectiveOffset = offset ?? 0;
         const effectiveLimit = limit ?? ArtifactStore.DEFAULT_PAGE_SIZE;
-        const pagedRows = allRows.slice(effectiveOffset, effectiveOffset + effectiveLimit);
-        const hasMore = effectiveOffset + effectiveLimit < totalRows;
+        const pagedRows = rowsWithinByteBudget(allRows.slice(effectiveOffset, effectiveOffset + effectiveLimit),
+          MODEL_ROW_PAGE_MAX_BYTES);
+        const nextOffset = effectiveOffset + pagedRows.length;
+        const hasMore = nextOffset < totalRows;
+        const rowTimeSeconds = timeSecondsForRows(artifact.data?.columns || [], pagedRows,
+          evidenceMetadata.columnUnits, effectiveOffset);
         return {
           id: artifact.id,
           columns: artifact.data?.columns || [],
           rowShape: INDEXED_ROW_SHAPE,
           rows: indexEvidenceRows(pagedRows, effectiveOffset),
+          ...(rowTimeSeconds.length ? {rowTimeSeconds} : {}),
           totalRows,
           offset: effectiveOffset,
           limit: effectiveLimit,
+          returnedRows: pagedRows.length,
           hasMore,
+          ...(hasMore ? {nextOffset} : {}),
           diagnostics: artifact.diagnostics,
           planPhaseId: artifact.planPhaseId,
           planPhaseTitle: artifact.planPhaseTitle,
@@ -860,18 +916,20 @@ export class ArtifactStore {
           executionMessage: artifact.executionMessage,
           executionError: artifact.executionError,
           modelProjection: artifact.modelProjection,
-          ...(columnUnits ? {columnUnits} : {}),
+          ...evidenceMetadata,
           ...(artifact.queryReview ? {queryReview: queryReviewRefForArtifact(artifact.queryReview)} : {}),
         };
       }
       case 'full': {
-        const columnUnits = projectEvidenceColumnUnitsForModel(artifact.data, this.executionCaptures.get(id)?.witness);
+        const evidenceMetadata = projectModelEvidenceMetadata(artifact.data, this.executionCaptures.get(id)?.witness);
         // Cap rows at MAX_FULL_ROWS to prevent context window overflow.
         // Larger datasets should use detail="rows" with pagination.
         const fullRows: any[][] = artifact.data?.rows || [];
-        const truncatedFull = fullRows.length > ArtifactStore.MAX_FULL_ROWS;
+        const returnedRows = rowsWithinByteBudget(fullRows.slice(0, ArtifactStore.MAX_FULL_ROWS), MODEL_ROW_PAGE_MAX_BYTES);
+        const truncatedFull = returnedRows.length < fullRows.length;
+        const rowTimeSeconds = timeSecondsForRows(artifact.data?.columns || [], returnedRows, evidenceMetadata.columnUnits);
         const cappedData = truncatedFull
-          ? { ...artifact.data, rows: fullRows.slice(0, ArtifactStore.MAX_FULL_ROWS) }
+          ? { ...artifact.data, rows: returnedRows }
           : artifact.data;
         return {
           id: artifact.id,
@@ -880,6 +938,7 @@ export class ArtifactStore {
           layer: artifact.layer,
           title: artifact.title,
           data: cappedData,
+          ...(rowTimeSeconds.length ? {rowTimeSeconds} : {}),
           diagnostics: artifact.diagnostics,
           planPhaseId: artifact.planPhaseId,
           planPhaseTitle: artifact.planPhaseTitle,
@@ -897,8 +956,9 @@ export class ArtifactStore {
           executionMessage: artifact.executionMessage,
           executionError: artifact.executionError,
           modelProjection: artifact.modelProjection,
-          ...(columnUnits ? {columnUnits} : {}),
-          ...(truncatedFull ? { truncated: true, totalRows: fullRows.length, hint: 'Use detail="rows" with offset/limit for complete data' } : {}),
+          ...evidenceMetadata,
+          ...(truncatedFull ? { truncated: true, totalRows: fullRows.length, returnedRows: returnedRows.length,
+            hint: 'Use detail="rows" with offset/limit and follow nextOffset for complete data' } : {}),
         };
       }
       default:
@@ -940,7 +1000,8 @@ export class ArtifactStore {
   static fromSnapshot(artifacts: StoredArtifact[]): ArtifactStore {
     const store = new ArtifactStore();
     for (const art of artifacts) {
-      const { appliedProcessScope: _legacyScope, evidenceRole: _legacyRole, ...stored } = art;
+      const {appliedProcessScope: _legacyScope, evidenceRole: _legacyRole, modelEvidence: _untrustedFeedback, ...stored} =
+        art as StoredArtifact & {modelEvidence?: unknown};
       store.artifacts.set(art.id, { ...stored, ...scopeMetadata(art.scopeProvenance),
         modelProjection: sanitizeModelProjection(art.modelProjection) });
       const num = parseInt(art.id.replace('art-', ''), 10) || 0;

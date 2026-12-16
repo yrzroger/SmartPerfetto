@@ -11,7 +11,7 @@ import type { CodeAwareMode } from '../services/codebase/codeAwareFeature';
 import {KNOWLEDGE_TOOL_NAMES} from '../services/knowledge/knowledgeTools';
 import type {SourceAuthorizationPromptData} from '../services/codebase/selectedCodebaseCapabilities';
 import type {CapabilityManifestResolutionV1, CapabilityUnprobedReasonCode} from '../types/capabilityManifest';
-import type {AnalysisRecoveryKind, AnalysisMissingReportSection} from '../types/analysisDelivery';
+import type {AnalysisRecoveryKind} from '../types/analysisDelivery';
 import type {AnalysisTurnIntent} from '../agentRuntime/analysisTurnIntent';
 import type {RuntimeTurnPolicy} from '../agentRuntime/runtimeTurnPolicy';
 import type {ReadonlyStrategyRegistrySnapshot} from '../services/selfEvolution/effectiveRuntimeRegistryContext';
@@ -108,6 +108,13 @@ export interface ClaudeAnalysisContext {
   /** Product-run scene entry evidence for this turn (`buildSceneEvidencePromptData`). */
   sceneEvidence?: import('../agentRuntime/sceneEntryEvidence').SceneEvidencePromptData;
   /**
+   * Per-requirement producer-ledger status before the first request, keyed by
+   * requirement id. Only a runtime that read the ledger sets it; when absent
+   * the investigation requirements render without status.
+   */
+  investigationAcquisition?: ReadonlyMap<string,
+    import('../agentRuntime/investigation/investigationReceipt').InvestigationRequirementStatus>;
+  /**
    * The preflight the run actually performed. A runtime may narrow what the
    * intent alone implies — a conversation turn with no attached trace gathers
    * no trace facts — and the prompt must describe that run, not a policy
@@ -132,7 +139,7 @@ export interface ClaudeAnalysisContext {
   /** Names of available sub-agents (when sub-agent mode is enabled) */
   availableAgents?: string[];
   /** Past SQL error-fix pairs for in-context learning */
-  sqlErrorFixPairs?: Array<{ errorSql: string; errorMessage: string; fixedSql: string }>;
+  sqlErrorFixPairs?: Array<{ errorSql: string; errorMessage: string; fixedSql: string; sourceRunIds?: readonly string[]; memoryAuthority?: import('../services/memory/memoryGovernance').MemoryAuthority }>;
   /** Cross-session analysis pattern context (P2-2: Long-term memory) */
   patternContext?: string;
   /** Cross-session negative pattern context (P1: 负面记忆) */
@@ -309,6 +316,8 @@ export interface TraceCompleteness {
 // Keep both in sync when modifying.
 // =============================================================================
 
+export const AREA_SELECTION_TRACK_LIMITS = {count: 256, uriLength: 512, kindLength: 128} as const;
+
 /** Area selection — user marked a time or track range in Perfetto, or the UI used the current viewport as a range scope. */
 export interface AreaSelectionContext {
   kind: 'area';
@@ -316,11 +325,12 @@ export interface AreaSelectionContext {
   startNs: number;
   endNs: number;
   durationNs?: number;
+  /** Bounded identity hints. trackCount is the full selection, including unresolved tracks. */
   tracks?: SelectionTrackInfo[];
   trackCount?: number;
 }
 
-/** Single slice selection — user clicked a slice in the timeline. */
+/** A selected track event; only an explicit nativeTable hint identifies the requested table. */
 export interface TrackEventSelectionContext {
   kind: 'track_event';
   source?: 'track_event_selection';
@@ -328,10 +338,19 @@ export interface TrackEventSelectionContext {
   eventId: number;
   ts: number;
   dur?: number;
+  /** Locator hint only. The backend must re-read and verify the native row in the current trace. */
+  nativeTable?: 'slice';
 }
 
-/** Discriminated union: either an area or a single-slice selection from Perfetto UI. */
+/** Discriminated union: an area or a track event selected in Perfetto UI. */
 export type SelectionContext = AreaSelectionContext | TrackEventSelectionContext;
+
+/** Keep omitted identities explicit in model data without changing the selected time range. */
+export function selectionContextForPrompt(selection: SelectionContext | undefined) {
+  if (selection?.kind !== 'area' || selection.trackCount === undefined) return selection;
+  const omittedTrackCount = selection.trackCount - (selection.tracks?.length ?? 0);
+  return omittedTrackCount > 0 ? {...selection, omittedTrackCount} : selection;
+}
 
 /** Stable Perfetto track identity supplied by the UI. */
 export interface SelectionTrackInfo {
@@ -621,6 +640,12 @@ export interface AnalysisPatternEntry {
   lastFeedbackAt?: number;
   /** Provenance fields tying this entry to the originating run. */
   provenance?: PatternProvenance;
+  /** Independent source runs retained across merges; retrieval never adds support. */
+  sourceRunIds?: string[];
+  provenanceHistory?: PatternProvenance[];
+  /** Lifecycle confirmation is not evidence validation. */
+  supportLevel?: 'unverified';
+  revision?: number;
   /** Proof that a public run wrote it; an entry without one is never read or merged into. */
   learningAdmission?: LearningAdmission;
   /**
@@ -657,6 +682,12 @@ export interface NegativePatternEntry {
   lastFeedbackAt?: number;
   /** Provenance fields tying this entry to the originating run. */
   provenance?: PatternProvenance;
+  /** Independent source runs retained across merges; retrieval never adds support. */
+  sourceRunIds?: string[];
+  provenanceHistory?: PatternProvenance[];
+  /** Lifecycle confirmation is not evidence validation. */
+  supportLevel?: 'unverified';
+  revision?: number;
   /** See AnalysisPatternEntry.learningAdmission. */
   learningAdmission?: LearningAdmission;
   /** Bucket key for quota-fair eviction (negative form: scene::arch::failureModeHash). */
@@ -739,5 +770,4 @@ export interface VerificationIssue {
   severity: 'warning' | 'error' | 'info';
   message: string;
   recoveryKind?: AnalysisRecoveryKind;
-  missingSections?: AnalysisMissingReportSection[];
 }

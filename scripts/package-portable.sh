@@ -149,8 +149,6 @@ target_field() {
     windows-x64:asset_ext) echo "zip" ;;
     windows-x64:launcher_name) echo "SmartPerfetto.exe" ;;
     windows-x64:claude_pkg) echo "@anthropic-ai/claude-agent-sdk-win32-x64/claude.exe" ;;
-    windows-x64:opencode_pkg) echo "opencode-windows-x64-baseline" ;;
-    windows-x64:opencode_bin) echo "bin/opencode.exe" ;;
     windows-x64:binary_kind) echo "pe" ;;
     windows-x64:prebuild_dir) echo "win32-x64" ;;
 
@@ -169,8 +167,6 @@ target_field() {
     macos-arm64:asset_ext) echo "zip" ;;
     macos-arm64:launcher_name) echo "SmartPerfetto" ;;
     macos-arm64:claude_pkg) echo "@anthropic-ai/claude-agent-sdk-darwin-arm64/claude" ;;
-    macos-arm64:opencode_pkg) echo "opencode-darwin-arm64" ;;
-    macos-arm64:opencode_bin) echo "bin/opencode" ;;
     macos-arm64:binary_kind) echo "macho" ;;
     macos-arm64:prebuild_dir) echo "darwin-arm64" ;;
 
@@ -189,8 +185,6 @@ target_field() {
     linux-x64:asset_ext) echo "tar.gz" ;;
     linux-x64:launcher_name) echo "SmartPerfetto" ;;
     linux-x64:claude_pkg) echo "@anthropic-ai/claude-agent-sdk-linux-x64/claude" ;;
-    linux-x64:opencode_pkg) echo "opencode-linux-x64-baseline" ;;
-    linux-x64:opencode_bin) echo "bin/opencode" ;;
     linux-x64:binary_kind) echo "elf" ;;
     linux-x64:prebuild_dir) echo "linux-x64" ;;
     *)
@@ -361,14 +355,11 @@ install_target_dependencies() {
   local backend_dir="$2"
   local node_runtime_version="$3"
   local npm_os npm_cpu binary_kind claude_rel claude_bin claude_pkg_name better_sqlite3_node
-  local opencode_pkg_name opencode_pkg_bin opencode_source opencode_dest
   npm_os="$(target_field "$target" npm_os)"
   npm_cpu="$(target_field "$target" npm_cpu)"
   binary_kind="$(target_field "$target" binary_kind)"
   claude_rel="$(target_field "$target" claude_pkg)"
   claude_pkg_name="$(node -e "const rel=process.argv[1]; console.log(rel.startsWith('@') ? rel.split('/').slice(0, 2).join('/') : rel.split('/')[0]);" "$claude_rel")"
-  opencode_pkg_name="$(target_field "$target" opencode_pkg)"
-  opencode_pkg_bin="$(target_field "$target" opencode_bin)"
 
   echo "Installing $target production dependencies..."
   (
@@ -429,39 +420,6 @@ install_target_dependencies() {
   assert_binary_kind "$claude_bin" "Claude Agent SDK native binary" "$binary_kind"
   if [ "$(target_field "$target" os_name)" != "windows" ]; then
     chmod +x "$claude_bin"
-  fi
-
-  # npm ci uses --ignore-scripts for cross-target safety, so opencode-ai's
-  # postinstall cannot replace its error stub. Copy the target-native optional
-  # package explicitly; x64 uses the baseline build for wider CPU support.
-  opencode_source="$backend_dir/node_modules/$opencode_pkg_name/$opencode_pkg_bin"
-  if [ ! -f "$opencode_source" ]; then
-    echo "Installing $target OpenCode native package explicitly..."
-    (
-      cd "$backend_dir"
-      local opencode_version pack_dir pack_json pack_file pkg_dest
-      opencode_version="$(node -e "console.log(require('./node_modules/opencode-ai/package.json').version)")"
-      pack_dir="$(mktemp -d)"
-      pack_json="$pack_dir/pack.json"
-      npm pack "$opencode_pkg_name@$opencode_version" --json --pack-destination "$pack_dir" > "$pack_json"
-      pack_file="$(node -e "const path=require('path'); const items=require(process.argv[1]); console.log(path.join(process.argv[2], items[0].filename));" "$pack_json" "$pack_dir")"
-      pkg_dest="node_modules/$opencode_pkg_name"
-      rm -rf "$pkg_dest"
-      mkdir -p "$pkg_dest"
-      tar -xzf "$pack_file" -C "$pkg_dest" --strip-components=1
-      rm -rf "$pack_dir"
-    )
-  fi
-  if [ ! -f "$opencode_source" ]; then
-    echo "ERROR: OpenCode native binary was not installed for $target: $opencode_source" >&2
-    exit 1
-  fi
-  opencode_dest="$backend_dir/node_modules/opencode-ai/bin/opencode.exe"
-  mkdir -p "$(dirname "$opencode_dest")"
-  cp "$opencode_source" "$opencode_dest"
-  assert_binary_kind "$opencode_dest" "OpenCode native binary" "$binary_kind"
-  if [ "$(target_field "$target" os_name)" != "windows" ]; then
-    chmod +x "$opencode_dest"
   fi
 
   # Some dependencies publish every platform prebuild inside one npm package.
@@ -671,8 +629,8 @@ Run:
   3. Double-click SmartPerfetto.exe and keep the launcher window open.
   4. Use the exact Open: URL printed there; the port can change when 10000 is
      already in use.
-  5. In AI Assistant Settings > Providers, create a provider, save it, test it,
-     and activate it before starting AI analysis.
+  5. Before loading a trace, open Settings > Providers in the home page sidebar.
+     Add, save, test, and activate a provider.
   6. Press Ctrl+C in the launcher window to stop SmartPerfetto cleanly.
 
 User data and logs:
@@ -733,7 +691,8 @@ Unknown Publisher 或 SmartScreen 提示。不要关闭 Microsoft Defender。
   2. 解压到普通本地目录，例如 C:\\Apps\\SmartPerfetto\\v${version}。
   3. 双击 SmartPerfetto.exe，并保持启动器窗口打开。
   4. 使用窗口中实际打印的 Open: 地址；10000 被占用时端口会自动变化。
-  5. 打开 AI Assistant 设置 > Providers，新建 Provider，保存、测试并激活。
+  5. 在首页左侧打开 Settings > 模型提供商，添加、保存、测试并激活 Provider。
+     完成后再加载 Trace。
   6. 使用完毕后在启动器窗口按 Ctrl+C 正常停止。
 
 用户数据与日志：
@@ -780,6 +739,8 @@ Run:
   1. Extract the zip.
   2. Double-click SmartPerfetto.app.
   3. Open http://127.0.0.1:10000 if the browser does not open automatically.
+  4. Before loading a trace, open Settings > Providers in the home page sidebar.
+     Add, save, test, and activate a provider.
 
 $gatekeeper_guidance
 
@@ -805,6 +766,8 @@ Run:
   1. Extract the tar.gz.
   2. Run ./SmartPerfetto.
   3. Open http://127.0.0.1:10000 if the browser does not open automatically.
+  4. Before loading a trace, open Settings > Providers in the home page sidebar.
+     Add, save, test, and activate a provider.
 
 User data:
   \${XDG_DATA_HOME:-~/.local/share}/smartperfetto

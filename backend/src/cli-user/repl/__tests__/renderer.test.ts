@@ -5,6 +5,86 @@
 import { createRenderer, parseOutputFormat, parseTextJsonFormat } from '../renderer';
 
 describe('CLI renderer', () => {
+  const tableConclusion = '| App | Startup |\n| --- | --- |\n| demo | 257.6 ms |';
+  const completion = {sessionId: 's', sessionDir: '/tmp/s', reportPath: '/tmp/s/report.html'};
+
+  test('shows the output-limit batch notice in default text mode', () => {
+    const log = jest.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      createRenderer({verbose: false, format: 'text', useColor: false}).onEvent({
+        type: 'progress', timestamp: 1,
+        content: {phase: 'tool_output_limit', message: '本响应 448 个工具调用未执行（触及输出 token 上限）。'},
+      });
+      expect(log).toHaveBeenCalledTimes(1);
+      expect(log).toHaveBeenCalledWith(expect.stringContaining('本响应 448 个工具调用未执行'));
+    } finally { log.mockRestore(); }
+  });
+
+  test.each([{}, {analysisEvidence: {evidence: null, unavailableReason: 'analysis_evidence_projection_invalid'}}])(
+    'prints the complete table-only body when optional report sections are missing: %j', meta => {
+      const warning = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const output = captureStdout(() => {
+          const renderer = createRenderer({verbose: false, useColor: false});
+          renderer.printConclusion(tableConclusion, meta as any);
+          renderer.printCompletion({...completion, conclusionMd: tableConclusion});
+        });
+        expect(output).toContain(tableConclusion);
+        expect(output.split(tableConclusion)).toHaveLength(2);
+        expect(warning).not.toHaveBeenCalled();
+      } finally {warning.mockRestore();}
+    },
+  );
+
+  test.each([undefined, '', '| App | Startup |'])('restores the persisted body after missing/partial text delivery: %j', printed => {
+    const warning = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const output = captureStdout(() => {
+        const renderer = createRenderer({verbose: false, useColor: false});
+        if (printed !== undefined) renderer.printConclusion(printed, {});
+        renderer.printCompletion({...completion, conclusionMd: tableConclusion});
+      });
+      expect(output).toContain(tableConclusion);
+      expect(output.indexOf(tableConclusion)).toBeLessThan(output.indexOf('✓ session'));
+      expect(warning).toHaveBeenCalledWith(expect.stringMatching(/conclusion\.md/));
+    } finally {warning.mockRestore();}
+  });
+
+  test('checks each REPL turn independently even when successive conclusions are identical', () => {
+    const warning = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const output = captureStdout(() => {
+        const renderer = createRenderer({verbose: false, useColor: false});
+        renderer.printConclusion(tableConclusion, {});
+        renderer.printCompletion({...completion, conclusionMd: tableConclusion});
+        renderer.printCompletion({...completion, conclusionMd: tableConclusion});
+      });
+      expect(output.split(tableConclusion)).toHaveLength(3);
+      expect(warning).toHaveBeenCalledTimes(1);
+    } finally {warning.mockRestore();}
+  });
+
+  test('prints the projected tool failure reason in default text mode without raw payloads', () => {
+    const reason = 'invoke_skill failed: Process identity could not be verified: status=unresolved, confidence=0';
+    const output = captureStdout(() => {
+      createRenderer({verbose: false, useColor: false, format: 'text'}).onEvent({
+        type: 'agent_response', timestamp: 1,
+        content: {isError: true, resultNarration: reason, result: 'PRIVATE_RAW_PAYLOAD'},
+      });
+    });
+    expect(output).toContain(reason);
+    expect(output).not.toContain('PRIVATE_RAW_PAYLOAD');
+  });
+
+  test('retains the explicitly requested verbose result preview after a failure summary', () => {
+    const output = captureStdout(() => {
+      createRenderer({verbose: true, useColor: false, format: 'text'}).onEvent({type: 'agent_response', timestamp: 1,
+        content: {isError: true, taskId: 'failed-call', resultNarration: 'tool failed', result: 'verbose result preview'}});
+    });
+    expect(output).toContain('tool failed');
+    expect(output).toContain('verbose result preview');
+  });
+
   test.each(['json', 'ndjson'] as const)('preserves scene report references in %s completion', format => {
     const sceneReport = {schemaVersion: 'scene_report_ref@1' as const, reportId: 'scene-v3-cli', sessionId: 'session',
       traceId: 'trace', runId: 'run', revision: 2, expiresAt: Date.now() + 60_000, manifestSha256: 'a'.repeat(64)};
@@ -27,38 +107,19 @@ describe('CLI renderer', () => {
     expect(output).toMatch(/部分结果|partial result/);
     expect(output).toContain('/api/agent/v1/scene-reconstruct/report/scene-v3-cli');
   });
-  test('text prints the provisional answer at once and the verdict later without repeating the body', () => {
+  test('text prints a finalized answer once with the success marker and no verification notice', () => {
     const output = captureStdout(() => {
       const renderer = createRenderer({verbose: false, useColor: false, format: 'text'});
-      renderer.printProvisionalConclusion?.('Answer body line.');
-      renderer.printConclusion('Answer body line.', {claimVerification: {status: 'partial', totalClaimCount: 1,
-        verifiedClaimCount: 0, notCheckedReason: 'cancelled_by_user'}});
+      renderer.printConclusion('Answer body line.', {
+        investigationAssurance: {investigation: 'not_applicable', investigationEvidence: 'not_applicable'}});
       renderer.printCompletion({sessionId: 's', sessionDir: '/tmp/s', reportPath: '/tmp/s/report.html',
-        deliveryVerdict: 'unverified'});
+        deliveryVerdict: 'completed'});
     });
     expect(output.split('Answer body line.')).toHaveLength(2);
-    expect(output.indexOf('Answer body line.')).toBeLessThan(output.indexOf('已按用户要求停止语义复核'));
-    expect(output).toMatch(/正在核验|verification in progress/);
-    expect(output).toContain('~ session');
-  });
-
-  test('text reprints a body that changed after the provisional answer', () => {
-    const output = captureStdout(() => {
-      const renderer = createRenderer({verbose: false, useColor: false, format: 'text'});
-      renderer.printProvisionalConclusion?.('Answer body.');
-      renderer.printConclusion('Answer body.\n\nQuality notice.', {});
-    });
-    expect(output).toContain('Quality notice.');
-  });
-
-  test.each(['json', 'ndjson'] as const)('%s output never carries the provisional answer', format => {
-    const output = captureStdout(() => {
-      const renderer = createRenderer({verbose: false, useColor: false, format});
-      renderer.printProvisionalConclusion?.('provisional body');
-      renderer.printConclusion('final body', {});
-      renderer.printCompletion({sessionId: 's', sessionDir: '/tmp/s', reportPath: '/tmp/s/report.html'});
-    });
-    expect(output).not.toContain('provisional body');
+    expect(output).toContain('✓ session');
+    expect(output).not.toContain('~ session');
+    expect(output).not.toMatch(/不能视为已核验结论|do not treat it as verified/);
+    expect(output).not.toMatch(/系统调查覆盖|System investigation coverage/);
   });
 
   test('renders one JSON object after completion', () => {

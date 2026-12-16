@@ -8,8 +8,104 @@ import { createOpenAIToolsFromMcpDefinitions } from '../openAiToolAdapter';
 import { createTraceProcessorQueryCancelledError } from '../../services/traceProcessorCancellation';
 import {createRuntimeToolResult, readRuntimeToolResultFacts} from '../../agentRuntime/runtimeToolResult';
 import {McpToolRegistry} from '../../agentv3/mcpToolRegistry';
+import {Agent, OpenAIProvider, Runner, RunContext, setTracingDisabled, tool} from '@openai/agents';
+import OpenAI from 'openai';
+import {
+  createJsonSchemaFromZodRawShape,
+  preserveRuntimeLiteralStrings,
+  sharedToolSpecFromRuntimeToolDefinition,
+  type RuntimeToolDefinition,
+} from '../../agentRuntime/runtimeToolSpec';
+import {chatCompletionResponse} from '../../../tests/helpers/openAiRuntimeFixture';
+import {SQL_EXECUTION_CONTEXTS} from '../../types/queryReviewContract';
 
 describe('createOpenAIToolsFromMcpDefinitions', () => {
+  it.each([null, ...SQL_EXECUTION_CONTEXTS])('preserves optional SQL context %s through the installed SDK', async executionContext => {
+    const sql = ' \nSELECT dur FROM slice WHERE id = 1; -- literal\n';
+    const handler = jest.fn(async (_args: Record<string, unknown>) => createRuntimeToolResult({success: true}));
+    const registry = new McpToolRegistry();
+    registry.registerShared({name: 'execute_sql', exposure: 'public', evidenceEffect: 'acquire', description: 'SQL',
+      inputSchema: {sql: z.string(), executionContext: z.enum(SQL_EXECUTION_CONTEXTS).optional()}, handler});
+    const [adapted] = createOpenAIToolsFromMcpDefinitions(registry.list());
+    const fetchImpl = jest.fn<typeof fetch>()
+      .mockResolvedValueOnce(chatCompletionResponse('sql-call', {role: 'assistant', content: '', tool_calls: [{
+        id: 'call_sql', type: 'function', function: {name: adapted.name,
+          arguments: JSON.stringify({sql, executionContext, planPhaseId: null})},
+      }]}, 'tool_calls'))
+      .mockResolvedValueOnce(chatCompletionResponse('sql-done', {role: 'assistant', content: 'Done'}, 'stop'));
+    setTracingDisabled(true);
+    const provider = new OpenAIProvider({openAIClient: new OpenAI({apiKey: 'fixture-only',
+      baseURL: 'https://fixture.invalid/v1', fetch: fetchImpl}), useResponses: false});
+    try {
+      const runner = new Runner({modelProvider: provider, tracingDisabled: true});
+      const stream = await runner.run(new Agent({name: 'fixture', model: 'fixture-model', tools: [adapted]}),
+        'Read once', {maxTurns: 3, stream: true});
+      for await (const _event of stream) { /* Native SDK flow; fake provider only. */ }
+      await stream.completed;
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+      expect(handler).toHaveBeenCalledTimes(1);
+      expect(handler.mock.calls[0][0]).toEqual({sql, ...(executionContext === null ? {} : {executionContext})});
+      for (const [, init] of fetchImpl.mock.calls) {
+        const field = JSON.parse(String(init!.body)).tools[0].function.parameters.properties.executionContext;
+        expect(field).not.toHaveProperty('default');
+        expect(JSON.stringify(field)).toContain('working');
+        expect(JSON.stringify(field)).toContain('original_trace');
+        expect(JSON.stringify(field)).toContain('null');
+      }
+    } finally {await provider.close();}
+  });
+
+  it('does not expose raw errors from a role-tagged tool', async () => {
+    const handler = jest.fn(async () => {throw new Error('PRIVATE_TYPED_ARGUMENT_CANARY');});
+    const registry = new McpToolRegistry();
+    registry.registerShared({name: 'registered_final_fixture', role: 'final_candidate_submission', exposure: 'internal',
+      evidenceEffect: 'none', description: 'Fixture final role', inputSchema: {documentJson: preserveRuntimeLiteralStrings(z.string())}, handler});
+    const [installed] = createOpenAIToolsFromMcpDefinitions(registry.list());
+    if (installed.type !== 'function') throw new Error('Expected installed function tool');
+    const call = {type: 'function_call' as const, name: installed.name, callId: 'untrusted-call',
+      arguments: JSON.stringify({documentJson: 'PRIVATE_TYPED_ARGUMENT_CANARY'})};
+    const output = await installed.invoke(new RunContext({}), call.arguments, {toolCall: call});
+    expect(String(output)).toContain('submission_rejected');
+    expect(String(output)).not.toContain('PRIVATE_TYPED_ARGUMENT_CANARY');
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends de-duplicated strict annotations on two actual SDK dispatches with unchanged argument parsing', async () => {
+    const inputSchema = {text: z.string(), filter: z.string().optional().describe('Filter annotation retained once.')};
+    const handler = jest.fn(async (_args: Record<string, unknown>) => ({content: [{type: 'text' as const, text: 'read result'}]}));
+    const registry = new McpToolRegistry();
+    registry.registerShared({name: 'read_fixture', description: 'Read fixture', inputSchema, exposure: 'public', handler});
+    const registeredShape = registry.list()[0].shared.inputSchema;
+    const original = createJsonSchemaFromZodRawShape(registeredShape);
+    const before = JSON.stringify(original);
+    const baseline = tool({name: 'read_fixture', description: 'Read fixture', parameters: original as any,
+      strict: true, execute: async () => 'read result'});
+    const [adapted] = createOpenAIToolsFromMcpDefinitions(registry.list());
+    const fetchImpl = jest.fn<typeof fetch>()
+      .mockResolvedValueOnce(chatCompletionResponse('first', {role: 'assistant', tool_calls: [{index: 0, id: 'call-1', type: 'function',
+        function: {name: 'read_fixture', arguments: JSON.stringify({text: 'yes', filter: null, planPhaseId: null})}}]}, 'tool_calls'))
+      .mockResolvedValueOnce(chatCompletionResponse('second', {role: 'assistant', content: 'Done'}, 'stop'));
+    setTracingDisabled(true);
+    const provider = new OpenAIProvider({openAIClient: new OpenAI({apiKey: 'fixture-only', baseURL: 'https://fixture.invalid/v1', fetch: fetchImpl}), useResponses: false});
+    try {
+      const runner = new Runner({modelProvider: provider, tracingDisabled: true});
+      const stream = await runner.run(new Agent({name: 'fixture', model: 'fixture-model', tools: [adapted]}), 'Read once', {maxTurns: 3, stream: true});
+      for await (const _event of stream) { /* Consume the native SDK stream normally. */ }
+      await stream.completed;
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+      for (const [, init] of fetchImpl.mock.calls) {
+        const schema = JSON.parse(String(init!.body)).tools[0].function.parameters;
+        expect(schema.properties.filter).toEqual({description: 'Filter annotation retained once.', anyOf: [{type: 'string'}, {type: 'null'}]});
+        expect(schema.required).toEqual(baseline.parameters.required);
+        expect(schema.additionalProperties).toBe(false);
+        expect(Buffer.byteLength(JSON.stringify(schema))).toBeLessThan(Buffer.byteLength(JSON.stringify(baseline.parameters)));
+      }
+      expect(handler).toHaveBeenCalledTimes(1);
+      expect(handler.mock.calls[0][0]).toEqual({text: 'yes'});
+      expect(JSON.stringify(original)).toBe(before);
+      expect(registry.list()[0].shared.inputSchema).toBe(registeredShape);
+    } finally {await provider.close();}
+  });
   it('keeps producer facts through a real registry and OpenAI adapter despite notes and large output', async () => {
     const registry = new McpToolRegistry();
     registry.registerShared({
@@ -30,7 +126,7 @@ describe('createOpenAIToolsFromMcpDefinitions', () => {
     const [adapted] = createOpenAIToolsFromMcpDefinitions([
       {
         name: 'invoke_skill',
-        tool: {
+        shared: sharedToolSpecFromRuntimeToolDefinition('invoke_skill', {
           name: 'invoke_skill',
           description: 'Invoke a SmartPerfetto skill',
           inputSchema: {
@@ -38,7 +134,7 @@ describe('createOpenAIToolsFromMcpDefinitions', () => {
             params: z.record(z.string(), z.any()).optional().describe('Optional skill parameters'),
           },
           handler,
-        },
+        } as RuntimeToolDefinition, 'core' as any),
         exposure: 'core',
       },
     ] as any);
@@ -89,12 +185,12 @@ describe('createOpenAIToolsFromMcpDefinitions', () => {
     const [adapted] = createOpenAIToolsFromMcpDefinitions([
       {
         name: 'invoke_skill',
-        tool: {
+        shared: sharedToolSpecFromRuntimeToolDefinition('invoke_skill', {
           name: 'invoke_skill',
           description: 'Invoke a SmartPerfetto skill',
           inputSchema: { skillId: z.string() },
           handler,
-        },
+        } as RuntimeToolDefinition, 'core' as any),
         exposure: 'core',
       },
     ] as any);
@@ -121,7 +217,9 @@ describe('createOpenAIToolsFromMcpDefinitions', () => {
     const [adapted] = createOpenAIToolsFromMcpDefinitions([
       {
         name: 'invoke_skill',
-        tool: {name: 'invoke_skill', description: 'Invoke a SmartPerfetto skill', inputSchema: {skillId: z.string()}, handler},
+        shared: sharedToolSpecFromRuntimeToolDefinition('invoke_skill', {name: 'invoke_skill',
+          description: 'Invoke a SmartPerfetto skill', inputSchema: {skillId: z.string()}, handler} as RuntimeToolDefinition,
+        'core' as any),
         exposure: 'core',
       },
     ] as any);
@@ -136,14 +234,14 @@ describe('createOpenAIToolsFromMcpDefinitions', () => {
     const [adapted] = createOpenAIToolsFromMcpDefinitions([
       {
         name: 'invoke_skill',
-        tool: {
+        shared: sharedToolSpecFromRuntimeToolDefinition('invoke_skill', {
           name: 'invoke_skill',
           description: 'Invoke a SmartPerfetto skill',
           inputSchema: { skillId: z.string() },
           handler: jest.fn(async () => {
             throw createTraceProcessorQueryCancelledError();
           }),
-        },
+        } as RuntimeToolDefinition, 'core' as any),
         exposure: 'core',
       },
     ] as any);
@@ -159,12 +257,12 @@ describe('createOpenAIToolsFromMcpDefinitions', () => {
     const tools = createOpenAIToolsFromMcpDefinitions([
       {
         name: 'submit_hypothesis',
-        tool: {
+        shared: sharedToolSpecFromRuntimeToolDefinition('submit_hypothesis', {
           name: 'submit_hypothesis',
           description: 'Submit a hypothesis',
           inputSchema: { statement: z.string() },
           handler: jest.fn(async () => ({ content: [{ type: 'text', text: '{"success":true}' }] })),
-        },
+        } as RuntimeToolDefinition, 'internal'),
         exposure: 'internal',
       },
     ] as any);
@@ -172,15 +270,14 @@ describe('createOpenAIToolsFromMcpDefinitions', () => {
     expect((tools[0] as any).name).toBe('submit_hypothesis');
   });
 
-  it('fails closed when the registry entry is not a Claude SDK-like descriptor', () => {
-    expect(() => createOpenAIToolsFromMcpDefinitions([
-      {
-        name: 'broken_tool',
-        tool: { description: 'missing schema and handler' },
-        exposure: 'public',
-      },
-    ] as any)).toThrow(
-      'Cannot adapt MCP tool broken_tool: unsupported SDK descriptor shape',
+  it('fails closed when a registered tool body has no schema or handler', () => {
+    // The adapter reads only registry entries, which carry a shared spec built from a validated body.
+    expect(() => new McpToolRegistry().registerTool(
+      {description: 'missing schema and handler'} as unknown as RuntimeToolDefinition,
+      'broken_tool',
+      'public',
+    )).toThrow(
+      'Cannot build shared tool spec for broken_tool: unsupported tool definition shape',
     );
   });
 });

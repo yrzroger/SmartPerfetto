@@ -30,52 +30,17 @@ experience.
 
 ### When npm blocks install scripts
 
-If installation lists blocked or skipped dependency scripts, review those scripts
-first. The native `better-sqlite3` binding supports core commands such as `query`
-and `skill`, including when AI is disabled. The OpenCode runtime also needs the
-`opencode-ai` install script. Assess other entries, such as `@google/genai`,
-`protobufjs`, and `esbuild`, by their actual scripts and the features you use;
-the list alone does not establish a broken SQLite binding or CLI.
+npm 12 does not run dependency install scripts by default. SmartPerfetto does not need them: the
+`better-sqlite3` native binding used by core commands such as `query` and `skill` ships in the npm package
+(macOS arm64/x64, Linux x64/arm64, Windows x64, Node.js 24), so no flag or approval is required. Notes about
+scripts from `@google/genai`, `protobufjs` and similar packages can be ignored.
 
-For global installation or one-off `npm exec` / `npx`, approve only the reviewed
-packages for that command:
+If `smp doctor` still reports `sqlite_native` as an error, your platform has no bundled binding (for example
+Alpine/musl). Allow and rebuild it explicitly:
 
 ```bash
-npm install -g @gracker/smartperfetto --allow-scripts=better-sqlite3,opencode-ai
-npm exec --allow-scripts=better-sqlite3,opencode-ai --package=@gracker/smartperfetto -- smp doctor
+npm install -g @gracker/smartperfetto --allow-scripts=better-sqlite3
 ```
-
-These flags apply to that command. A project-local install uses `allowScripts`
-in the consuming project's root `package.json`; the field in the published
-SmartPerfetto package cannot grant approval for its consumer. See the
-[official npm install policy](https://docs.npmjs.com/cli/install/).
-
-In a consuming project, if your npm provides `install-scripts`, list pending
-scripts, review them, approve the required dependency, and rebuild SQLite:
-
-```bash
-npm install-scripts ls
-npm install-scripts approve better-sqlite3
-npm rebuild better-sqlite3
-```
-
-Approval updates the consumer's `allowScripts`. When using OpenCode, review and
-add `opencode-ai` to both commands. See
-[npm install-scripts](https://docs.npmjs.com/cli/v11/commands/npm-install-scripts/).
-Keep Node.js 24 for installation and rebuilding; no global npm configuration
-change or blanket script approval is needed.
-
-After approval, reinstallation, or rebuilding, check the same installation with
-doctor and a real SQL query against an existing local trace:
-
-```bash
-smp doctor --format json
-smp query /path/to/trace.pftrace --sql "SELECT COUNT(*) AS slice_count FROM slice" --format json
-```
-
-Replace the trace path. For project-local installation, substitute
-`npx --no-install smp` for `smp`. Confirm that doctor reports `sqlite_native` as
-`ok` and that the query returns successfully.
 
 ## Global Options
 
@@ -101,20 +66,15 @@ For parallel regression jobs, give each case a different
 seconds for locks; separate directories isolate test state and do not replace
 investigation of persistent contention.
 
-Session markers: `✓` delivered with checks passed or not applicable; `~`
-delivered with outstanding verification (for example an invalid declaration,
-review timeout or flagged contradiction) — inspect the details before relying
-on those claims; `!` the analysis did not finish; `✗` failed. Verification issues
-do not block the body or report, and never become a passing check merely because
-delivery finished. The claim-verification line under the conclusion separates
-claims whose references matched the captured evidence, propositions a finite
-proof established, claims the whole review verified, contradicted claims and
-values rounded without an approximation marker (unverified, not contradicted);
-whole-answer issues such as undeclared assertions, which leave the answer
-unverified (`~`) rather than contradicted, follow `also:`, and the
-review's not-checked reason is kept in every status. The HTML report and the
-receipt's claim audit use the same counts. While the final semantic review runs,
-a `final_review` progress line shows its start (with its deadline) and outcome.
+Session markers: `✓` delivered and native completion passed (axes with no
+checking mechanism are `not_applicable`); `~` delivered with an assurance axis
+that `failed` or is `coverage_incomplete` (for example a dual-trace identity
+mismatch or a written source location this run never returned), so inspect the
+details first; `!` the analysis did not finish; `✗` failed. Assurance issues do
+not block the body or report. New answers carry no declared claims, so no
+claim-verification line or `final_review` progress appears; numbers come from
+Skill and SQL results. Results saved by earlier versions still print their
+stored claim-verification line and counts.
 Without findings, confidence is a fixed baseline and
 the text output omits it. JSON/NDJSON `complete` events carry `deliveryVerdict`
 (`completed`/`unverified`/`partial`/`failed`).
@@ -126,8 +86,7 @@ JSON/NDJSON also retain `terminationMessage` and `hasConclusion`.
 missing report sections. A budget above one reserves one no-tool summary of
 returned data, findings, gaps and next steps; exhaustion remains `partial` /
 `max_turns`. The original deadline, authorization and explicit cost budget still
-apply. OpenCode records observed turns and retains the result without an extra
-call if it has overshot the remaining allowance. `smp ask` passes history
+apply. `smp ask` passes history
 separately from the new question, retains completeness metadata and allows
 on-demand recall of older text. Evidence from a reloaded trace remains historical,
 not newly verified evidence for the new trace identity.
@@ -224,13 +183,13 @@ the current CLI store, one Claude-compatible env block, or one OpenAI-compatible
 env block. `smp provider list` and `smp provider test <providerId>` inspect that
 CLI store; the CLI does not currently add, edit, or activate profiles.
 
-Runtime checks follow the actually selected provider/runtime:
+Analysis runs on Pi Agent Core; preflight, doctor, and system provider tests follow the resolved endpoint:
 
-- Claude Agent SDK requires an API key/auth token or Bedrock/Vertex configuration.
-  A proxy URL or Claude Code login alone fails preflight, doctor, and system provider tests.
-- OpenAI Agents SDK requires `OPENAI_API_KEY` or a local
-  `localhost` / `127.0.0.1` / `0.0.0.0` OpenAI-compatible endpoint.
-- Ollama providers use the OpenAI-compatible runtime.
+- Anthropic/Claude-compatible requires an API key/auth token or Bedrock/Vertex configuration.
+  A proxy URL or Claude Code login alone fails these checks.
+- OpenAI-compatible requires `OPENAI_API_KEY` or a local
+  `localhost` / `127.0.0.1` / `0.0.0.0` endpoint.
+- Ollama providers use an OpenAI-compatible endpoint.
 
 Since v1.15.1, `smp doctor` loads the native SQLite binding in its `sqlite_native`
 check. A missing or unloadable binding reports `error` and exits with code 1.
@@ -547,10 +506,11 @@ CLI files are stored under:
 
 The root defaults to `~/.smartperfetto`; move it with `--session-dir` or the
 `SMARTPERFETTO_HOME` environment variable (the flag takes priority).
-`claim-support`, `claim-verification`, and `identity-resolutions` hold claim
-support, verification results, and identity resolution;
+`claim-support` and `claim-verification` keep stored claim support and verdicts
+(an empty list and `null` for new answers, which carry no declared claims);
+`identity-resolutions` holds identity resolution;
 `investigation-assessment` and `delivery-assurance` hold the investigation
-obligation assessment and delivery verification state; `analysis-receipt` is
+acquisition ledger and the delivery assurance state; `analysis-receipt` is
 the analysis receipt; `scene-report.json` points at the report only for a scene
 reconstruction turn and records an explicit none otherwise.
 `runtime-performance.json` records timing only and `tool-results.json` only the
@@ -562,16 +522,16 @@ The source sidecars exist only when the turn has canonical safe source
 provenance. Latest files are replaced by later turns; a source-free turn clears
 stale latest sidecars but preserves historical per-turn files. JSON, Markdown,
 and HTML can retain authorized `provider_send` source quotations in the analysis
-body and formal claims. The two source metadata sidecars contain only safe
-decisions, relative `CodeRef` values and mechanism bindings, without absolute
+body. The two source metadata sidecars contain only safe decisions, relative
+`CodeRef` values, citation checks and (for historical turns) mechanism bindings, without absolute
 roots, snippets, search queries or free-text binding reasons. Output projection
 continues to protect credentials, private canaries and absolute roots.
 
 `conclusion.md` and `turns/NNN.md` retain the body records. Separate
 `analysis-evidence.json` and `turns/NNN.analysis-evidence.json` files bind display
 data to the same session, turn and candidate body. Terminal output, `show` and
-Markdown export show all claims, references, verification issues and source
-bindings; JSON/NDJSON also carry structured details. A malformed or mismatched
+Markdown export show references, source citations and, for historical turns,
+stored claims and verification issues; JSON/NDJSON also carry structured details. A malformed or mismatched
 bundle is reported as unavailable without borrowing verification from another
 turn. These files are for display and do not issue evidence or rerun verification.
 
@@ -742,13 +702,11 @@ REPL commands:
 | `/clear` | Clear the terminal |
 | `/exit` | Exit |
 
-While a turn runs, Ctrl-C belongs to that turn: the first press after a printed
-answer stops only its verification and the turn is saved; the next press, or
-the first one before the answer, aborts the turn without saving and returns to
-the prompt; a further press exits with 130. With no turn running, press Ctrl-C twice within 1.5 s to exit.
+While a turn runs, Ctrl-C belongs to that turn: the first press aborts the turn
+without saving and returns to the prompt; a further press exits with 130. With no turn running, press Ctrl-C twice within 1.5 s to exit.
 
 ## System investigation output
 
-The CLI reports system investigation coverage separately from system evidence coverage, with Not checked for missing historical fields. Machine-readable conclusion records include `investigationAssurance` without changing the original conclusion or native completion. Each turn also saves `NNN.investigation-assessment.json` and `NNN.delivery-assurance.json` with dimension statuses and evidence references. The HTML report shows the same investigation scope. Restoring historical results does not automatically acquire missing evidence.
+New turns record investigation and investigation-evidence assurance as `not_applicable`, so the CLI prints no coverage lines for them; historical results keep their stored coverage lines, with Not checked for missing fields. Machine-readable conclusion records include `investigationAssurance` without changing the original conclusion or native completion. Each turn also saves `NNN.investigation-assessment.json` (the acquisition ledger, for display) and `NNN.delivery-assurance.json`. The HTML report shows the same investigation scope. Restoring historical results does not automatically acquire missing evidence.
 
 Tool results in `stream.jsonl` are transport-truncated copies. Each turn also saves `NNN.tool-results.json`, which records what every call handed to its runtime: tool name, call id (when the runtime supplies one), outcome, text characters and bytes, and whether audited fields such as `vendorOverride` appear verbatim in the text handed to the model. The file contains no payload values; private-knowledge runs also drop Skill ids.

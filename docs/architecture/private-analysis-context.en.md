@@ -87,16 +87,16 @@ status. Failed quality checks retain their prose and specific diagnostic reasons
 each runtime issues an in-process receipt from the externally projected tool
 result. Shared narration uses its safe facts to describe returned locations,
 authorized content, or failures. JSON and model prose cannot forge that receipt.
-Source-use status comes from actual calls; mechanism status comes from admitted,
-nonempty source bindings and verification, never a model-only strength upgrade.
+Source-use status comes from actual calls; the source citation status comes from
+the server's citation check, never a model-only upgrade.
 Reports retain safe relative paths, line ranges, and reference identities for
 selected sources.
 
 Personal deployments also use the shared run lease lifecycle for analysis SQL.
 When a verified local processor loses native provenance through viewer access
-or SQL changes, a run can create a dedicated instance within the existing RAM
-budget, retaining current/reference Trace identities. Ordinary HTTP analysis,
-smart root runs and CLI keep the same instances through finalization and clean
+or SQL changes, a run can create a dedicated instance under the existing RAM
+admission policy, retaining current/reference Trace identities. Ordinary HTTP analysis,
+smart root runs, CLI and attached-Trace Conversation keep the same instances through finalization and clean
 up on completion, cancellation and late initialization. Stats, viewer attachment
 and RPC aliases do not expose dedicated connections. External RPC and unknown
 binaries cannot gain provenance through cloning; failed admission does not
@@ -110,75 +110,81 @@ share one instance until its first invalidation. Invalidation only downgrades
 and advances the epoch: an execution issued before it and completed after it
 gains no unit authority, and later runs isolate.
 
-This does not derive units for arbitrary SQL. Bounded questions skip unrelated
-prefetch under the actual runtime policy. Full-scene module loading can still
-invalidate native provenance; subsequent Skills use their own execution capture
-semantics, and raw SQL without authority remains unknown. Tools and module loads
-do not each create another processor.
+Omitted or `executionContext=working` retains existing workspace SQL semantics.
+Identity resolution, Skills and probes can still invalidate that instance through
+module loading. Skills then use their own execution-capture semantics; missing
+raw-SQL unit authority remains unknown. A relation name alone cannot reroute a
+query: a workspace may contain a different table with the same name.
 
-Answers without source dependencies do not need a passed source verdict. Only
-the shared finalizer can issue `source: not_applicable`, using the current
-captured MCP access scope, no actual source access (or an explicit `not_needed`
-decision with an empty ledger), original source-free declarations, and complete
-semantic review. Missing scope, failed searches, incomplete review, and malformed
-source fields lost during projection do not establish non-applicability. The
-source verifier retains `not_checked`; no passed verdict is fabricated.
+Explicit `original_trace` selects a separate restricted native reader within the
+run. Only single pinned-prelude relation queries fully recognized by the current
+parser qualify; JOINs, subqueries, CTEs, workspace tables and INCLUDE are refused.
+The original SQL runs once without rewriting, and its actual result is captured;
+new authority is never attached to an old workspace result. Pre-dispatch refusal
+creates no execution review, capture or artifact. Actual SQL errors and worker
+exceptions without an actual result retain failed execution and unknown execution,
+respectively. Cancellation or revocation is never recast as ordinary refusal.
 
-Final declarations are parsed before display replacement. Original declarations
-and verification cell values live only in the in-process finalization context;
-public declarations and prose receive a separate safe projection. A private
-receipt issued by the shared projector binds the original declaration to the
-current run, attempt, display candidate, and claim fingerprints. Deterministic
-verification compares original values, never a displayed `CodeRef` against a
-raw Trace cell or two redactions as proof of original equality. Missing receipts,
-changed candidates, or revoked authorization leave verification unchecked;
-serialized results cannot recreate receipts. Protocol fields and enum values
-are projected structurally, then text values are serialized safely so source
-content or quoted paths cannot corrupt JSON.
+This path requires an application-materialized Trace. Successful CLI copies and
+completed HTTP upload renames issue private input grants bound to the service and
+current registration. Only the first successful actual load, with matching file
+identity and SHA checks, can issue a loaded-source pin. Ordinary path registration,
+old instances and JSON recovery cannot backfill it. Children use the same input
+under the application's immutable lifecycle and check its pin, binary/docs pins,
+authorization, current owner and Trace pair before and after work. Absence of
+private source context does not forbid an authorized Trace read; factory-fence
+origin and these permissions are separate checks. Model fields, copied tokens and
+serialization cannot grant this capability.
 
-Semantic review within the same run uses original text fields from the issued
-declaration. Input permission binds the native declaration, display candidate,
-and canonical projection; field path, owning declaration identity, and full
-text must match. Only source echo replacement for display is bypassed. Private
-queries, sensitive paths, canaries, revocation, and size checks still apply.
-The review body remains the actual displayed body, never hidden original prose;
-a declaration absent from that body cannot pass semantic review.
+Each run lazily creates at most one private native reader per distinct Trace and
+shares its initialization. Its namespace is separate, its port is private, and a
+failed reader is neither restarted nor replaced within the run. Creation follows
+strict instance-count admission and existing RAM policy; unknown RSS is no exact
+free-memory guarantee. Missing capacity or provenance never falls back to the
+workspace or causes repeated loads. Lease/late-initialization cleanup preserves
+user Trace files; requesting release and observing native exit remain separate.
+The source guarantee concerns application-controlled materialization, not malicious
+same-UID changes to the application's private directory.
 
-Finite evidence proof and semantic review remain separate. `captured.cell`
-compares the originally declared string, boolean, or null against one captured
-cell using strict equality; numbers retain the unit-aware `numeric.cell` rule.
-Source is not a finite proof. `source_claim_verifier@2` computes each
-source-dependent claim's standing on the server (`invalid`, `unbound`,
-`location_only`, `source_only`, `trace_linked`) and matches every source location
-written in the body against this run's issued references. Only `invalid` (an
-unissued or out-of-selection reference, or a Trace ID not belonging to that
-claim) fails the answer; weaker standings stay unverified. A claim whose answer
-cites it only at lines the run did not read stays `location_only`, whatever else
-it read. Even `trace_linked` means only a read and cited body plus same-claim
-Trace evidence: it proves no behavior,
-call chain, or causality, and complete body semantic review still applies.
-Malformed entries anywhere in the binding array cannot be filtered into an
-absent declaration.
+Answers without written source citations need no source verdict. The shared
+finalizer records `source: not_applicable` when the run had no source access, or
+had access but the answer writes no source location; public AOSP frames such as
+`Foo.java:N` are normal in answers. Otherwise `source_claim_verifier@2` runs a
+citation-only check: every source location written in the body is matched
+against this run's issued references. All matched is `passed`; any unmatched or
+ambiguous citation is an advisory `coverage_incomplete`. A match proves no
+behavior, call chain or causality. This is a quality annotation: privacy remains
+enforced by `sanitizeCodeAwareText` and the private projection described above.
+No passed verdict is fabricated, and a projection that alters checked inputs
+withdraws a pass.
 
-Raw SQL units also require execution evidence. Only an owned processor whose
-binary and documentation pins match, and which has not been exposed through
-uncontrolled SQL/RPC or a disclosed native port, can issue field metadata for a
-proven direct projection. Currently only formal `DURATION` columns provide ns;
-aliases and `*` expansion must match the actual output and original schema.
-Parsed scalar expressions retain their output positions, allowing other direct
-columns to keep their lineage without assigning units to computed columns.
-Aggregates, grouping and joins remain outside this row correspondence proof.
-The queue checks
-provenance before and after execution and binds units to the SQL and result with
-an in-process receipt; JSON field metadata grants no authority. Invalidated
-processors still execute queries, but recreating a name or identical DDL cannot
-restore their native provenance.
+New answers carry no model-authored declaration, typed final submission or
+final-document tool. A declaration a model still writes is recognized before
+display replacement only so it can be stripped from the body; it is not stored
+and grants no evidence. JSON, HTML and declaration examples in the body remain
+prose. Protocol fields and enum values are projected structurally, then text
+values are serialized safely so source content or quoted paths cannot corrupt
+JSON. Historical results keep their stored declarations, per-claim source
+statuses and verdicts and render them through the same safe projection;
+serialized results cannot recreate in-process receipts.
+
+Raw SQL units require execution evidence from an owned processor with matching
+binary/documentation pins and trusted native provenance. Direct `DURATION`
+columns provide ns; aliases and star expansion must match actual output and the
+formal schema. Existing quantity-expression rules also support selected duration
+conversions, timestamp differences, MIN/MAX clipping in the native timestamp
+scale, and count units. A computed representation unit does not establish a
+native row, clock, subject or causality. Unsupported expressions remain unknown;
+column names never determine units. The queue checks provenance before and after
+execution and binds semantics to the SQL and actual result with an in-process
+receipt. JSON metadata grants no authority. SQL/module changes and port exposure
+only downgrade provenance; recreating a name or identical DDL cannot restore it.
+Previously completed immutable captures remain readable.
 
 When the formal schema has exactly one `ID` column and the query returns that
 original column, the native execution receipt also retains its relation, row ID
 and stable schema fingerprint. Preparing a duration reference preserves this
-companion identity within the existing read budgets. A finite proof projects
-only the rows containing its actual operands. JSON, display fields and generic
+companion identity within the existing read budgets. JSON, display fields and generic
 capture arguments cannot reissue this identity. Acceptance can match the same
 Trace, relation, original ID and independently resolved schema fingerprint to
 the actual event without another process query or clock inference. Missing IDs,
@@ -192,6 +198,16 @@ model catalog only locates retained artifacts and carries neither rows nor
 verification authority. Authorization/scope changes and product disposal revoke
 the context. Old cancellation, late callbacks and cleanup cannot affect a later
 run. Each finalization read view fixes its admitted capture set.
+
+## In-run supplements
+
+In-run supplements stay inside the same authorization and privacy boundary. The per-dispatch authorization fence is unchanged; submitting adds no separate authorization decision. Text is redacted with `redactSecrets` at channel intake, so the classifier, the agent message and the in-memory copy all use the redacted form; a private run also registers it with `registerPrivateAnalysisQueryForEcho` so a model cannot replay it verbatim. Logs and receipts carry only `{id, sequence, byteLength, state, reason}`, never the text or a hash of it, and the SSE `run_supplement` event carries ids and enums only.
+
+`AnalysisResult.runSupplements` records only supplements that entered the agent's context. Private runs carry no text; ordinary runs carry the redacted text; neither reaches `conclusion`. The HTML report adds one provenance line with the count, and the snapshot stores a count. The text is user input rather than evidence and grants no data access or tool permission; a classifier verdict authorizes nothing either.
+
+## Per-Conversation Source Selection
+
+The UI saves the source selection per local conversation, and a new conversation starts from the most recent one. This only decides what the next turn submits; the backend still checks authorization by fingerprint. A path typed in the composer only positions the system folder dialog, and a `directorySelectionId` comes only from the user's choice there. The filesystem root, home and hidden directories under it, and network paths are never used as the starting location.
 
 ## Registration And Deletion Lifecycle
 

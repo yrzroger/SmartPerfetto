@@ -21,6 +21,12 @@ const {camelCase} = require('protobufjs').util;
 const FIRST_SYNTHETIC_PID = 700000;
 // uid of a process actor that does not declare one.
 const DEFAULT_APP_UID = 10999;
+// Linux kernel threads are children of kthreadd, which is always pid 2.
+const KTHREADD_PID = 2;
+// How far a binder-transaction signal's call gets: `replied` is a complete
+// synchronous call; `unreplied` is received by the server thread but never
+// answered; `unreceived` is sent to the server process but no thread takes it.
+const BINDER_REPLY_STATES = new Set(['replied', 'unreplied', 'unreceived']);
 const PROCESS_STATE_ENUM = 'com.android.internal.ProcessStateEnum';
 const HEAP_GRAPH_EXTENSION = '.com.android.art.tracing.ArtHeapGraphTracePacket.heapGraph';
 const NETWORK_PACKET_EXTENSION = '.android.net.connectivity.tracing.ConnectivityTracePacket.networkPacket';
@@ -191,6 +197,25 @@ function nonEmptyString(value, field) {
   return value;
 }
 
+// Cumulative readings, never synthetic slices standing in for PMU packets.
+function perfCounterEvents(signal) {
+  if (signal.perf_counters === undefined) return [];
+  if (!Array.isArray(signal.perf_counters) || signal.perf_counters.length < 1 || signal.perf_counters.length > 64) {
+    throw new Error('perf-sample perf_counters must contain 1..64 native events');
+  }
+  const events = signal.perf_counters.map((counter) => {
+    const event = nonEmptyString(counter.event, 'perf-sample counter event');
+    if (!Array.isArray(counter.values) || counter.values.length !== signal.sample_count) {
+      throw new Error('perf-sample counter values must match sample_count');
+    }
+    return {event, values: counter.values.map(value => nonNegativeInt64String(value, 'perf-sample counter value'))};
+  });
+  if (new Set(events.map(counter => counter.event)).size !== events.length) {
+    throw new Error('perf-sample counter events must be unique');
+  }
+  return events;
+}
+
 function allocatePid(usedPids) {
   let candidate = FIRST_SYNTHETIC_PID;
   while (usedPids.has(candidate)) candidate += 1;
@@ -210,6 +235,7 @@ function validateScenario(scenario) {
     throw new Error('scenario.actors.processes and threads must be arrays');
   }
   if (!Array.isArray(scenario.signals)) throw new Error('scenario.signals must be an array');
+  let perfLayout;
   for (const [index, signal] of scenario.signals.entries()) {
     nonEmptyString(signal.type, `scenario.signals[${index}].type`);
     if (!SUPPORTED_SIGNAL_TYPES.has(signal.type)) {
@@ -232,6 +258,9 @@ function validateScenario(scenario) {
       androidSystemInfo(signal, `scenario.signals[${index}]`);
     }
     if (signal.type === 'perf-sample') {
+      if (signal.callstack !== undefined && typeof signal.callstack !== 'boolean') {
+        throw new Error('perf-sample callstack must be boolean');
+      }
       const sampleCount = positiveSafeInteger(
         signal.sample_count,
         `scenario.signals[${index}].sample_count`,
@@ -246,6 +275,13 @@ function validateScenario(scenario) {
       if (at + interval * BigInt(sampleCount - 1) > clockDuration) {
         throw new Error(`scenario.signals[${index}] perf samples end after scenario.clock.duration_ns`);
       }
+      const layout = perfCounterEvents(signal).map(counter => counter.event).join(',');
+      // An overlay uses one packet sequence/perf session. Changing the event
+      // layout mid-session would re-label earlier samples or their followers.
+      if (perfLayout !== undefined && layout !== perfLayout) {
+        throw new Error('perf-sample counter layout must stay constant within the overlay sequence');
+      }
+      perfLayout = layout;
     }
   }
   if (scenario.signals.filter((signal) => signal.type === 'android-system-info').length > 1) {
@@ -277,9 +313,15 @@ function buildIdentities(scenario, usedPids) {
   for (const actor of scenario.actors.processes) {
     const id = nonEmptyString(actor.id, 'process.id');
     if (processDefinitions.has(id)) throw new Error(`duplicate process actor: ${id}`);
+    if (actor.kernel_thread !== undefined && typeof actor.kernel_thread !== 'boolean') {
+      throw new Error(`process ${id} kernel_thread must be a boolean`);
+    }
     const pid = allocatePid(usedPids);
     processes[id] = pid;
-    processDefinitions.set(id, {...actor, pid, uid: actor.uid ?? DEFAULT_APP_UID});
+    processDefinitions.set(id, {
+      ...actor, pid, uid: actor.uid ?? (actor.kernel_thread ? 0 : DEFAULT_APP_UID),
+      ppid: actor.kernel_thread ? KTHREADD_PID : 1,
+    });
   }
   for (const actor of scenario.actors.threads) {
     const id = nonEmptyString(actor.id, 'thread.id');
@@ -802,12 +844,23 @@ function encodeScenarioOverlay(repoRoot, scenario, options) {
       // 1 ns later, replies 1 ns before the end and the client receives the
       // reply at at_ns + duration_ns. Trace processor pairs each send with its
       // receipt by debug id and derives android_binder_txns from the pairs.
+      // An unreplied or unreceived call stops after the receipt or the send, so
+      // its slices stay open to the end of the trace.
       const client = schedActor(signal.thread, identities, 'binder-transaction thread');
       const server = schedActor(signal.server_thread, identities, 'binder-transaction server_thread');
       if (client.tid === 0 || server.tid === 0) throw new Error('binder-transaction needs a client and a server thread');
       if (client.tid === server.tid) throw new Error('binder-transaction client and server must be different threads');
-      const duration = BigInt(positiveUint64String(signal.duration_ns, 'binder-transaction duration_ns'));
-      if (duration < 3n) throw new Error('binder-transaction duration_ns must leave room for the server to receive and reply');
+      const replyState = signal.reply_state ?? 'replied';
+      if (!BINDER_REPLY_STATES.has(replyState)) {
+        throw new Error(`binder-transaction reply_state must be one of ${[...BINDER_REPLY_STATES].join(', ')}`);
+      }
+      let duration;
+      if (replyState === 'replied') {
+        duration = BigInt(positiveUint64String(signal.duration_ns, 'binder-transaction duration_ns'));
+        if (duration < 3n) throw new Error('binder-transaction duration_ns must leave room for the server to receive and reply');
+      } else if (signal.duration_ns !== undefined) {
+        throw new Error('binder-transaction duration_ns is not allowed for an unreplied or unreceived call');
+      }
       const code = signal.code === undefined ? 1 : uint32(signal.code, 'binder-transaction code');
       const clientCpu = signal.cpu ?? 0;
       const serverCpu = signal.server_cpu ?? clientCpu;
@@ -816,13 +869,20 @@ function encodeScenarioOverlay(repoRoot, scenario, options) {
       const transaction = (to, debugId, reply) => ({
         debugId, targetNode: reply ? 0 : 1, toProc: to.tgid, toThread: to.tid, reply: reply ? 1 : 0, code, flags: 0,
       });
+      // An unreceived call names only the server process: no thread has taken it.
+      const callee = replyState === 'unreceived' ? {tgid: server.tgid, tid: 0} : server;
       eventsForCpu(clientCpu).push(
-        {timestamp, pid: client.tid, binderTransaction: transaction(server, callId, false)});
-      eventsForCpu(serverCpu).push(
-        {timestamp: at(1n), pid: server.tid, binderTransactionReceived: {debugId: callId}},
-        {timestamp: at(duration - 1n), pid: server.tid, binderTransaction: transaction(client, callId + 1, true)});
-      eventsForCpu(clientCpu).push(
-        {timestamp: at(duration), pid: client.tid, binderTransactionReceived: {debugId: callId + 1}});
+        {timestamp, pid: client.tid, binderTransaction: transaction(callee, callId, false)});
+      if (replyState !== 'unreceived') {
+        eventsForCpu(serverCpu).push(
+          {timestamp: at(1n), pid: server.tid, binderTransactionReceived: {debugId: callId}});
+      }
+      if (duration !== undefined) {
+        eventsForCpu(serverCpu).push(
+          {timestamp: at(duration - 1n), pid: server.tid, binderTransaction: transaction(client, callId + 1, true)});
+        eventsForCpu(clientCpu).push(
+          {timestamp: at(duration), pid: client.tid, binderTransactionReceived: {debugId: callId + 1}});
+      }
     } else if (signal.type === 'sched-switch') {
       const prev = schedActor(signal.prev_thread, identities, 'sched-switch prev_thread');
       const next = schedActor(signal.next_thread, identities, 'sched-switch next_thread');
@@ -1079,13 +1139,26 @@ function encodeScenarioOverlay(repoRoot, scenario, options) {
       ));
     } else if (signal.type === 'perf-sample') {
       const {process, thread} = actorForSignal(signal, identities);
+      const counters = perfCounterEvents(signal);
+      if (counters.length) {
+        const nativeEvents = loadTraceType(repoRoot).root.lookupEnum('perfetto.protos.PerfEvents.Counter').values;
+        for (const {event} of counters) {
+          if (!Object.hasOwn(nativeEvents, event) || nativeEvents[event] === 0) {
+            throw new Error(`unsupported native perf counter event: ${event}`);
+          }
+        }
+        dataPackets.push({timestamp, tracePacketDefaults: {perfSampleDefaults: {
+          timebase: {counter: counters[0].event},
+          followers: counters.slice(1).map(counter => ({counter: counter.event})),
+        }}});
+      }
       const iidBase = (index + 1) * 1000;
       const pathIid = iidBase + 1;
       const functionIid = iidBase + 2;
       const mappingIid = iidBase + 3;
       const frameIid = iidBase + 4;
       const callstackIid = iidBase + 5;
-      dataPackets.push({
+      if (signal.callstack !== false) dataPackets.push({
         timestamp,
         internedData: {
           mappingPaths: [{iid: pathIid, str: Buffer.from(nonEmptyString(signal.module_name, 'perf-sample module_name'))}],
@@ -1112,8 +1185,9 @@ function encodeScenarioOverlay(repoRoot, scenario, options) {
             pid: process.pid,
             tid: thread.tid,
             cpuMode: 'MODE_USER',
-            timebaseCount: sampleIndex + 1,
-            callstackIid,
+            timebaseCount: counters.length ? counters[0].values[sampleIndex] : sampleIndex + 1,
+            ...(counters.length > 1 ? {followerCounts: counters.slice(1).map(counter => counter.values[sampleIndex])} : {}),
+            ...(signal.callstack !== false ? {callstackIid} : {}),
           },
         });
       }
@@ -1299,24 +1373,37 @@ function encodeScenarioOverlay(repoRoot, scenario, options) {
       if (!process) throw new Error(`signal references unknown process ${signal.process}`);
       const end = absoluteTimestamp(timestamp, signal.duration_ns, `scenario.signals[${index}].duration_ns`);
       const cookie = nonNegativeInteger(signal.cookie, 'frame-timeline cookie');
+      const frameKind = signal.frame_kind ?? 'surface';
+      if (!['surface', 'display'].includes(frameKind)) throw new Error('frame-timeline frame_kind must be surface or display');
+      if (signal.present_type !== undefined && ![1, 2, 3, 4, 5].includes(signal.present_type)) {
+        throw new Error('frame-timeline present_type must be a PresentType value from 1 to 5');
+      }
+      if (signal.on_time_finish !== undefined && typeof signal.on_time_finish !== 'boolean') {
+        throw new Error('frame-timeline on_time_finish must be a boolean');
+      }
+      // Native FrameTimelineEvent has distinct ActualDisplayFrameStart and
+      // ActualSurfaceFrameStart messages. Keep the existing surface defaults.
+      const frame = {
+        cookie,
+        token: nonNegativeInteger(signal.token, 'frame-timeline token'),
+        pid: process.pid,
+        presentType: signal.present_type ?? (signal.jank_type ? 2 : 1),
+        onTimeFinish: signal.on_time_finish ?? !signal.jank_type,
+        gpuComposition: false,
+        jankType: nonNegativeInteger(signal.jank_type ?? 1, 'frame-timeline jank_type'),
+        predictionType: 1,
+        jankSeverityType: signal.jank_type ? 3 : 1,
+      };
+      if (frameKind === 'surface') {
+        // -1 marks an OEM-interpolated frame with no display frame of its own.
+        frame.displayFrameToken = signal.display_frame_token === -1
+          ? -1 : nonNegativeInteger(signal.display_frame_token, 'frame-timeline display_frame_token');
+        frame.layerName = nonEmptyString(signal.layer_name, 'frame-timeline layer_name');
+      }
       dataPackets.push({
         timestamp,
         [frameTimelineFieldName]: {
-          actualSurfaceFrameStart: {
-            cookie,
-            token: nonNegativeInteger(signal.token, 'frame-timeline token'),
-            // -1: a frame the device inserted (OEM frame interpolation), with no display frame of its own.
-            displayFrameToken: signal.display_frame_token === -1
-              ? -1 : nonNegativeInteger(signal.display_frame_token, 'frame-timeline display_frame_token'),
-            pid: process.pid,
-            layerName: nonEmptyString(signal.layer_name, 'frame-timeline layer_name'),
-            presentType: signal.jank_type ? 2 : 1,
-            onTimeFinish: !signal.jank_type,
-            gpuComposition: false,
-            jankType: nonNegativeInteger(signal.jank_type ?? 1, 'frame-timeline jank_type'),
-            predictionType: 1,
-            jankSeverityType: signal.jank_type ? 3 : 1,
-          },
+          [frameKind === 'display' ? 'actualDisplayFrameStart' : 'actualSurfaceFrameStart']: frame,
         },
       });
       dataPackets.push({timestamp: end, [frameTimelineFieldName]: {frameEnd: {cookie}}});
@@ -1360,7 +1447,7 @@ function encodeScenarioOverlay(repoRoot, scenario, options) {
   const processTree = {
     processes: [...identities.processDefinitions.values()].map((actor) => ({
       pid: actor.pid,
-      ppid: 1,
+      ppid: actor.ppid,
       cmdline: [actor.name],
       uid: actor.uid,
     })),

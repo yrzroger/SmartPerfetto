@@ -8,7 +8,7 @@
 
 - **Windows 桌面用户**：优先下载 `windows-x64` 免安装包。打开
   [Latest Release](https://github.com/Gracker/SmartPerfetto/releases/latest)，下载并校验
-  SHA256，全部解压，运行 `SmartPerfetto.exe`，在 UI 中保存、测试并激活 Provider，
+  SHA256，全部解压，运行 `SmartPerfetto.exe`，在首页左侧 **Settings → 模型提供商** 保存、测试并激活 Provider，
   再加载 trace。完整步骤见 [Windows 配置与运行指南](windows.md)。
 - **macOS 或 Linux 桌面用户**：下载对应的 `macos-arm64` 或 `linux-x64` 免安装包，包内带 Node.js、
   后端、预构建 UI 和 trace processor；平台要求见 [平台兼容与验证边界](../reference/platform-compatibility.md)。
@@ -30,17 +30,17 @@
 
 ## 3. 准备模型配置
 
-不需要把所有 runtime 都配置一遍。第一次只选一个入口：UI Provider Manager、一个 Claude-compatible env block、一个 OpenAI-compatible env block、Pi Agent Core / OpenCode custom block，或显式安装的 Qoder SDK 加本机 CLI 登录态/PAT。
+分析统一运行在 Pi Agent Core 上，第一次只需选一个模型来源：UI Provider Manager、一个 Claude-compatible env block、一个 OpenAI-compatible env block，或显式 Pi model 配置。
 
-Claude Agent SDK 需要在 Provider Manager 或 env 中显式配置 API key/token，或 Bedrock/Vertex 认证。已有 Claude Code 登录态或仅填写 Base URL 都不代表 SDK 已配置。
+Provider Manager 或 env 中需要显式配置 API key/token，或 Bedrock/Vertex 认证。已有 Claude Code 登录态或仅填写 Base URL 都不代表已配置（本地 OpenAI-compatible endpoint 可省略 key）。
 
 如果选择 env 配置方式，创建 env 文件：
 
 步骤 1：运行 `cp backend/.env.example backend/.env`。
 
-步骤 2：编辑 `backend/.env`。Anthropic 直连时解注释 `ANTHROPIC_API_KEY`；第三方 Claude Code / Anthropic-compatible provider 解注释一个 provider block，只替换 API key/token；OpenAI / OpenAI-compatible provider 使用 OpenAI Agents SDK 相关字段；Pi Agent Core / OpenCode 使用 custom 配置段。Qoder 是 opt-in：先审阅条款并安装 `@qoder-ai/qoder-agent-sdk`，再使用 Qoder 配置段。
+步骤 2：编辑 `backend/.env`。Anthropic 直连时解注释 `ANTHROPIC_API_KEY`；第三方 Claude Code / Anthropic-compatible provider 解注释一个 provider block，只替换 API key/token；OpenAI / OpenAI-compatible provider 使用 `OPENAI_*` 字段；需要完整模型定义时使用 Pi Agent Core custom 配置段。Pi 按该 endpoint 的接口和模型调用；旧的 OpenCode 配置会迁移到 Pi；Qoder 配置需要改填 Anthropic- 或 OpenAI-compatible 端点。
 
-`backend/.env.example` 已经内置 DeepSeek、GLM、Qwen、Kimi、Doubao、MiniMax、MiMo、TokenHub 等常见 Claude-compatible 与 OpenAI-compatible provider 的 Base URL 和推荐主/轻模型。Docker 使用仓库根目录 `.env`，包括 Docker Hub 镜像和本地 source Docker build：
+`backend/.env.example` 已经内置 DeepSeek、GLM、Qwen、Kimi、Doubao、MiniMax、MiMo、TokenHub 等常见 Claude-compatible 与 OpenAI-compatible provider 的 Base URL 和推荐主/轻模型；Pi 只使用主模型，`CLAUDE_LIGHT_MODEL` / `OPENAI_LIGHT_MODEL` 对 Pi 不生效。Docker 使用仓库根目录 `.env`，包括 Docker Hub 镜像和本地 source Docker build：
 
 步骤 1：运行 `cp .env.example .env`。
 
@@ -80,9 +80,9 @@ Docker image 已包含固定 trace processor 和提交版 UI；不需要宿主�
 
 步骤 1：打开 `http://localhost:10000`。
 
-步骤 2：加载 Perfetto trace。
+步骤 2：如果还没有配置模型，在首页左侧 **Settings → 模型提供商** 添加、保存、测试并激活 Provider。无需先导入 Trace。
 
-步骤 3：打开 AI Assistant。
+步骤 3：加载 Perfetto Trace，打开时间线的 AI Assistant。
 
 步骤 4：输入问题，例如 `分析滑动卡顿`。
 

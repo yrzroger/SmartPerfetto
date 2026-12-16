@@ -2,23 +2,59 @@
 
 [English](configuration.en.md) | [中文](configuration.md)
 
-Claude Agent SDK 在所有运行方式下都需要通过当前运行实例所连接的 Provider Manager 或 env 显式配置凭据。已有 Claude Code 登录态或仅填写 Base URL 都不代表 SDK 已配置。
+分析运行在 Pi Agent Core 上；在所有运行方式下都需要通过当前运行实例所连接的 Provider Manager 或 env 显式配置凭据。已有 Claude Code 登录态或仅填写 Base URL 都不代表模型已配置。
 
 Windows 免安装包用户先按 [Windows 配置与运行指南](windows.md) 完成下载、解压和启动，
 再使用本页的 Provider 字段。不要为普通 Windows 使用流程照抄 Unix 源码命令。
 
 ## 先回答：应该配置哪个 Runtime？
 
-Claude Agent SDK、OpenAI Agents SDK、Pi Agent Core、OpenCode 和 Qoder Agent SDK 是互斥可选的运行路径，不是都要完成的配置清单。第一次配置只选一个来源：
+Pi Agent Core 是唯一的分析 runtime。你配置的是**模型 endpoint**：Pi 调用该 endpoint 的
+接口（Anthropic Messages、OpenAI Responses/Chat Completions、Bedrock 或 Vertex）、模型 ID
+和凭据形式。第一次配置只选一个来源：
 
 | 你现在有什么 | 推荐选择 | 需要配置 |
 |---|---|---|
 | 不想碰 env、正在用 Docker 或免安装包 | UI Provider Manager | 在 `Providers` 页填写 provider key，测试后激活 |
-| Anthropic API key 或 Claude/Anthropic-compatible provider | Claude Agent SDK | `ANTHROPIC_*` + `CLAUDE_*` |
-| OpenAI API key、Ollama 或 OpenAI-compatible provider | OpenAI Agents SDK | `SMARTPERFETTO_AGENT_RUNTIME=openai-agents-sdk` + `OPENAI_*` |
-| Pi Agent Core model 配置 | Pi Agent Core | custom Provider Manager profile，或 `SMARTPERFETTO_AGENT_RUNTIME=pi-agent-core` + `SMARTPERFETTO_PI_AGENT_CORE_MODEL_JSON` |
-| OpenCode model 配置 | OpenCode | custom Provider Manager profile，或 `SMARTPERFETTO_AGENT_RUNTIME=opencode` + OpenAI-compatible 字段或 `SMARTPERFETTO_OPENCODE_MODEL_JSON` |
-| Qoder CLI 登录态或 PAT | Qoder Agent SDK | 显式安装 Qoder SDK 后，使用 custom Provider Manager profile 或 `SMARTPERFETTO_AGENT_RUNTIME=qoder-agent-sdk` |
+| Anthropic API key 或 Claude/Anthropic-compatible provider | Anthropic-compatible endpoint | `ANTHROPIC_*` + `CLAUDE_*` |
+| OpenAI API key、Ollama 或 OpenAI-compatible provider | OpenAI-compatible endpoint | `OPENAI_*`（`OPENAI_AGENTS_PROTOCOL` 选择 `responses` 或 `chat_completions`） |
+| AWS Bedrock 或 Google Vertex | 云厂商 endpoint | Provider Manager 的 Bedrock/Vertex profile，或 `CLAUDE_CODE_USE_BEDROCK` / `CLAUDE_CODE_USE_VERTEX` env |
+| 完整的 Pi model 配置 | 显式 Pi 模型 | custom Provider Manager profile 的 `piAgentCoreModelJson`，或 `SMARTPERFETTO_PI_AGENT_CORE_MODEL_JSON` |
+
+### 从旧 runtime 迁移
+
+Claude Agent SDK 与 OpenAI Agents SDK 已不再可选，OpenCode 和 Qoder Agent SDK 引擎已删除；
+现有配置自动迁移，不需要手动修改：
+
+- **Provider profile**：读取时把旧 `agentRuntime` 映射为 `pi-agent-core`，并记录原 runtime
+  使用的 endpoint（`apiSurface`：`claude` 或 `openai`）。Pi 继续调用同一个 Base URL、同一个
+  模型 ID，并保持原凭据形式：`claudeApiKey` / Anthropic 官方 key 发 `x-api-key`，双端点
+  provider 的共享 key 与 `claudeAuthToken` 发 `Authorization: Bearer`，OpenAI-compatible key
+  发 Bearer。迁移只改 runtime 字段并删除 OpenCode/Qoder 专用字段，不保存合成的模型 JSON；
+  下一次正常保存时写回。显式填写的 `piAgentCoreModelJson` 仍是最高优先级的覆盖。
+- **`.env`**：`SMARTPERFETTO_AGENT_RUNTIME` 的旧值（`claude-agent-sdk`、`openai-agents-sdk`、
+  `opencode`、`qoder-agent-sdk`）仍被接受，统一映射为 Pi，并在日志与 `smp doctor` 中提示一次
+  废弃；建议删除该变量。`ANTHROPIC_*`、`OPENAI_*`、Bedrock 和 Vertex env 会被换算成 Pi 模型。
+- **已有会话**：恢复时若 provider 配置、请求地址、模型和授权指纹都未变化，会话会重新绑定到
+  Pi 并记录一条连续性说明；任何一项变化都按原有规则提示新建会话。
+- **模型元数据**：pi-ai 内置目录在同一 host、同一接口下有该模型时使用目录；否则按原接口合成，
+  上下文默认 128000 token，输出上限 Anthropic/Bedrock/Vertex 为 32000、OpenAI 接口为 16384，
+  费用记为 0（只用于展示，不参与任何门控）。
+
+需要人工处理的少数情况：
+
+- OpenCode 的 model JSON 若没有 OpenAI-compatible `baseURL`，或 Qoder profile（使用 Qoder
+  自己的服务）：Pi 无法换算，保持显式报错，需要在 Providers 中填写 Base URL、key 和模型后保存。
+- Bedrock 和 Vertex 的凭据来源与原 Claude runtime 一致：Bedrock 依次使用 bearer token、
+  `AWS_PROFILE`、显式 access key；只用 `.env` 配置且都没有指定时，使用本机的 AWS SDK
+  默认凭据链。Provider Manager 里的 Bedrock profile 必须明确填写其中一种凭据，不会落到
+  服务器自身的 AWS 身份上。Vertex 有 `GOOGLE_APPLICATION_CREDENTIALS` 时用该文件，否则用
+  Google ADC；未设置 `CLOUD_ML_REGION` 时与 Claude Code 一样默认 `us-east5`，并支持
+  `us`/`eu` 多区域和 `ANTHROPIC_VERTEX_BASE_URL`。按模型设置的 `VERTEX_REGION_*` 会被
+  明确报告，需要改用 `CLOUD_ML_REGION`。凭据在进程内解析成显式 key 后才交给 Pi；进程
+  env 中不属于当前选中配置的 AWS 凭据链变量会直接报错。
+- 自己填写的 Pi model JSON 不能指定 AWS profile 或默认凭据链，请改在 Bedrock profile 中填写。
+- Claude 专用调优（effort、预算、sub-agent）不再生效。
 
 如果一个第三方 provider 同时给了 Claude-compatible 和 OpenAI-compatible 两组 endpoint，UI 里可以保存两组地址和同一个共享 key，但运行时仍只会激活其中一侧。只用 `.env` 时，解注释 Claude-compatible block 或 OpenAI-compatible block 其中一个；不要为了“更完整”把两边都打开。
 
@@ -33,13 +69,13 @@ Self-Evolution 工作流。`Connection` 页里的高级 backend auth token 是�
 初学者优先走 UI，最不容易混淆：
 
 1. 启动 SmartPerfetto；免安装包使用启动器打印的实际 `Open:` 地址，Docker 默认打开 `http://localhost:10000`。
-2. 打开 **AI Assistant Settings → Providers → Add Provider**。
+2. 无需导入 Trace。在首页左侧打开 **Settings → 模型提供商**，或从顶栏 **AI Assistant** 进入 **AI 对话**，然后点 **模型提供商 → 添加提供商**。Trace 已打开时，仍可从时间线 **AI Assistant 设置 → Providers** 管理配置。
 3. 选择 provider，填写 **API Key**。名称、官方连接地址和模型已预填，通常可以直接保存；需要换模型时，可从建议中选择或直接输入模型 ID。
 4. 点击 **Create Provider**。这一步只是保存 profile。
 5. 回到 provider 列表，先点插头图标测试连接，再点击 provider 行或在输入框旁的 provider switcher 里选择它来激活。
 6. 用带鉴权的 `/api/runtime-health` 验证。`aiEngine.credentialSource=provider-manager` 表示 UI provider 已经生效；`env-or-default` 表示仍在使用 env/默认配置；是否已配置凭据需检查 `aiEngine.configured`。公开 `/health` 只用于存活检查。
 
-Key 缺失、过期或认证被拒绝时，优先回到当前后端网页的 **AI Assistant Settings → Providers**，更新对应供应商的凭据、地址和模型，保存、测试连接并激活；Bedrock/Vertex 使用各自的云认证字段。其次才使用下述运行方式对应的配置文件。修改文件后重启对应后端、容器或 CLI，切换配置后新建分析会话。
+模型 Key 缺失、过期或被供应商拒绝时，在当前后端网页打开 **模型提供商**，更新供应商凭据、地址和模型，再保存、测试并激活。Bedrock 和 Vertex 使用各自的云认证字段。如果管理窗口本身无法连接受保护的 SmartPerfetto 后端，先按部署要求登录，或在时间线的 **AI Assistant 设置 → Connection** 保存后端凭证。修改 env 文件后重启对应后端、容器或 CLI。切换配置后新建分析会话。
 
 active Provider Manager profile 会覆盖 `.env`。如果希望 `.env` 修改重新生效，在 provider switcher 里选择 `System Default`，或在设置里停用 active provider。
 
@@ -51,11 +87,11 @@ active Provider Manager profile 会覆盖 `.env`。如果希望 `.env` 修改重
 不变，仅移除首尾空格；是否实际可用由供应商验证。
 
 常用表单只显示供应商、密钥和主模型。**高级设置**中可修改显示名称、轻量模型、子 Agent
-模型、运行时、连接覆盖项及调优参数，默认折叠；展开或收起不会清除已保存值。
+模型、连接覆盖项及调优参数，默认折叠；展开或收起不会清除已保存值。
 Custom、Bedrock、Vertex 等需要额外配置的入口仍显示其必要字段。
 
 新建配置自动使用模板默认值，优先选择供应商当前提供的通用、轻量或自动路由型号。
-主模型与轻量模型可以相同；Custom 未填写轻量模型时使用主模型。更新后端后重新打开
+主模型与轻量模型可以相同；Custom 未填写轻量模型时使用主模型。Pi 只有一个模型，轻量模型对 Pi 不生效。更新后端后重新打开
 设置即可获取新选项和新建默认值；编辑或克隆已有配置不会被新模板覆盖，会话绑定也
 不会改变。选择新模型后保存配置，再测试连接。建议项来自公开目录，实际权限
 仍由账号、套餐和地区决定；标记为 Experimental 或 Preview 的型号属于实验或预览版本。
@@ -188,19 +224,19 @@ smp config init
 
 ## LLM 配置
 
-SmartPerfetto 后端支持这些 runtime path：
+SmartPerfetto 后端只有一个 runtime：`pi-agent-core`。它复用共享 prompt、SQL/Skill、
+plan/hypothesis 和 finalization/report 管线；后端只在需要时动态加载
+`@earendil-works/pi-agent-core`，不会启用 `.pi` project discovery、package extension、shell
+tool 或 file tool。模型 endpoint 来自 Provider Manager profile、`.env` 中的 Anthropic/OpenAI/
+Bedrock/Vertex 变量，或显式 Pi model JSON。
 
-- `claude-agent-sdk`：默认 runtime。适合 Anthropic、Bedrock、Vertex，以及 Anthropic/Claude Code-compatible provider。
-- `openai-agents-sdk`：OpenAI runtime。适合 OpenAI Responses API、Ollama 和支持流式 function/tool calling 的 OpenAI-compatible gateway。
-- `pi-agent-core`：可选 public runtime。真实模型配置下复用 SmartPerfetto 共享 prompt、SQL/Skill、plan/hypothesis 和 report/claim-verification 管线；后端只在选择这个 runtime 时动态加载 `@earendil-works/pi-agent-core`，不会启用 `.pi` project discovery、package extension、shell tool 或 file tool。
-- `opencode`：可选 public runtime。它会启动加固隔离的 OpenCode server，使用显式 OpenAI-compatible 或 OpenCode model 配置，只暴露 request-scoped SmartPerfetto MCP 工具；不会读取用户自己的 OpenCode CLI 登录态、project config、extension，也不会启用内建 file/shell/web/edit tools。
-- `qoder-agent-sdk`：可选 public runtime。它只暴露 request-scoped SmartPerfetto MCP 工具，支持本机 `qodercli` 登录态或 PAT；每轮都开启新的 provider session，不持久化 opaque state。SDK/CLI 有独立条款，因此 SDK 是显式启用的 optional peer，默认不会安装。
+配置 OpenAI-compatible endpoint 不需要安装或登录 Claude Code；配置 Anthropic endpoint 也不需要 OpenAI key，但本机 Claude Code 登录态不能替代显式凭据。真实模型路径应通过启动/滑动 E2E 验证分析质量；fake-stream 只用于 smoke/test，不能代表等价分析效果。
 
-这些 runtime 是互斥选择的后端编排路径。配置 OpenAI runtime 时不需要先安装或登录 Claude Code；配置 Claude API 时也不需要 OpenAI key，但本机 Claude Code 登录态不能替代 Claude Agent SDK 的显式凭据。Pi Agent Core、OpenCode 和 Qoder 与两者独立。真实模型路径应通过启动/滑动 E2E 验证分析质量；fake-stream 只用于 smoke/test，不能代表等价分析效果。
+模型来源的优先级是：请求/会话里的 `providerId`、Provider Manager 当前 active provider、最后是 `.env`。只用 `.env` 时，若同时存在 Anthropic 与 OpenAI 两类变量，按原规则选择：`SMARTPERFETTO_AGENT_RUNTIME=openai-agents-sdk`（已废弃但仍被读取）选 OpenAI 一侧，否则有 Anthropic key/token、Bedrock 或 Vertex 时选 Anthropic 一侧，再否则使用 `OPENAI_*`。首次配置不要同时启用 `ANTHROPIC_*` 和 `OPENAI_*`。active Provider Manager profile 会覆盖 `.env` fallback；当前来源可通过带鉴权的 `/api/runtime-health` 中的 `aiEngine.credentialSource` 和 `aiEngine.providerOverridesEnv` 确认。
 
-运行时选择不会根据“哪个 key 存在”自动猜。优先级是：请求/会话里的 `providerId`、Provider Manager 当前 active provider、`SMARTPERFETTO_AGENT_RUNTIME`、最后默认 `claude-agent-sdk`。首次配置不要同时启用 `ANTHROPIC_*` 和 `OPENAI_*`；如果高级部署确实同时写了两类 env，但没有设置 `SMARTPERFETTO_AGENT_RUNTIME=openai-agents-sdk`，实际仍会走 Claude Agent SDK。active Provider Manager profile 会覆盖 `.env` fallback；当前来源可通过带鉴权的 `/api/runtime-health` 中的 `aiEngine.credentialSource` 和 `aiEngine.providerOverridesEnv` 确认。
+Perfetto UI 的 Provider Management 支持把同一个 provider 的两组端点一起保存：`claudeBaseUrl` / `claudeApiKey` / `claudeAuthToken` 对应 Anthropic-compatible 接口，`openaiBaseUrl` / `openaiApiKey` / `openaiProtocol` 对应 OpenAI-compatible 接口；`apiSurface`（`claude` 或 `openai`）记录 Pi 调用哪一侧，未设置时按 provider 类型的原默认侧（双端点 provider 为 Anthropic 一侧）。API 只为每种 provider 返回 `supportedRuntimes: ["pi-agent-core"]`；写入旧 runtime 值会记录警告并按上面的迁移规则落到 Pi。custom provider 还可以填写 `piAgentCoreModelJson` 以及可选 module path / system prompt，作为显式覆盖。切换 provider 会开启新的 session。
 
-Perfetto UI 的 Provider Management 支持把同一个 provider 的两组端点一起保存：`claudeBaseUrl` / `claudeApiKey` / `claudeAuthToken` 对应 Claude Code SDK，`openaiBaseUrl` / `openaiApiKey` / `openaiProtocol` 对应 OpenAI SDK。custom provider 也可以选择 `pi-agent-core`，并填写 `piAgentCoreModelJson` 以及可选 module path / system prompt；选择 `opencode`，填写 `openCodeModelJson` / `openCodeSdkModulePath` / `openCodeSystemPrompt`；或选择 `qoder-agent-sdk`，填写 `qoderAccessToken` / `qoderCliPath` 和可选 model/system prompt 字段。AI 输入框旁的 provider switcher 会显示当前 runtime；对 DeepSeek、Qwen、Kimi、MiMo、TokenHub 或 custom 这类双端点 provider，可以在同一个下拉菜单里显式切换 runtime。切换 provider 或 runtime 会开启新的 SDK/server session。
+把 provider 的 `apiSurface` 切换到另一个 host，或修改 endpoint 的 origin 时，需要重新填写或清除该 provider 的凭据，否则保存会被拒绝，避免把已保存的 key 发给另一台主机。
 
 Enterprise 模式下，Provider Manager 的远端端点默认必须是公网 HTTPS，并会校验 DNS
 解析结果；重定向也必须保持同源。确实需要访问经过审计的内网 Ollama/网关时，使用
@@ -237,8 +273,7 @@ CLAUDE_LIGHT_MODEL=mimo-v2.5
 ```
 
 ```bash
-# OpenAI-compatible / OpenAI Agents SDK
-SMARTPERFETTO_AGENT_RUNTIME=openai-agents-sdk
+# OpenAI-compatible / OpenAI Responses 或 Chat Completions
 OPENAI_BASE_URL=https://token-plan-sgp.xiaomimimo.com/v1
 OPENAI_API_KEY=your_xiaomi_mimo_api_key_here
 OPENAI_AGENTS_PROTOCOL=chat_completions
@@ -248,7 +283,7 @@ OPENAI_LIGHT_MODEL=mimo-v2.5
 
 当前模板内置的国内主流 Anthropic-compatible / Claude Code-compatible 和 OpenAI-compatible 入口只是公共信息 preset。Provider 模型目录、Base URL 和套餐权限会变化；如果你的账号控制台列出的模型 ID 或专属域名不同，以控制台为准替换对应字段。
 
-下面的表是手动 env 配置和排障参考，不是需要逐项配置的清单。Provider Manager 中可以把同一个 provider 的 Anthropic-compatible URL、OpenAI-compatible URL 和共享 API key 一起预置；用户运行时通过界面选择 SDK Runtime，选择 Claude SDK 就使用 Anthropic-compatible URL，选择 OpenAI Agents SDK 就使用 OpenAI-compatible URL。
+下面的表是手动 env 配置和排障参考，不是需要逐项配置的清单。Provider Manager 中可以把同一个 provider 的 Anthropic-compatible URL、OpenAI-compatible URL 和共享 API key 一起预置；`apiSurface` 决定 Pi 使用 Anthropic-compatible URL 还是 OpenAI-compatible URL。
 
 | Provider | Claude / Anthropic-compatible Base URL | OpenAI-compatible Base URL | 推荐主模型 | 推荐轻模型 |
 |---|---|---|---|---|
@@ -272,10 +307,9 @@ OPENAI_LIGHT_MODEL=mimo-v2.5
 Provider 官方文档可能写 `ANTHROPIC_MODEL` / `ANTHROPIC_DEFAULT_HAIKU_MODEL`，但 SmartPerfetto 后端使用 `CLAUDE_MODEL` / `CLAUDE_LIGHT_MODEL`。模型必须稳定支持流式输出和 tool/function calling。
 如果百度千帆的自定义应用要求额外 `appid` header，请使用千帆默认 appid，或在前面加一层自定义网关；SmartPerfetto env 文件目前不会注入任意 provider header。
 
-OpenAI 官方 API 不需要伪装成 Anthropic 代理，直接走 OpenAI Agents SDK：
+OpenAI 官方 API 不需要伪装成 Anthropic 代理，直接使用 OpenAI Responses 接口：
 
 ```bash
-SMARTPERFETTO_AGENT_RUNTIME=openai-agents-sdk
 OPENAI_API_KEY=sk-your-openai-key
 OPENAI_BASE_URL=https://api.openai.com/v1
 OPENAI_AGENTS_PROTOCOL=responses
@@ -285,10 +319,11 @@ OPENAI_LIGHT_MODEL=gpt-5.4-mini
 
 官方 OpenAI 直连应保持 `OPENAI_AGENTS_PROTOCOL=responses`。`chat_completions` 是兼容网关兜底，不是官方 OpenAI 的推荐路径。两种协议都不会续接之前的 provider response：每个问题都从新的模型上下文加 SmartPerfetto 有界的 typed history 开始。
 
+主分析可选 `OPENAI_ANALYSIS_REASONING_EFFORT=low`；省略时保留服务商默认。可配置 `none/minimal/low/medium/high/xhigh/max`，实际合法组合由所选模型、接口和当前 SDK 决定。GLM 5.3 Flash 强制思考，不能设置 `none`；已识别的 DeepSeek Chat 将 `none` 映射为关闭思考。当前 adapter 仅在已识别且支持的 Chat 接口支持显式 `max`，未知网关和 Responses 的 `max` 暂不支持。此变量只作用于主分析和普通续写，不覆盖分类或超时收尾。切换后新建会话；active Provider Manager 的隔离配置优先于 ambient env。较低强度可能改变准确性，应按实际任务验证，不能凭 Flash 型号推断时延。
+
 Ollama 或 OpenAI-compatible gateway 走 Chat Completions 协议：
 
 ```bash
-SMARTPERFETTO_AGENT_RUNTIME=openai-agents-sdk
 OPENAI_BASE_URL=http://localhost:11434/v1
 OPENAI_API_KEY=ollama
 OPENAI_AGENTS_PROTOCOL=chat_completions
@@ -296,12 +331,11 @@ OPENAI_MODEL=qwen3:30b
 OPENAI_LIGHT_MODEL=qwen3:30b
 ```
 
-如果第三方 provider 同时提供 Anthropic-compatible 和 OpenAI-compatible endpoint，Provider Manager 里应同时填写两组 Base URL，再用 `agentRuntime` 或前端 switcher 选择当前使用哪一侧。只用 `.env` 时，同一时刻只能通过 `SMARTPERFETTO_AGENT_RUNTIME` 选择一侧：Claude-compatible 走 `ANTHROPIC_*` + `CLAUDE_*` 变量；OpenAI-compatible 走 `OPENAI_*` 变量。
+如果第三方 provider 同时提供 Anthropic-compatible 和 OpenAI-compatible endpoint，Provider Manager 里应同时填写两组 Base URL；`apiSurface` 决定 Pi 调用哪一侧。只用 `.env` 时，同一时刻只启用一侧：Anthropic-compatible 走 `ANTHROPIC_*` + `CLAUDE_*` 变量；OpenAI-compatible 走 `OPENAI_*` 变量。
 
 Pi Agent Core：
 
 ```bash
-SMARTPERFETTO_AGENT_RUNTIME=pi-agent-core
 SMARTPERFETTO_PI_AGENT_CORE_MODEL_JSON='{"id":"your-model-id","name":"Your Model","api":"openai-responses","provider":"openai","baseUrl":"https://api.openai.com/v1","reasoning":false,"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":128000,"maxTokens":4096,"apiKeyEnv":"OPENAI_API_KEY"}'
 # 可选：本地 checkout 或解包后的 npm package
 # SMARTPERFETTO_PI_AGENT_CORE_MODULE_PATH=/absolute/path/to/@earendil-works/pi-agent-core/dist/index.js
@@ -323,7 +357,7 @@ OAuth 使用 `credential:{"type":"oauth","refresh":"...","access":"...","expires
 只对 Pi 内建且声明 OAuth 的 provider 生效；SmartPerfetto 不在分析请求中启动交互式登录，
 临近过期时由该 provider 的 Pi OAuth refresh 契约在实例私有 credential store 中串行刷新。
 真实模型路径会使用 SmartPerfetto 共享 prompt、SQL/Skill、
-plan/hypothesis 和 report/claim-verification 管线。`SMARTPERFETTO_PI_AGENT_CORE_FAKE_STREAM=1`
+plan/hypothesis 和 finalization/report 管线。`SMARTPERFETTO_PI_AGENT_CORE_FAKE_STREAM=1`
 仅用于 smoke/test，不能代表真实分析效果。
 
 上面的 `openai-responses` 示例适合官方 OpenAI Responses API。接入只兼容
@@ -338,88 +372,39 @@ chat/completions 的 OpenAI-compatible gateway 时，把 JSON 里的 `api` 改�
 `AWS_*`、`GOOGLE_*` 或 `AZURE_OPENAI_*` 等 provider 专用变量放在该 profile 的
 custom 环境覆盖中。SmartPerfetto 会在创建 runtime 前清除其他 profile 的凭证，并只把
 当前选中 runtime 的 provider-scoped 云环境传给 Pi。
-Bedrock 为避免 AWS SDK 的默认凭证链重新读取进程环境，只接受 runtime 内显式的
-`AWS_BEARER_TOKEN_BEDROCK`，或 `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`
-（可带 `AWS_SESSION_TOKEN`）；`AWS_PROFILE`、ECS container credential、web identity
-和共享 config/credentials 文件模式会 fail closed。Vertex service-account 只检查当前
-profile 通过 `GOOGLE_APPLICATION_CREDENTIALS` 明确指定的精确文件，不探测用户目录 ADC。
+Bedrock 的凭据在进程内解析成显式 key 再交给 Pi，Pi 的 AWS client 不会自己再读进程环境：
+runtime 内的 `AWS_BEARER_TOKEN_BEDROCK`、AWS profile（每次请求严格按该 profile 读取共享
+config/credentials 文件），或 `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`（可带
+`AWS_SESSION_TOKEN`）；只启用 Bedrock 而没有指定任何凭据时，使用 AWS SDK 默认凭据链
+（共享文件、SSO、web identity、容器或实例角色）。默认凭据链会读进程 env，所以进程 env 中
+不属于当前选中配置的 AWS 凭据链变量会 fail closed。Vertex 使用当前配置
+`GOOGLE_APPLICATION_CREDENTIALS` 指定的文件；没有指定时使用 Google ADC。
 
-Provider Manager 里 Pi Agent Core 只对 custom provider 开放。删除 custom
-provider，或把 `SMARTPERFETTO_AGENT_RUNTIME` 切回 `claude-agent-sdk` /
-`openai-agents-sdk`，就是回滚路径。
+每种 Provider Manager profile 都在 Pi 上运行；显式 model JSON 只在需要覆盖自动换算时填写。
 
-OpenCode：
+OpenCode 与 Qoder 引擎已删除：`SMARTPERFETTO_AGENT_RUNTIME=opencode|qoder-agent-sdk` 映射为
+Pi。OpenCode 配置中的 OpenAI-compatible 字段（或 model JSON 中的 `baseURL` / `modelID` /
+`apiKey`）会换算为 Pi 的 Chat Completions 模型；Qoder 使用自己的服务，无法换算，需要改为
+Anthropic- 或 OpenAI-compatible endpoint。
 
-```bash
-SMARTPERFETTO_AGENT_RUNTIME=opencode
-# 推荐：需要 OpenCode-specific provider/model wiring 时使用
-SMARTPERFETTO_OPENCODE_MODEL_JSON='{"providerID":"smartperfetto","modelID":"your-model-id","baseUrl":"https://api.openai.com/v1","apiKeyEnv":"OPENAI_API_KEY","smallModel":"your-light-model"}'
-OPENAI_API_KEY=sk-your-provider-key
-# 可选：本地 checkout 或解包后的 npm package
-# SMARTPERFETTO_OPENCODE_SDK_MODULE_PATH=/absolute/path/to/@opencode-ai/sdk/dist/index.js
-# 可选：隔离 project 目录；不设置时 SmartPerfetto 会创建临时目录
-# SMARTPERFETTO_OPENCODE_PROJECT_DIR=/absolute/path/to/empty/project
-# 可选 runtime-level prompt；SmartPerfetto 分析契约仍来自 strategies
-# SMARTPERFETTO_OPENCODE_SYSTEM_PROMPT=
-```
+### 从本机 AI 工具导入 Provider
 
-也可以不设置 `SMARTPERFETTO_OPENCODE_MODEL_JSON`，直接用 OpenAI-compatible
-字段配置 OpenCode：
+已经用第三方 Key 配置过 Claude Code 或 Codex（包括通过 CC Switch）的，可以在 Provider 管理页点“从本机 AI 工具导入”。这个按钮只在 source / portable 本机模式显示。
 
-```bash
-SMARTPERFETTO_AGENT_RUNTIME=opencode
-OPENAI_BASE_URL=https://api.openai.com/v1
-OPENAI_API_KEY=sk-your-provider-key
-OPENAI_MODEL=your-model-id
-OPENAI_LIGHT_MODEL=your-light-model
-```
-
-Provider Manager 里 OpenCode 只对 custom provider 开放。SmartPerfetto 会用隔离
-HOME/config/project state 启动 OpenCode，禁用内建 file/shell/web/edit tools，并
-通过 request-scoped MCP bridge 暴露 SmartPerfetto trace tools。它不会读取你的个人
-OpenCode 登录态或 project extension。删除 custom provider，或把
-`SMARTPERFETTO_AGENT_RUNTIME` 切回 `claude-agent-sdk` / `openai-agents-sdk`，
-就是回滚路径。
+| 项目 | 行为 |
+|---|---|
+| 何时读取 | 只在你看过说明并点击“扫描”之后，启动时不会自动扫描 |
+| 读取内容 | `~/.claude/settings.json` 的 `env` 和 `model`；`~/.codex/config.toml` 的模型与 `model_providers`。分别遵循后端进程的 `CLAUDE_CONFIG_DIR`、`CODEX_HOME` |
+| 不读取 | CC Switch 数据库、Keychain、`.credentials.json`、`auth.json`、环境变量；不运行 `apiKeyHelper` |
+| 无法导入 | 官方订阅登录、`env_key` 或 `apiKeyHelper` 提供的密钥、CC Switch 路由模式（配置里只有 `PROXY_MANAGED` 占位符），这些情况请手动添加 |
+| 密钥去向 | 不会发到页面。系统原生确认框显示端点和模型，确认后明文保存到本机 `providers.json`，文件权限 `0600`（Windows 由用户目录权限保护） |
+| 导入之后 | 自动测试连接，由你决定是否启用；这是一次性复制，之后修改原工具配置不会同步 |
 
 ### 运行时与 Provider 诊断
 
-Claude Code 的本地登录态不能作为 SmartPerfetto SDK 已配置的依据。第三方 endpoint 的地址、API key/token 和模型也需要显式配置。SmartPerfetto 不会自动读取 Codex CLI、Gemini CLI 或个人 OpenCode 登录态；那些工具管理的是各自 CLI 的配置文件。`opencode` runtime 只通过 Provider Manager 或 env 显式配置。Qoder 是显式 runtime 集成：安装可选 SDK 后，`qoder-agent-sdk` 可使用本机 `qodercli` 登录态或显式 PAT。
+Claude Code 的本地登录态不能作为 SmartPerfetto 已配置的依据。第三方 endpoint 的地址、API key/token 和模型也需要显式配置。SmartPerfetto 不会自动读取 Codex CLI、Gemini CLI、OpenCode 或 Qoder 的登录态；那些工具管理的是各自 CLI 的配置文件。
 
-Qoder Agent SDK：
-
-```bash
-# 显式安装前先审阅并接受 Qoder SDK/CLI 条款。
-# 使用预装兼容 CLI 时，可先设置 QODER_SKIP_DOWNLOAD=1。
-npm --prefix backend run qoder:install -- --accept-terms
-SMARTPERFETTO_AGENT_RUNTIME=qoder-agent-sdk
-# 可选 PAT；不设置时使用本机 qodercli 登录态。
-# QODER_PERSONAL_ACCESS_TOKEN=your_qoder_pat
-# 可选预装 executable 路径。
-# QODERCLI_PATH=/absolute/path/to/qodercli
-# 可选：从绝对路径加载兼容 SDK entry。
-# SMARTPERFETTO_QODER_SDK_MODULE_PATH=/absolute/path/to/qoder-sdk/dist/index.js
-# 可选 BYOK：三项必须一起配置；base URL、style 和 light model 可省略。
-# BYOK 只配置模型 provider，不替代上面的 Qoder PAT/qodercli 认证。
-# QODER_MODEL=deepseek-flash
-# QODER_LIGHT_MODEL=deepseek-flash
-# QODER_BYOK_API_KEY=your_model_provider_api_key
-# QODER_BYOK_PROVIDER=deepseek
-# QODER_BYOK_BASE_URL=https://api.deepseek.com/v1
-# QODER_BYOK_STYLE=openai
-```
-
-全局 npm CLI 需要把 peer 与 SmartPerfetto 一起安装：
-`npm install -g @gracker/smartperfetto @qoder-ai/qoder-agent-sdk`。
-
-默认 Docker 和 portable 产物不会安装 Qoder SDK。若要在这些部署形态中
-使用，需要在接受条款后构建显式安装 optional peer 的自定义产物。Provider
-Manager 只允许 custom profile 选择 Qoder，并要求 `qoderAccessToken` 或
-`qoderCliPath`；env 模式可以回退到本机 `qodercli` 登录态。custom Qoder
-profile 还可以通过 `custom.envOverrides` 设置 `QODER_BYOK_API_KEY`、
-`QODER_BYOK_PROVIDER`、`QODER_BYOK_BASE_URL` 和 `QODER_BYOK_STYLE`；这些键
-不会被其他 runtime 接受，CLI/module/worker path 也不能经此入口覆盖。
-
-接入 Gemini 等 provider 时，如果账号只提供 OpenAI-compatible API，可以直接使用 `openai-agents-sdk`；如果该接口的 streaming tool call 不稳定，再让代理层暴露 Anthropic Messages 兼容接口，然后配置：
+接入 Gemini 等 provider 时，如果账号只提供 OpenAI-compatible API，可以直接配置 `OPENAI_*`；如果该接口的 streaming tool call 不稳定，再让代理层暴露 Anthropic Messages 兼容接口，然后配置：
 
 ```bash
 ANTHROPIC_BASE_URL=http://localhost:3000
@@ -440,7 +425,7 @@ curl -H "Authorization: Bearer <backend-token>" http://localhost:3000/api/runtim
 |---|---|
 | `aiEngine.credentialSource` | `provider-manager` 表示 UI provider 正在生效；`env-or-default` 表示使用 env/默认配置，不代表凭据已配置 |
 | `aiEngine.providerOverridesEnv` | `true` 表示 `.env` 修改不会影响当前分析，除非停用 active provider |
-| `aiEngine.runtime` | 只能是 `claude-agent-sdk`、`openai-agents-sdk`、`pi-agent-core`、`opencode` 或 `qoder-agent-sdk`，不是 provider 名称 |
+| `aiEngine.runtime` | 正常为 `pi-agent-core`，不是 provider 名称；`aiEngine.diagnostics.modelUnavailableReason` 说明旧配置为何无法换算 |
 | `aiEngine.providerMode` | 显示实际连接族，例如 `anthropic_compatible_proxy` 或 `openai_chat_completions_compatible` |
 | `aiPolicy.aiEnabled` / `aiEngine.aiEnabled` | `false` 表示后端禁止模型分析；`aiPolicy.disabledReason` 会说明来源 |
 
@@ -452,11 +437,9 @@ curl -H "Authorization: Bearer <backend-token>" http://localhost:3000/api/runtim
 | `anthropic_compatible_proxy` | 使用 `ANTHROPIC_BASE_URL` 接入 Claude Code / Anthropic 兼容 provider 或代理 |
 | `aws_bedrock` | 使用 AWS Bedrock |
 | `google_vertex` | 使用 Google Vertex AI |
-| `openai_responses` | 使用 OpenAI Agents SDK + Responses API |
-| `openai_chat_completions_compatible` | 使用 OpenAI Agents SDK + Chat Completions-compatible endpoint |
-| `pi-agent-core` | 使用 Pi Agent Core custom model JSON 和共享 SmartPerfetto 分析管线 |
-| `opencode` | 使用 OpenCode custom model JSON 或 OpenAI-compatible 字段，并复用共享 SmartPerfetto 分析管线 |
-| `qoder` | 通过本机 `qodercli` 登录态、PAT 或显式 CLI path 使用 opt-in Qoder Agent SDK |
+| `openai_responses` | 使用 OpenAI Responses API |
+| `openai_chat_completions_compatible` | 使用 Chat Completions-compatible endpoint |
+| `pi-agent-core` | 使用 Pi Agent Core（由 provider、env 或显式 model JSON 得到模型）和共享 SmartPerfetto 分析管线 |
 | `unconfigured` | 没有显式 provider 凭证；分析前需配置 API key/token 或支持的云平台认证 |
 
 ### 临时禁用模型分析
@@ -469,7 +452,7 @@ SMARTPERFETTO_AI_ENABLED=false
 
 未设置该变量时默认启用 AI。显式值接受 `1/0`、`true/false`、`yes/no`、`on/off`、`enabled/disabled`；无效值会 fail closed，也就是按禁用处理，并在 `/api/runtime-health` 的 `aiPolicy.env.valid=false`（需鉴权）和 `smp doctor` 中暴露原因。
 
-禁用后仍可用：trace 上传/读取、SQL 查询、capture config proposal、Android capture（不带 `--analyze`）、报告读取、Provider profile 列表/编辑/激活/runtime 切换，以及确定性 Skill（Skill 步骤都不调用模型）。会被阻断：agent analyze/resume、场景还原冷启动、Provider connection test、`smp provider test`、`smp capture android --analyze`。阻断响应统一包含 `code: "AI_DISABLED"` 和 `retryable: false`。只降级、不阻断：Critical path 等待链分析照常返回，其 AI 总结（feature `critical_path_ai_summary`）改为规则兜底总结，并通过 `aiSummary.fallbackReason: "ai_disabled"` 和 `aiSummary.warnings` 说明原因。
+禁用后仍可用：trace 上传/读取、SQL 查询、capture config proposal、Android capture（不带 `--analyze`）、报告读取、Provider profile 列表/编辑/激活，以及确定性 Skill（Skill 步骤都不调用模型）。会被阻断：agent analyze/resume、场景还原冷启动、Provider connection test、`smp provider test`、`smp capture android --analyze`。阻断响应统一包含 `code: "AI_DISABLED"` 和 `retryable: false`。只降级、不阻断：Critical path 等待链分析照常返回，其 AI 总结（feature `critical_path_ai_summary`）改为规则兜底总结，并通过 `aiSummary.fallbackReason: "ai_disabled"` 和 `aiSummary.warnings` 说明原因。
 
 三个辅助 AI 总结只降级、不阻断，也都走同一个隔离的单轮模型调用（无工具、无 MCP、不读用户设置、不落会话），跟随调用者的 Provider Manager 配置：
 
@@ -479,11 +462,13 @@ SMARTPERFETTO_AI_ENABLED=false
 | `flamegraph_ai_summary` | `POST /api/flamegraph/:traceId/analyze` | 规则兜底总结，`aiSummary.fallbackReason` + `warnings` |
 | `comparison_ai_conclusion` | 分析结果对比的 AI 结论 | 确定性对比结论，`uncertainty` 写明原因 |
 
-除 AI 开关外，模型调用还要求：调用者有 `agent:run` 权限（只有 `trace:read` 的 viewer 得到 `fallbackReason: "permission_denied"`；对比结论沿用创建对比所需的 `comparison:create`），当前 Provider 是 Claude Agent SDK runtime（对比结论另外支持 OpenAI runtime；其他 runtime 一律降级），以及已配置凭证。`SMARTPERFETTO_COMPARISON_AI_DISABLED=true` 只关闭对比结论，与全局开关同时生效。超时分别由 `CRITICAL_PATH_AI_TIMEOUT_MS`、`FLAMEGRAPH_AI_TIMEOUT_MS`（默认 60000）控制。火焰图的热点分析优先使用 Rust 分析器（`FLAMEGRAPH_ANALYZER_BIN` 指定可执行文件，`FLAMEGRAPH_ANALYZER_TIMEOUT_MS` 默认 60000），不可用时回退到 TypeScript 实现，见 [Critical path 与火焰图](critical-path-and-flamegraph.md)。
+除 AI 开关外，模型调用还要求：调用者有 `agent:run` 权限（只有 `trace:read` 的 viewer 得到 `fallbackReason: "permission_denied"`；对比结论沿用创建对比所需的 `comparison:create`），当前 Provider 能解析出 Pi 模型，以及已配置凭证。`SMARTPERFETTO_COMPARISON_AI_DISABLED=true` 只关闭对比结论，与全局开关同时生效。超时分别由 `CRITICAL_PATH_AI_TIMEOUT_MS`、`FLAMEGRAPH_AI_TIMEOUT_MS`（默认 60000）控制。火焰图的热点分析优先使用 Rust 分析器（`FLAMEGRAPH_ANALYZER_BIN` 指定可执行文件，`FLAMEGRAPH_ANALYZER_TIMEOUT_MS` 默认 60000），不可用时回退到 TypeScript 实现，见 [Critical path 与火焰图](critical-path-and-flamegraph.md)。
 
 ## 分析预算与超时
 
 慢模型或本地模型通常需要更长的 per-turn timeout：
+
+Pi 默认不限制整次分析总耗时；总时长及每轮耗时限制均未配置时，可持续分析大 trace。下例是主动设置上限的示例，轮次、费用、上下文限制与 provider 流 idle 恢复仍生效。可用**总结现有结果**提前结束取证并总结已有证据；**停止**则取消运行。
 
 ```bash
 AGENT_FULL_REQUEST_TIMEOUT_MS=1200000
@@ -507,10 +492,7 @@ OPENAI_CLASSIFIER_TIMEOUT_MS=30000
 ```
 
 共享的 `AGENT_*` 安全上限适用于激活的 Provider profile；runtime-specific 值可在
-直接 env provider 路径中覆盖。`*_FULL_REQUEST_TIMEOUT_MS` 是 full 分析的绝对墙钟上限，默认 20 分钟；即使
-`maxTurns × per-turn timeout` 更大也不会超过它。`*_STREAM_IDLE_TIMEOUT_MS`
-限制 provider 连续无流事件的时间，默认 5 分钟；触发时后端会取消 SDK 与当前
-工具调用，并把已收集证据作为 `partial` 结果正常走完终态事件。
+直接 env provider 路径中覆盖。Pi 的 `*_FULL_REQUEST_TIMEOUT_MS` 仅在显式配置时限制总时长，默认无总时长上限；显式的 `maxTurns × per-turn timeout` 估算不能超过已配置总上限。`*_STREAM_IDLE_TIMEOUT_MS` 限制 provider 连续无流事件的时间，默认 5 分钟；Pi 会仅中止本次 SDK 请求，等待清理后在同一 transcript 上有界恢复，不重复已完成的工具调用；额度耗尽才以部分结果结束。以下 OpenAI/Claude 旧 runtime 的 20 分钟默认上限、延期与历史回放约束仍保留。
 OpenAI runtime 的 `maxTurns × per-turn timeout`（full 模式再受上面的绝对上限约束）只是初始截止时间：
 每返回一次工具结果，截止时间按最近几轮中最慢的一轮向后顺延；到点时若 provider 仍在输出正文、推理或工具参数，
 则按一个 per-turn 步长有界延期。`AGENT_MAX_RUN_TIMEOUT_MS` / `OPENAI_MAX_RUN_TIMEOUT_MS`（默认 60 分钟）限制延期后的
@@ -520,10 +502,10 @@ OpenAI runtime 的 `maxTurns × per-turn timeout`（full 模式再受上面的�
 `AGENT_MAX_HISTORY_BYTES` / `OPENAI_MAX_HISTORY_BYTES` 默认 4 MiB，只限制本轮续写/恢复调用可重发的
 当前 run transcript，超出时不会完整重发；Artifact、DataEnvelope、报告和证据来源不会因此被截断。
 
-`SMARTPERFETTO_REVIEW_STOP_WATCHDOG_MS`（默认 15000，不低于 10000，高于 SQLite 5 秒 busy
-timeout）限制用户停止核验（Web、对话或 CLI Ctrl-C）之后 run 保存结论可用的时间，只在这类停止时
-启动。到时仍未保存时，用户读到的结论作为未核验、不完整的回合保留（私有知识或授权已撤销时除外），
-然后停止 run；CLI 则停止本轮且不保存。
+`SMARTPERFETTO_REVIEW_STOP_WATCHDOG_MS`、`SMARTPERFETTO_FINAL_SUBMISSION` 和
+`SMARTPERFETTO_CONCLUSION_AUTHORING` 已废弃。分析交付普通 assistant 回答，之后不再有复核步骤，
+停止即取消 run。看门狗变量不再读取；final submission 或声明语法变量只告警一次并回退到
+`assistant_text`。它们都不会导致启动或运行失败，可从 `.env` 中删除。
 
 分析模式由请求体 `options.analysisMode` 控制：
 
@@ -535,8 +517,7 @@ timeout）限制用户停止核验（Web、对话或 CLI Ctrl-C）之后 run 保
 
 100/50 是单次调查的安全预算，不是需要用满的目标。预算大于一时预留一次无工具总结，
 触顶后说明已有发现、证据不足和下一步；总结仍为部分完成。取消、超时、权限失效和
-费用限制不会因为收尾而被绕过。OpenCode 的轮次控制基于异步观察，可能过冲，实际轮数
-会保留。具体边界见 [轮次预算与收尾](../architecture/agent-runtime.md#轮次预算与收尾)。
+费用限制不会因为收尾而被绕过。具体边界见 [轮次预算与收尾](../architecture/agent-runtime.md#轮次预算与收尾)。
 
 后续提问默认继承有界历史摘要，并可按需回查完整旧轮；来源、用户或 Trace 的权限边界
 不会因历史继承而扩大。更早正文不需要每轮全部发送给模型。
@@ -765,26 +746,69 @@ SmartPerfetto 没有内置的请求限流，也不读取旧文档列出的
 `SMARTPERFETTO_API_KEY`），并在反向代理或 API 网关层做限流。Enterprise workspace 的
 trace 大小、并发 run 与每月 run 配额只约束分析资源，不是按请求计数的限流。
 
+## Perfetto 对话实验
+
+此入口默认关闭。仅在受信、单用户的 macOS arm64 源码环境中使用，服务需绑定
+`127.0.0.1`，并处于无 API 密钥的本地模式。请勿经公网、共享反向代理或隧道暴露服务。
+Docker、Portable 和企业 OIDC 环境下入口不可用。
+
+| 后端环境变量 | 配置 |
+|---|---|
+| `SMARTPERFETTO_PERFETTO_CHAT` | 设置为 `1` 启用，重新启动 `./start.sh` 或 `./scripts/start-dev.sh`。 |
+| `SMARTPERFETTO_PERFETTO_CHAT_BASE_URL` | 支持工具调用和流式输出的 OpenAI-compatible Chat Completions API 根地址。接受 HTTPS 或 `http://127.0.0.1`。 |
+| `SMARTPERFETTO_PERFETTO_CHAT_MODEL` | 此实验固定使用的模型 ID。 |
+| `SMARTPERFETTO_PERFETTO_CHAT_API_KEY` | 此模型的服务端密钥。 |
+| `SMARTPERFETTO_PERFETTO_CHAT_SKILL_DIR` | [Perfetto-Skills 固定版本](https://github.com/Gracker/Perfetto-Skills/tree/3afbec19393b21dc2d83c4659327fd6440776ac6/skills/perfetto-performance-analysis) 中完整 `skills/perfetto-performance-analysis` 目录的绝对路径。 |
+| `SMARTPERFETTO_PERFETTO_CHAT_PYTHON` | 本机 Python 3.11 或更新版本的可执行文件绝对路径。 |
+| `SMARTPERFETTO_PERFETTO_CHAT_PROCESSOR` | 本机 Trace Processor 的绝对路径，需匹配固定 Skills 目录中 `references/trace-processor-lock.json` 的 mac-arm64 SHA-256。 |
+
+先在服务启动前按公开 Skill 的说明安装文件和匹配的 Processor。服务会验证整套
+Skills 和 Processor，运行时读取已验证的本地副本。修改配置或修复依赖后重新启动。
+只有模型配置也可以普通对话。附加 Trace 需完整环境，且首版支持不超过 256 MiB、
+允许分享及下载的本地单文件。该实验有独立的模型配置、对话和会话限额。
+
+点击侧栏的「Perfetto 对话」。已打开 Trace 时会返回 Viewer 并显示右侧页签，
+可明确附加当前 Trace，再切换本轮关注范围。未打开 Trace 时进入独立对话页。
+可以直接打字，也可以点一个示例问题，改好再发送。普通问答适合了解概念和操作。
+要查本次录制的数据，请先附加 Trace。「跟随当前选区」会在发送时读取选中的事件或区间，
+没有可用选区时使用整份 Trace。「当前可视范围」使用时间线上正显示的时间段。
+确认附加前，界面会展示模型服务地址。Trace 文件留在本机，
+查询结果和选区信息可能发送给该服务。确认后会开启绑定这份 Trace 的新会话。
+附加前的问答仍可在当前面板查看；新会话只接收附加后的问题。
+依赖前置结果的汇总（例如启动证据矩阵）由完整 Skill 执行，以便用实际观测值回答。
+展开「查看已执行的查询」可查看本轮保留下来的查询名和返回行数。零行表示这次查询没有匹配项。判断是否真的没有发生，还要看录制是否覆盖了所需的数据。
+展开「时间线证据」可按相对录制起点的时间和查询名选择区间，点击后在 Viewer 中定位。
+会话保存在进程内，刷新与重启后可新建对话。
+
 ## Runtime 与 Provider 的边界
 
-`SMARTPERFETTO_AGENT_RUNTIME` 只表示后端编排 runtime，只接受 `claude-agent-sdk`、`openai-agents-sdk`、`pi-agent-core`、`opencode` 或 `qoder-agent-sdk`。Provider 名称不能写在这里：例如 DeepSeek 应配置为 Claude/Anthropic-compatible provider，OpenAI/Ollama 应配置为 OpenAI Agents SDK provider，Pi Agent Core/OpenCode/Qoder 应配置为 custom provider 或对应 env block。
+后端编排 runtime 固定为 Pi Agent Core；provider 只决定 endpoint、模型和凭据。`SMARTPERFETTO_AGENT_RUNTIME` 已废弃：只接受曾经有效的 runtime 名称（`claude-agent-sdk`、`openai-agents-sdk`、`pi-agent-core`、`opencode`、`qoder-agent-sdk`），全部映射为 Pi 并提示一次废弃；未知值（例如 `deepseek` 这类 provider 名称）仍会报错。
+
+## Pi 分析开关
+
+默认值适用于绝大多数部署，只在排障或灰度时修改：
+
+| 变量 | 默认 | 作用 |
+|---|---|---|
+| `SMARTPERFETTO_RUN_SUPPLEMENT` | 开启 | 分析进行中接收用户补充说明；设为 `false` 关闭 |
+| `SMARTPERFETTO_EVIDENCE_FIRST` | 关闭 | 设为 `true` 后，声明了 `evidence_first` 的场景先运行入口 Skill；目前只有 ANR 场景声明 |
+| `SMARTPERFETTO_INVESTIGATION_ACQUISITION_STATUS` | 开启 | 第 1 次请求的调查要求附带采集状态；设为 `false` 关闭 |
+| `SMARTPERFETTO_SKILL_RESULT_FACTS` | 开启 | Skill 结果附带列语义说明和规则事实；设为 `false` 关闭 |
 
 ## Runtime 并发候选准入
 
 发布配置默认不启用任何性能并发候选。只有维护者完成对应的确定性与真实 provider A/B 后，才可在目标 backend 进程上设置：
 
 ```bash
-SMARTPERFETTO_ADMITTED_RUNTIME_CANDIDATES=task4,task6
+SMARTPERFETTO_ADMITTED_RUNTIME_CANDIDATES=task4,task7
 ```
 
-该变量只接受 `task4`、`task5`、`task6`、`task7`、`task8`、`task9` 的逗号列表。值不能包含前后或分项空白、重复项、空项或未知项；任一问题都会让整个值 fail closed 为“无候选获准”。它是维护者部署边界，不属于 Provider Manager、UI 或 provider credential env。benchmark 产物也不会自动修改或激活它。
+该变量只接受 `task4`、`task5`、`task6`、`task7` 的逗号列表；随 OpenCode、Qoder 引擎删除的 `task8`、`task9` 已是未知项。值不能包含前后或分项空白、重复项、空项或未知项；任一问题都会让整个值 fail closed 为“无候选获准”。它是维护者部署边界，不属于 Provider Manager、UI 或 provider credential env。benchmark 产物也不会自动修改或激活它。
 
-- `task4`：五个 runtime 复用 quick evidence/focus 预取。
-- `task5`：五个 runtime 允许已标记的可交换只读工具做有界重叠；其余工具仍独占。
-- `task6`：Claude/OpenAI 重叠独立 preflight。
+- `task4`：各 runtime 复用 quick evidence/focus 预取。
+- `task5`：各 runtime 允许已标记的可交换只读工具做有界重叠；其余工具仍独占。
+- `task6`：Claude/OpenAI 重叠独立 preflight（Pi 不适用）。
 - `task7`：Pi 并发加载独立 SDK/provider，并在 quick 模式启用 parallel batch 调度；descriptor/tool gate 仍串行独占工作。
-- `task8`：OpenCode 并行观察 messages/status 并自适应轮询。
-- `task9`：Qoder 重叠 Skill registry 与 SDK 启动。
 
 `task5` 已获准时，安全只读并发默认开启；下面的变量只能把它回滚为独占，不能在缺少 `task5` 准入时强行开启：
 
@@ -792,7 +816,7 @@ SMARTPERFETTO_ADMITTED_RUNTIME_CANDIDATES=task4,task6
 SMARTPERFETTO_SAFE_TOOL_CONCURRENCY=false
 ```
 
-当前发布默认保持串行，因为五个真实 adapter 的确定性准入为 `NOT CONFIGURED`，真实 provider base/candidate A/B 尚未执行，准入结论为 `INCONCLUSIVE`。执行 guard、processor 创建 single-flight、缓存失败重试、取消清理和内部性能 receipt 等 correctness/observability 修复不受候选开关影响。
+当前发布默认保持串行，因为各真实 adapter 的确定性准入为 `NOT CONFIGURED`，真实 provider base/candidate A/B 尚未执行，准入结论为 `INCONCLUSIVE`。执行 guard、processor 创建 single-flight、缓存失败重试、取消清理和内部性能 receipt 等 correctness/observability 修复不受候选开关影响。
 
 ### 有范围的本地 benchmark
 
@@ -803,8 +827,8 @@ cd backend
 npm run benchmark:agent-latency -- \
   --base-url http://127.0.0.1:10000 \
   --candidate-url http://127.0.0.1:10001 \
-  --runtime openai-agents-sdk \
-  --candidate task6 \
+  --runtime pi-agent-core \
+  --candidate task7 \
   --candidate-config-fingerprint <lowercase-hex-fingerprint> \
   --output-run-nonce <lowercase-hex-nonce> \
   --output-dir test-output/runtime-concurrency/<fresh-run> \
@@ -820,8 +844,8 @@ cd backend
 npm run benchmark:agent-latency -- \
   --base-url http://127.0.0.1:10000 \
   --candidate-url http://127.0.0.1:10001 \
-  --runtime openai-agents-sdk \
+  --runtime pi-agent-core \
   --output-dir test-output/runtime-concurrency/<fresh-diagnostic>
 ```
 
-RunManifest 内的 `RuntimePerformance` receipt 是内部证据；公开 SSE 不包含可用于准入的 model、provider snapshot、provider usage 或 performance 字段。确定性 gate 也不等于真实 provider：若凭据、SDK 或本地登录态不可用，分别记录 `NOT AVAILABLE` 或 `NOT CONFIGURED`。Qoder 除 BYOK provider key 外还必须有 PAT 或本机 `qodercli` 登录态；BYOK 本身不能证明 Qoder 可运行。
+RunManifest 内的 `RuntimePerformance` receipt 是内部证据；公开 SSE 不包含可用于准入的 model、provider snapshot、provider usage 或 performance 字段。确定性 gate 也不等于真实 provider：若凭据、SDK 或本地登录态不可用，分别记录 `NOT AVAILABLE` 或 `NOT CONFIGURED`。

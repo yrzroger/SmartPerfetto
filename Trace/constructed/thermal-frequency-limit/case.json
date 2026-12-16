@@ -50,7 +50,7 @@
     "generator_version": 1,
     "seed": "thermal-frequency-limit-v1",
     "output": "Trace/.generated/constructed/thermal-frequency-limit/trace.pftrace",
-    "runtime_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d"
+    "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
   },
   "coverage": {
     "skills": [
@@ -838,6 +838,7 @@
           "performance_summary",
           "buffer_tx_performance_fallback",
           "smoothness_basis",
+          "flutter_swap_touch_gaps",
           "input_data_fallback_view",
           "input_data_check",
           "input_latency_summary",
@@ -869,6 +870,7 @@
           "performance_summary",
           "buffer_tx_performance_fallback",
           "smoothness_basis",
+          "flutter_swap_touch_gaps",
           "input_data_fallback_view",
           "input_data_check",
           "input_latency_summary",

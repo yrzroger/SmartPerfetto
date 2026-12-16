@@ -4,6 +4,7 @@
 
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {createRuntimePerformanceRecorder} from '../../agentRuntime/runtimePerformance';
+import {assertRuntimeTaskWorkRemaining, ensureRuntimeAdmission} from '../../agentRuntime/runtimeTaskDeadline';
 import {createRuntimePerformanceScope, resolveRuntimePerformanceRecorder, sameRuntimePerformanceIdentity} from '../../agentRuntime/runtimePerformanceContext';
 import {createAnalysisHistoryReader, withAnalysisHistoryReader} from '../../agentRuntime/analysisHistory';
 import type {AnalysisOptions, AnalysisResult, IOrchestrator} from '../../agent/core/orchestratorTypes';
@@ -14,7 +15,6 @@ import {
 } from '../../services/security/codeAwareOutputRegistry';
 import {projectOwnerCodeAwareStreamingUpdate} from '../../services/security/codeAwareStreamingUpdateProjection';
 import {
-  projectOwnerProvisionalConclusion,
   projectOwnerStructuredValue,
   projectOwnerAnalysisResult,
 } from '../../services/security/privateAnalysisProjection';
@@ -27,8 +27,6 @@ import {resolveKnowledgeScope} from '../../services/scopedKnowledgeStore';
 import {takeFinalizationContext} from '../../agentRuntime/analysisFinalizationContext';
 import {createRuntimeEvidenceContext, type RuntimeEvidenceBinding, type RuntimeEvidenceContext} from '../../agentRuntime/runtimeEvidenceContext';
 import {finalizeAnalysisResult, type FinalizedAnalysisResult} from '../../services/finalizeAnalysisResult';
-import {finalReviewProgressUpdate} from '../../services/finalizationProgress';
-import type {OutputLanguage} from '../../agentv3/outputLanguage';
 import {createAnswerDraftRelay} from '../../services/answerDraftRelay';
 import {loadPromptTemplate, renderTemplate} from '../../agentv3/strategyLoader';
 import {validateDataEnvelope, type DataEnvelope} from '../../types/dataContract';
@@ -45,6 +43,9 @@ import {
 } from '../application/conversationSessionService';
 import {analysisHasPrivateContext} from '../../services/security/analysisPrivateContext';
 import {withDurableLearningPermission} from '../../services/security/durableLearning';
+import {getTraceProcessorService} from '../../services/traceProcessorService';
+import {prepareAnalysisRunTraceProcessorLeases, type AnalysisRunTraceProcessorLeases} from '../../services/analysisRunTraceProcessorLease';
+import {runTraceIdentity} from '../../agentRuntime/runtimeTraceAttachment';
 
 export interface OrchestratorConversationRuntimeOptions {
   analysisOptions?: Omit<AnalysisOptions, 'analysisMode' | 'runId'>;
@@ -143,7 +144,7 @@ export class OrchestratorConversationRuntimeAdapter implements ConversationRunti
 
   private async finalizeRuntimeResult(result: AnalysisResult, input: ConversationRuntimeInput,
     state: ConversationExecution, dataEnvelopes: DataEnvelope[],
-    onRuntimeSettled?: () => void, outputLanguage: OutputLanguage = 'zh-CN', privateKnowledge = false,
+    onRuntimeSettled?: () => void,
   ): Promise<FinalizedAnalysisResult> {
     const context = takeFinalizationContext(result);
     let transferred = false;
@@ -157,18 +158,6 @@ export class OrchestratorConversationRuntimeAdapter implements ConversationRunti
           ...(state.analysisContextFingerprint !== undefined ? {analysisContextFingerprint: state.analysisContextFingerprint} : {}),
           isCurrent: () => this.isCurrent(input, state), assertAuthorized: state.assertAuthorized},
         conversation: {fallbackQuestion: input.query, evidence: projectEvidence(result)},
-        onProgress: event => {
-          if (this.isCurrent(input, state)) input.onUpdate?.(finalReviewProgressUpdate(event, outputLanguage));
-        },
-        // The session service owns the stop state; this only forwards its signal.
-        ...(input.reviewStopSignal ? {reviewStopSignal: input.reviewStopSignal} : {}),
-        // Same owner projection as the terminal message, applied while this
-        // run's output guards are still registered.
-        onProvisionalAnswer: answer => {
-          if (!this.isCurrent(input, state) || !input.onProvisionalAnswer) return false;
-          return input.onProvisionalAnswer({message: projectOwnerProvisionalConclusion(privateKnowledge,
-            state.runtimeSessionId, answer.conclusion, outputLanguage)}) !== false;
-        },
       });
       this.assertActive(input, state);
       if (!finalized.conversationOutcome) throw new Error('conversation_finalization_outcome_missing');
@@ -179,6 +168,7 @@ export class OrchestratorConversationRuntimeAdapter implements ConversationRunti
   }
 
   async run(input: ConversationRuntimeInput): Promise<ConversationRuntimeOutcome> {
+    const admittedAt = input.admittedAt ?? Date.now();
     const state = this.createExecution(input);
     const {runtimeSessionId} = state;
     const analysisOptions = this.options.analysisOptions ?? {};
@@ -237,20 +227,25 @@ export class OrchestratorConversationRuntimeAdapter implements ConversationRunti
         answerDraft?.accept(update);
         return;
       }
-      // The answer reaches clients only as provisional_answer and run_completed;
-      // the runtime's own conclusion would be a second, unfinalized source.
+      // The answer reaches clients only as run_completed; the runtime's own
+      // conclusion would be a second, unfinalized source.
       if (update.type === 'conclusion') return;
       const safeUpdate = projectOwnerCodeAwareStreamingUpdate(runtimeSessionId, update, privateKnowledge, outputLanguage);
       if (safeUpdate) input.onUpdate?.(safeUpdate);
     };
     this.orchestrator.on('update', onUpdate);
+    let taskAdmission: ReturnType<typeof ensureRuntimeAdmission> | undefined;
     try {
       this.assertActive(input, state);
       // History questions are registered by the runtime's history reader on every read.
       if (privateKnowledge) registerPrivateAnalysisQueryForEcho(runtimeSessionId, input.query);
-      const options: AnalysisOptions = {...analysisOptions, selectionContext: input.selectionContext, analysisMode: 'fast',
+      let options: AnalysisOptions = {...analysisOptions, selectionContext: input.selectionContext, analysisMode: 'fast',
         ...(input.sourceDepth ? {sourceDepth: input.sourceDepth} : {}),
         assistantSurface: 'conversation', conversationTraceAttached: input.traceContext.kind === 'attached', runId: input.runId};
+      taskAdmission = ensureRuntimeAdmission(options, {runId: input.runId, sessionId: runtimeSessionId,
+        admittedAt, ownerSignal: state.controller.signal, assertCurrent: () => this.assertActive(input, state)});
+      options = taskAdmission.options;
+      assertRuntimeTaskWorkRemaining(taskAdmission.admission.task);
       const scope = {logicalSessionId: input.sessionId, traceId, options};
       evidenceContext = this.evidenceContexts.get(input.sessionId);
       if (!evidenceContext?.matches(scope)) {
@@ -262,6 +257,7 @@ export class OrchestratorConversationRuntimeAdapter implements ConversationRunti
         signal: state.controller.signal, assertAuthorized: () => this.assertActive(input, state)});
       const artifacts = await evidenceBinding.describeArtifacts();
       this.assertActive(input, state);
+      assertRuntimeTaskWorkRemaining(taskAdmission.admission.task);
       let prompt = buildConversationPrompt({question: input.query, history: [], historyTurns: [],
         traceContext: input.traceContext, outputLanguage});
       if (artifacts.artifacts.length > 0) {
@@ -278,14 +274,42 @@ export class OrchestratorConversationRuntimeAdapter implements ConversationRunti
         withAnalysisHistoryReader(evidenceBinding.options, historyReader, {includeSourceDerived}),
         input.privateContext,
       );
-      const analysis = performanceScope.run(() => this.updateExecution.run(state, () => this.orchestrator.analyze(prompt,
-        runtimeSessionId, traceId, runtimeOptions))
-        .then(result => this.finalizeRuntimeResult(result, input, state, dataEnvelopes,
-          () => {
-            this.orchestrator.off('update', onUpdate);
-            this.assertActive(input, state);
-            answerDraft?.settle();
-          }, outputLanguage, privateKnowledge))
+      assertRuntimeTaskWorkRemaining(taskAdmission.admission.task);
+      const task = taskAdmission.admission.task;
+      const analysis = performanceScope.run(() => this.updateExecution.run(state, async () => {
+        let leases: AnalysisRunTraceProcessorLeases | undefined;
+        const assertCurrent = () => this.assertActive(input, state);
+        try {
+          const identity = runTraceIdentity(traceId, runtimeOptions);
+          if (identity.currentTraceId) {
+            assertRuntimeTaskWorkRemaining(task);
+            leases = await prepareAnalysisRunTraceProcessorLeases({service: getTraceProcessorService(),
+              scope: resolveKnowledgeScope(analysisOptions), runId: input.runId, sessionId: runtimeSessionId,
+              currentTraceId: identity.currentTraceId, referenceTraceId: identity.referenceTraceId,
+              signal: state.controller.signal, assertCurrent,
+              onInvalidated: error => state.controller.abort(error)});
+            assertCurrent();
+            assertRuntimeTaskWorkRemaining(task);
+          }
+          const analyzeAndFinalize = async () => {
+            assertCurrent();
+            assertRuntimeTaskWorkRemaining(task);
+            const result = await this.orchestrator.analyze(prompt, runtimeSessionId, traceId, runtimeOptions);
+            // The existing finalization boundary takes and disposes a late
+            // private context before it rejects a cancelled/superseded owner.
+            return this.finalizeRuntimeResult(result, input, state, dataEnvelopes, () => {
+              this.orchestrator.off('update', onUpdate);
+              this.assertActive(input, state);
+              answerDraft?.settle();
+            });
+          };
+          return await (leases ? leases.run(analyzeAndFinalize) : analyzeAndFinalize());
+        } finally {
+          // This belongs to the physical promise, not awaitExecution's Stop
+          // race. A late prepare releases only the old run's exact group.
+          leases?.release();
+        }
+      })
         .finally(() => {
           evidenceBinding?.release();
           // Physical sessions are unique: late cleanup cannot touch a newer turn.
@@ -316,6 +340,7 @@ export class OrchestratorConversationRuntimeAdapter implements ConversationRunti
       // The conversation service projects the failure (`projectAnalysisFailure`) under this run's guard.
       throw error;
     } finally {
+      taskAdmission?.disposeOwned();
       const activity = performanceScope.dispose();
       // Cancellation may close an unfinished call. Publish its frozen facts only
       // to the same still-authorized product run, never to a successor.

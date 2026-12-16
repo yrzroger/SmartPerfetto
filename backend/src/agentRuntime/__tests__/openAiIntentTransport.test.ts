@@ -4,6 +4,11 @@
 
 import {afterEach, beforeEach, describe, expect, it, jest} from '@jest/globals';
 import {runOpenAiIntentTransport, type OpenAiIntentTransportInput} from '../engines/openai/openAiIntentTransport';
+import {createRuntimePerformanceRecorder} from '../runtimePerformance';
+import * as runtimePerformance from '../runtimePerformance';
+import {createRuntimePerformanceScope} from '../runtimePerformanceContext';
+import type {ModelExecutionPolicyReceipt} from '../modelExecutionPolicy';
+import {createRunManifestLifecycle, withRunManifestLifecycle} from '../../services/selfEvolution/runManifestLifecycle';
 
 interface ResponseMessageFixture {
   type: 'message';
@@ -44,6 +49,82 @@ describe('OpenAI native intent transport', () => {
   beforeEach(() => {jest.useFakeTimers({now: 1000});});
   afterEach(() => {jest.useRealTimers();});
 
+  it('records actual stage controls while preserving request bytes and keeping content private', async () => {
+    const {input, fetchImpl} = fixture('chat_completions');
+    input.purpose = 'classification';
+    input.prompt = 'PRIVATE_REQUEST_PROMPT';
+    input.systemPrompt = 'PRIVATE_SYSTEM_PROMPT';
+    expect(await runOpenAiIntentTransport(input)).toMatchObject({status: 'ok'});
+    const firstRequest = fetchImpl.mock.calls[0][1];
+    const lifecycle = createRunManifestLifecycle({runId: 'stage-run', sessionId: 'stage-session',
+      scope: {tenantId: 'tenant', workspaceId: 'workspace'}, runtime: 'openai-agents-sdk', outputLanguage: 'en',
+      analysisMode: 'fast', skillRegistry: {registryFingerprint: 'registry', skills: []}});
+    const recorder = lifecycle.builder.runtimePerformanceRecorder;
+    try {
+      expect(await withRunManifestLifecycle(lifecycle, () => runOpenAiIntentTransport(input))).toMatchObject({status: 'ok'});
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+      const observedRequest = fetchImpl.mock.calls[1][1];
+      expect(observedRequest?.body).toBe(firstRequest?.body);
+      expect(observedRequest?.headers).toEqual(firstRequest?.headers);
+      expect(observedRequest?.method).toBe(firstRequest?.method);
+      const events = recorder.seal().finalTransportObservation?.events;
+      expect(events).toHaveLength(1);
+      expect(events?.[0]).toMatchObject({kind: 'stage_dispatch', purpose: 'classification',
+        controls: {requestedOutput: {finalSubmission: 'assistant_text'}, profiles: [{role: 'stage_policy', purpose: 'classification'}]}});
+      expect(JSON.stringify(events)).not.toMatch(/PRIVATE_REQUEST_PROMPT|PRIVATE_SYSTEM_PROMPT|SECRET_API_CANARY|pinned\.example|gpt-5\.6-mini/);
+    } finally {lifecycle.dispose();}
+  });
+
+  it('preserves a valid request when observation identity hashing throws', async () => {
+    const {input, fetchImpl} = fixture('chat_completions');
+    input.purpose = 'classification';
+    expect(await runOpenAiIntentTransport(input)).toMatchObject({status: 'ok'});
+    const originalBody = fetchImpl.mock.calls[0][1]?.body;
+    const observe = jest.spyOn(runtimePerformance, 'runtimeObservationHash')
+      .mockImplementation(() => {throw new Error('PRIVATE_OBSERVATION_HASH_FAILURE');});
+    try {
+      expect(await runOpenAiIntentTransport(input)).toMatchObject({status: 'ok'});
+      expect(observe).toHaveBeenCalledTimes(1);
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+      expect(fetchImpl.mock.calls[1][1]?.body).toBe(originalBody);
+      const sent = JSON.parse(String(fetchImpl.mock.calls[1][1]?.body));
+      expect(sent.messages).toEqual([{role: 'system', content: input.systemPrompt}, {role: 'user', content: input.prompt}]);
+      expect(sent.model).toBe(input.config.lightModel);
+    } finally {observe.mockRestore();}
+  });
+
+  it('preserves the actual no-tool request when observation throws', async () => {
+    const {input, fetchImpl} = fixture('chat_completions');
+    input.purpose = 'classification';
+    const observe = jest.spyOn(runtimePerformance, 'buildRuntimeAppliedModelControls')
+      .mockImplementation(() => {throw new Error('PRIVATE_OBSERVATION_FAILURE');});
+    try {
+      expect(await runOpenAiIntentTransport(input)).toMatchObject({status: 'ok'});
+      expect(observe).toHaveBeenCalledTimes(1);
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      const sent = JSON.parse(String(fetchImpl.mock.calls[0][1]?.body));
+      expect(sent.messages).toEqual([{role: 'system', content: input.systemPrompt}, {role: 'user', content: input.prompt}]);
+    } finally {observe.mockRestore();}
+  });
+
+  it('observes the standalone no-tool fetch after provider options without changing request policy', async () => {
+    const {input, response} = fixture('chat_completions');
+    input.fetchImpl = undefined;
+    input.purpose = 'classification';
+    input.config.baseURL = 'https://api.deepseek.com/v1'; input.config.lightModel = 'deepseek-flash';
+    const recorder = createRuntimePerformanceRecorder();
+    const scope = createRuntimePerformanceScope({recorder,
+      identity: {runId: 'classify', sessionId: 'session', scope: {tenantId: 'test', workspaceId: 'test'}}, assertCurrent() {}});
+    const fetchSpy = jest.spyOn(globalThis, 'fetch').mockResolvedValue(response as unknown as Response);
+    try {
+      expect(await scope.run(() => runOpenAiIntentTransport(input))).toMatchObject({status: 'ok'});
+      const body = fetchSpy.mock.calls[0][1]!.body as string;
+      expect(JSON.parse(body)).toMatchObject({thinking: {type: 'disabled'}, response_format: {type: 'json_object'}});
+      expect(recorder.seal().modelRequests).toEqual([expect.objectContaining({dispatchOrdinal: 1, purpose: 'classification',
+        fetchOutcome: 'headers', body: expect.objectContaining({bodyBytes: Buffer.byteLength(body)})})]);
+    } finally {fetchSpy.mockRestore(); scope.dispose();}
+  });
+
   it.each(['responses', 'chat_completions'] as const)('disables official DeepSeek thinking only for explicit %s classification', async protocol => {
     for (const purpose of [undefined, 'classification'] as const) {
       const {input, fetchImpl} = fixture(protocol);
@@ -66,30 +147,26 @@ describe('OpenAI native intent transport', () => {
     }
   });
 
-  it.each(['responses', 'chat_completions'] as const)('requests official DeepSeek JSON mode only for %s final semantics', async protocol => {
-    const {input, fetchImpl} = fixture(protocol);
-    input.config.baseURL = 'https://api.deepseek.com/v1';
-    input.config.lightModel = 'arbitrary-provider-model';
-    input.purpose = 'final_semantic';
-    expect(await runOpenAiIntentTransport(input)).toMatchObject({status: 'ok'});
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
-    const body = JSON.parse(fetchImpl.mock.calls[0][1]!.body as string);
-    if (protocol === 'responses') {
-      expect(body.text).toEqual({format: {type: 'json_object'}});
-      expect(body.reasoning).toEqual({effort: 'none'});
-      expect(body).not.toHaveProperty('response_format');
-      expect(body).not.toHaveProperty('thinking');
-    } else {
-      expect(body.response_format).toEqual({type: 'json_object'});
-      expect(body.thinking).toEqual({type: 'disabled'});
-      expect(body).not.toHaveProperty('text');
-      expect(body).not.toHaveProperty('reasoning');
+  it.each([
+    ['https://open.bigmodel.cn/api/coding/paas/v4', 'glm-5.3-flash'],
+    ['https://api.deepseek.com/v1', 'deepseek-flash'],
+  ])('sends JSON mode through the actual Flash no-tool HTTP transport at %s', async (baseURL, model) => {
+    for (const purpose of ['classification', 'continuation'] as const) {
+      const {input, fetchImpl} = fixture('chat_completions');
+      input.config.baseURL = baseURL; input.config.lightModel = model; input.purpose = purpose;
+      expect(await runOpenAiIntentTransport(input)).toMatchObject({status: 'ok'});
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      expect(String(fetchImpl.mock.calls[0][0])).toBe(`${baseURL}/chat/completions`);
+      const body = JSON.parse(String(fetchImpl.mock.calls[0][1]?.body));
+      if (purpose === 'continuation') expect(body).not.toHaveProperty('response_format');
+      else expect(body.response_format).toEqual({type: 'json_object'});
+      expect(body).not.toHaveProperty('tools');
     }
   });
 
   it.each(['responses', 'chat_completions'] as const)(
-    'disables official DeepSeek thinking for every %s delivery purpose, JSON mode only for review', async protocol => {
-      for (const purpose of ['classification', 'final_semantic', 'declaration_repair', 'continuation'] as const) {
+    'disables official DeepSeek thinking for every %s no-tool purpose without forcing JSON mode', async protocol => {
+      for (const purpose of ['classification', 'continuation'] as const) {
         const {input, fetchImpl} = fixture(protocol);
         input.config.baseURL = 'https://api.deepseek.com/v1'; input.config.lightModel = 'deepseek-v4-flash';
         input.purpose = purpose;
@@ -99,25 +176,77 @@ describe('OpenAI native intent transport', () => {
         const body = JSON.parse(fetchImpl.mock.calls[0][1]!.body as string);
         expect(body[protocol === 'responses' ? 'reasoning' : 'thinking'])
           .toEqual(protocol === 'responses' ? {effort: 'none'} : {type: 'disabled'});
-        expect(Boolean(body.text ?? body.response_format)).toBe(purpose === 'final_semantic');
+        expect(Boolean(body.text ?? body.response_format)).toBe(false);
         expect(observed).toEqual(['disabled']);
       }
     });
 
-  it('disables official GLM thinking for every chat delivery purpose and adds nothing to Responses', async () => {
+  it('uses legal GLM enabled low for candidate chat delivery and adds nothing to Responses', async () => {
     for (const baseURL of ['https://open.bigmodel.cn/api/paas/v4', 'https://api.z.ai/api/paas/v4']) {
-      for (const purpose of ['classification', 'final_semantic', 'declaration_repair', 'continuation'] as const) {
+      for (const purpose of ['classification', 'continuation'] as const) {
         for (const protocol of ['chat_completions', 'responses'] as const) {
           const {input, fetchImpl} = fixture(protocol);
           input.config.baseURL = baseURL; input.config.lightModel = 'glm-5.3'; input.purpose = purpose;
           expect(await runOpenAiIntentTransport(input)).toMatchObject({status: 'ok'});
           const body = JSON.parse(fetchImpl.mock.calls[0][1]!.body as string);
-          if (protocol === 'chat_completions') expect(body.thinking).toEqual({type: 'disabled'});
+          if (protocol === 'chat_completions') {expect(body.thinking).toEqual({type: 'enabled'}); expect(body.reasoning_effort).toBe('low');}
           else expect(body).not.toHaveProperty('thinking');
           expect(body).not.toHaveProperty('response_format');
         }
       }
     }
+  });
+
+  it('records selected-primary classification controls and a secret-free request-side policy', async () => {
+    const {input, fetchImpl} = fixture('chat_completions');
+    input.config.baseURL = 'https://open.bigmodel.cn/api/coding/paas/v4';
+    input.config.lightModel = 'glm-5.3-flash'; input.purpose = 'classification';
+    const reasoning = jest.fn(); const receipts: ModelExecutionPolicyReceipt[] = [];
+    input.observer = {reasoning}; input.onExecutionPolicy = receipt => {receipts.push(receipt);};
+    expect(await runOpenAiIntentTransport(input)).toMatchObject({status: 'ok'});
+    expect(JSON.parse(String(fetchImpl.mock.calls[0][1]?.body))).toMatchObject({model: 'glm-5.3-flash',
+      thinking: {type: 'enabled'}, reasoning_effort: 'low'});
+    expect(reasoning).toHaveBeenCalledWith('enabled', 'low');
+    expect(receipts).toEqual([expect.objectContaining({purpose: 'classification', modelId: 'glm-5.3-flash', wireObservation: 'not_observed'})]);
+    expect(JSON.stringify(receipts)).not.toContain('SECRET_API_CANARY');
+  });
+
+  it('rejects an unsupported authored setting before dispatch and outside the provider retry loop', async () => {
+    const {input, fetchImpl} = fixture('chat_completions');
+    input.deadlineMs = Date.now() + 60_000; input.purpose = 'classification';
+    input.config.baseURL = 'https://open.bigmodel.cn/api/coding/paas/v4'; input.config.lightModel = 'glm-5.3-flash';
+    input.authoredReasoning = {mode: 'disabled'};
+    expect(await runOpenAiIntentTransport(input)).toEqual({status: 'unavailable', reason: 'invalid_configuration'});
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('fingerprints the final input-priority output cap rather than an unused config cap', async () => {
+    const fingerprints: string[] = [];
+    for (const [configCap, inputCap] of [[512, 32], [1024, 32], [1024, 33]]) {
+      const {input, fetchImpl} = fixture('chat_completions');
+      input.config.maxOutputTokens = configCap; input.maxOutputTokens = inputCap; input.purpose = 'classification';
+      input.onExecutionPolicy = receipt => {fingerprints.push(receipt.executionFingerprint.value);};
+      expect(await runOpenAiIntentTransport(input)).toMatchObject({status: 'ok'});
+      expect(JSON.parse(String(fetchImpl.mock.calls[0][1]?.body)).max_completion_tokens).toBe(inputCap);
+    }
+    expect(fingerprints[0]).toBe(fingerprints[1]); expect(fingerprints[1]).not.toBe(fingerprints[2]);
+  });
+
+  it('keeps the captured model, cap and candidate policy stable across provider retry', async () => {
+    const {input, fetchImpl, response} = fixture('chat_completions');
+    input.deadlineMs = Date.now() + 60_000; input.purpose = 'classification';
+    input.config.baseURL = 'https://open.bigmodel.cn/api/coding/paas/v4'; input.config.lightModel = 'glm-5.3-flash';
+    const receipts: ModelExecutionPolicyReceipt[] = []; input.onExecutionPolicy = receipt => {receipts.push(receipt);};
+    fetchImpl.mockImplementationOnce(async () => {
+      input.config.lightModel = 'mutated-model'; input.maxOutputTokens = 99; input.purpose = 'continuation';
+      return {...response, ok: false, status: 503} as unknown as Response;
+    });
+    const pending = runOpenAiIntentTransport(input);
+    await jest.advanceTimersByTimeAsync(2000);
+    expect(await pending).toMatchObject({status: 'ok', attempts: 2});
+    for (const [, request] of fetchImpl.mock.calls) expect(JSON.parse(String(request?.body))).toMatchObject({
+      model: 'glm-5.3-flash', max_tokens: 2048, thinking: {type: 'enabled'}, reasoning_effort: 'low'});
+    expect(receipts).toHaveLength(2); expect(receipts[1]).toEqual(receipts[0]);
   });
 
   it('reports a thrown headers timeout as a timeout and does not retry it', async () => {
@@ -135,7 +264,7 @@ describe('OpenAI native intent transport', () => {
     'https://api.deepseek.com.evil.test/v1', 'https://gateway.example/api.deepseek.com/v1'])(
     'does not add purpose options through unrecognized endpoint %s', baseURL => {
       return Promise.all((['responses', 'chat_completions'] as const).flatMap(protocol =>
-        (['classification', 'final_semantic'] as const).map(async purpose => {
+        (['classification', 'continuation'] as const).map(async purpose => {
         const {input, fetchImpl} = fixture(protocol);
         input.config.baseURL = baseURL; input.config.lightModel = 'deepseek-v4-flash'; input.purpose = purpose;
         expect(await runOpenAiIntentTransport(input)).toMatchObject({status: 'ok'});
@@ -147,14 +276,14 @@ describe('OpenAI native intent transport', () => {
     },
   );
 
-  it.each(['semantic', 'analysis', '', null, 1])('rejects unknown explicit purpose %s without dispatch', purpose => {
+  it.each(['semantic', 'analysis', 'final_semantic', 'declaration_repair', '', null, 1])('rejects unknown explicit purpose %s without dispatch', purpose => {
     const {input, fetchImpl} = fixture('chat_completions');
     (input as {purpose?: unknown}).purpose = purpose;
     return expect(runOpenAiIntentTransport(input)).resolves.toEqual({status: 'unavailable', reason: 'invalid_configuration'})
       .then(() => expect(fetchImpl).not.toHaveBeenCalled());
   });
 
-  it('keeps a truncated official classification unavailable without increasing the cap or retrying', async () => {
+  it('keeps a truncated official alias classification unavailable without increasing the cap or retrying', async () => {
     const {input, chatChoice, fetchImpl} = fixture('chat_completions');
     input.config.baseURL = 'https://api.deepseek.com/v1'; input.config.lightModel = 'deepseek-v4-flash'; input.purpose = 'classification';
     chatChoice.finish_reason = 'length';
@@ -163,10 +292,20 @@ describe('OpenAI native intent transport', () => {
     expect(JSON.parse(fetchImpl.mock.calls[0][1]!.body as string)).toMatchObject({thinking: {type: 'disabled'}, max_tokens: 2048});
   });
 
+  it.each(['responses', 'chat_completions'] as const)('keeps absent provider model provenance unknown for %s', async protocol => {
+    const {input, output, fetchImpl} = fixture(protocol);
+    delete output.model;
+    const result = await runOpenAiIntentTransport(input);
+    expect(result).toMatchObject({status: 'ok', text: '{}'});
+    expect(result).not.toHaveProperty('actualModel');
+    expect(result).not.toHaveProperty('modelSource');
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
   it.each(['responses', 'chat_completions'] as const)('pins endpoint/auth/model for one %s request without history or retries', async protocol => {
     const {input, fetchImpl} = fixture(protocol);
     await expect(runOpenAiIntentTransport(input)).resolves.toEqual({
-      status: 'ok', text: '{}', actualModel: 'actual-model', finishReason: protocol === 'responses' ? 'completed' : 'stop',
+      status: 'ok', text: '{}', actualModel: 'actual-model', modelSource: 'provider_reported', finishReason: protocol === 'responses' ? 'completed' : 'stop',
     });
     expect(fetchImpl).toHaveBeenCalledTimes(1);
     const [url, rawRequest] = fetchImpl.mock.calls[0];
@@ -451,7 +590,7 @@ describe('OpenAI native intent transport streaming', () => {
       'data: [DONE]\n\n',
     ]));
     await expect(runOpenAiIntentTransport(input('chat_completions', fetchImpl)))
-      .resolves.toEqual({status: 'ok', text: '{"a":"中文"}', actualModel: 'glm-actual', finishReason: 'stop'});
+      .resolves.toEqual({status: 'ok', text: '{"a":"中文"}', actualModel: 'glm-actual', modelSource: 'provider_reported', finishReason: 'stop'});
   });
 
   it('returns after the terminal event and releases a connection the server keeps open', async () => {
@@ -559,7 +698,7 @@ describe('OpenAI native intent transport streaming', () => {
         final('completed'),
       ]));
       await expect(runOpenAiIntentTransport(input('responses', fetchImpl, 10)))
-        .resolves.toEqual({status: 'ok', text: '{}', actualModel: 'm', finishReason: 'completed'});
+        .resolves.toEqual({status: 'ok', text: '{}', actualModel: 'm', modelSource: 'provider_reported', finishReason: 'completed'});
     });
 
     it.each<[string, string[], object]>([

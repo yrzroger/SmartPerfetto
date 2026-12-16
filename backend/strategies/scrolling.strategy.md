@@ -6,7 +6,7 @@ scene: scrolling
 investigation_contract:
   schema_version: 1
   profiles:
-    - {id: system_execution, version: 1}
+    - {id: system_execution, version: 2}
     - {id: causal_reasoning, version: 1}
   requirements:
     - id: scrolling_critical_path
@@ -35,6 +35,14 @@ investigation_contract:
       condition:
         kind: semantic
         description: "Applies when citing input-frame association, input backlog or input-to-present latency."
+    - id: runnable_cpu_occupancy
+      domain: cpu_capacity
+      description: "When a frame-critical thread (main, render or raster) waits Runnable in a problematic interval, read which tasks occupied the CPU it later ran on during those waits (runnable_cpu_occupancy_in_range). Occupants, idle and unattributed time conserve the wait; an occupant is an observation of who ran there, not a preemption motive or the whole cause."
+      condition:
+        kind: semantic
+        description: "Applies when a frame-critical thread spends material time Runnable (R/R+) in a problematic interval."
+      evidence_metrics:
+        - system.thread.runnable.cpu_occupancy
 # Run by the product for a scene-wide investigation before the model's first turn.
 entry_skill:
   id: scrolling_analysis
@@ -112,7 +120,7 @@ final_report_contract:
         - ['slice', '任务', 'task', '未标注', 'unattributed', '数据不足', 'unavailable']
     - id: root_cause_distribution
       label: 掉帧与根因分布
-      description: '用 jank_type_stats 报告全量掉帧类型/责任；用 batch_frame_root_cause 报告已分析帧的 reason_code，并在采样截断时明确 X/Y、coverage 和 scope，禁止外推样本百分比。'
+      description: 'Full jank_type_stats tags/attribution; report batch_frame_root_cause reason_code with analyzed X/Y, coverage and scope. Never extrapolate truncated samples.'
       pattern_groups:
         - ['掉帧与根因分布', '根因样本分布', '全帧根因分布', '根因分布', 'root[-\s]?cause distribution', 'reason_code']
         - ['帧数', '占比', 'frame count', 'percentage', '\|\s*根因\s*\|', '\|\s*reason']
@@ -125,13 +133,13 @@ final_report_contract:
         - ['vsync_missed', 'VSync\s*丢失', '丢失\s*\d+\s*VSync', '超预算', '预算', 'budget overrun', 'missed[-\s]?vsync']
     - id: peak_and_semantic_metrics
       label: 峰值/口径指标
-      description: '说明总帧数、真实掉帧、假阳性/Buffer Stuffing、最长帧和最长连续丢帧等口径。'
+      description: 'Open with the exact smoothness_basis primary rating. List layer_over_budget_pct, layer_tagged_pct, layer_hybrid_pct including 0%. Hybrid includes on-budget Late Present. Keep unknown touch gaps separate.'
       recovery_text:
         zh:
-          - '真实掉帧口径：以以下已完成阶段中确认的用户可感知卡顿为准；仅在阶段证据明确区分时排除假阳性/Buffer Stuffing，否则保留为口径限制。'
+          - '先给 smoothness_basis 主图层原评级，再依次列呈现间隔超预算率、FrameTimeline 标签率、Skill 混合率。保留 0% 与缺项。停帧对照触摸时间，无法对齐的单列。'
           - '最长帧/峰值口径：以下阶段证据中的最长单帧与最长连续丢帧代表当前采集窗口峰值；缺失项保持为数据缺口。'
         en:
-          - 'Real jank semantics: use user-visible jank confirmed by the completed phases below; exclude false positives or Buffer Stuffing only when the phase evidence distinguishes them, otherwise keep that boundary as a limitation.'
+          - 'Lead with the exact primary-layer smoothness_basis rating. List over-budget gaps, FrameTimeline tags and the hybrid rate, including zeros and unavailable values. Keep unresolved touch gaps separate.'
           - 'Longest frame / peak semantics: the longest single frame and longest consecutive missed-frame interval in the phase evidence below represent the current capture-window peak; keep missing fields as data gaps.'
       pattern_groups:
         - ['真实掉帧', 'real[_\s-]?jank']
@@ -147,12 +155,14 @@ final_report_contract:
 - `submit_plan` 必须覆盖 frontmatter mandatory aspects；detail 仅 informational，不能替代 Skill/SQL/artifact 证据。
 - 条件项只在用户问题、plan 或 trace 证据命中 trigger 时强制；无数据用 `skipped` + reason/waiver。
 - 核心链路：`scrolling_analysis` → 读主线程连续工作与帧结果 artifact → 按实际任务/等待追源。FrameTimeline 是出帧结果参考，不能用帧边界裁掉原因，也不能只围绕红黄帧取证。
-  整条 Trace 的总体使用 `frame_timeline_population` 的 `total_frames/jank_frames`（所有进程、按 UPID+frame_key、原始 jank 标签含 Buffer Stuffing），与目标 App/Session 的感知掉帧口径分别引用，不用临时 SQL 重新计数替代已有捕获。
+  整条 Trace 的总体使用 `frame_timeline_population` 的 `total_frames/jank_frames`（所有进程、按 UPID+frame_key、原始 jank 标签含 Buffer Stuffing），与目标 App/Session 的 Skill 混合掉帧口径分别引用，不用临时 SQL 重新计数替代已有捕获。
 - 身份 `ambiguous` 按 Phase 1.6 消歧并带证据 UPID 重试；未解仅限制相关归因，继续交付独立 SQL/系统结论。
+- 停帧/掉帧间隔归因前，核对同一时钟下的输入 DOWN→UP/CANCEL 边界。只有触摸内的连续停帧部分超预算，才计入触摸期间停帧卡顿；触摸间的静止单列。无完整边界或无法对齐时明确“无法区分触摸内外”，不把间隔默认算作卡顿。自动动画或松手后惯性滚动若有独立的持续出图需求证据，另行说明。
+- Flutter EGL 先读 `scrolling_analysis:flutter_swap_touch_gaps`：按 `gap_class` 分别报告触摸内、手势间和未知。第一段若为 `touch_timing_unresolved`，保留未知，即使后续同类停顿都对齐手势间静止也不能合并。跨下一次 DOWN 的停帧分别说明手势间隔和 DOWN 后至下一换帧的短尾，短尾不是输入到上屏时延。其他 producer 或无此输出时同轨迹查询帧端点和输入边界。
 - TextureView 的 `signal_inventory.event_count` 是信号次数，不是帧数；`consumer_notification` cadence gap 只是时序候选。未与 FrameTimeline / present 证据明确关联前，不得称为 hidden jank、producer stall 或根因。
 
 **Required phases**
-1. Overview: 调用 `scrolling_analysis`，先读 `main_thread_work_*` 的实际主线程工作与来源，再读帧结果；整个动画/滑动区间均在范围内，不要求输入手势或 FrameTimeline 存在。
+1. Overview: 先复用场景入口已取到的 `scrolling_analysis`；缺少入口产物时调用该 Skill。先读 `main_thread_work_*` 的实际主线程工作与来源，再读帧结果；整个动画/滑动区间均在范围内。低置信度的 WebView 等架构提示只用于选择后续补充证据，通用宿主测量仍需执行。
 2. Artifact read: 先用 `fetch_artifact(detail="summary")` 读取 batch/root-cause artifact。`aggregate.complete=true` 只表示当前 artifact 行已完整聚合；必须另读 `root_cause_analysis_scope`、`root_cause_analyzed_frame_count`、`root_cause_eligible_frame_count`、`root_cause_coverage_ratio`。只有 `full_frame_set + coverage=1` 才能把 reason_code 当全量分布；截断时只能报告已分析帧样本，禁止外推样本百分比。只有聚合不完整、缺字段或需要代表帧逐项证据时，才读取解决该缺口所需的最少 rows。
 3. Root-cause drill: 同时解释长 doFrame 和帧外主线程任务，按任务来源、exclusive 热点、Running/Runnable/等待选择深钻；任务的时长和出现时机不能被 reason_code 占比阈值排除。复用 batch 帧证据，只有相应缺口才用 `jank_frame_detail` / `frame_blocking_calls` / `blocking_chain_analysis`。workload_heavy 最后兜底，不能替代任务名称及追查方向。
 4. Conditional branches: TextureView/WebView/RN/GL/Compose/Flutter/mixed 命中时，`submit_plan` 必须在 `expectedCalls` 写入对应 producer/embedded/SF skill（Flutter 用 `invoke_skill(flutter_scrolling_analysis)`）；缺信号时执行阶段再 `skipped + reason`，不能在 plan 阶段 waiver 掉。
@@ -166,7 +176,8 @@ final_report_contract:
 - 必须显式出现 `### 主线程连续执行与任务来源`：具体任务及定位引用、帧内/帧外工作、执行/等待、后续 doFrame 时序、来源线索和对应建议；任务未标注或请求/deadline/源码证据缺失时如实说明。
 - 必须显式出现 `### 掉帧与根因分布`：先给 jank_type_stats 全量类型/责任，再给 batch 已分析帧 reason_code；同时写根因分析 X/Y、coverage 和 scope。截断时禁止外推样本百分比。
 - 必须显式出现 `### 代表帧分析`：耗时、超预算、vsync_missed、四象限/频率、关键 slice/阻塞点、因果链。
-- 必须显式出现 `### 峰值/口径指标`：真实掉帧、假阳性、最长帧、最长连续丢帧；缺数据时写缺失来源和降级口径。
+- 流畅度结论首段从 `smoothness_basis` 主图层（`primary_layer`）取同一行，按顺序写**呈现节奏评级、呈现间隔超 1.5× 预算率、FrameTimeline 原始掉帧标签率、Skill 感知掉帧率（混合信号）**。三个比例分别给分子/分母，0% 也逐项写出。先写这组数字，再解释峰值与根因。标题使用同一评级或中性标题，正文不得用额外的全局形容词另作评级。无可用评级时首段写“呈现流畅度无法评级”，列出缺项及同窗口的替代观测（如 doFrame 起点间隔或 BufferTX 更新）。
+- 必须显式出现 `### 峰值/口径指标`：区分掉帧标签、混合信号、最长帧时延和最长呈现间隔；写明缺失来源。
 - 必须显式分层给出 App/系统建议。
 
 **Detail refs**
@@ -179,6 +190,10 @@ final_report_contract:
 
 
 <!-- strategy-detail id="overview_artifacts" title="滑动概览、artifact、全局上下文和身份确认" keywords="overview,scrolling_analysis,fetch_artifact,batch_frame_root_cause,scroll_sessions,process_identity_resolver" default="true" -->
+流畅度结论第一句直接写「呈现节奏评级」及 `smoothness_basis` 主图层的 `smoothness_rating` 原值（excellent 优秀、good 良好、fair 一般、poor 较差、unrated 无法评级），只用该评级描述整体。紧接着依次写 `layer_over_budget_gaps / layer_present_gap_count`、`layer_tagged_frames / layer_frames`、`layer_hybrid_frames / layer_frames` 及各自百分比，缺失项仍保留位置并注明，附同窗口替代观测。三个口径均用同一目标、图层及滑动区间。可靠预算且至少 19 个呈现间隔才评级。
+Skill 混合口径按帧计数，包括非 Buffer Stuffing 的 `Late Present` 和丢弃帧。框架可以在实测间隔未超标时仍标为晚拍。`Prediction Error` 是 jank 标签，`Late Present` 是呈现状态。任何位置引用混合帧数或比例都要带「混合」口径。展示 `jank_type_stats` 时，`real_jank_count` 是混合计入数，`false_positive` 是有标签但混合规则未计入的帧数。
+
+停帧比较输入 DOWN→UP/CANCEL；Flutter EGL 有 `flutter_swap_touch_gaps` 时先取它的 rows。跨下一次 DOWN 的长间隔拆开写，首段无前一 UP 或输入无法对齐时标未知。
 **Android 版本注意**：
 - FrameTimeline 数据需要 Android 12+ (API 31)
 - blocked_functions 需要 trace 包含 `sched/sched_blocked_reason`，并且设备 tracepoint / 符号化可用；缺失时不要只归因 CONFIG_SCHEDSTATS
@@ -224,8 +239,8 @@ invoke_skill("scrolling_analysis", { start_ts: "<trace_start>", end_ts: "<trace_
 - 优先保留用户选择的动画/交互时间范围；不要用首尾 FrameTimeline 或识别出的滑动 session 缩掉首帧前、末帧后以及无帧期间的主线程工作。
 - 返回结果以 artifact 引用形式返回（紧凑摘要），包含：
   - `main_thread_work_summary` / `main_thread_work_tasks` / `main_thread_work_cadence`：实际主线程连续执行、可定位任务及 doFrame 节奏；独立于 FrameTimeline。先看覆盖率、未标注执行和任务采样范围，再按具体任务取来源证据。
-  - `smoothness_basis`：每个滑动区间×图层并列呈现间隔节奏、帧时长和原始 Buffer Stuffing 占比，`cadence_status` 按 presentation_cadence_audit 的规则逐区间判定（只用实测 VSYNC-sf 预算）。流畅度按 `verdict_basis` 所指口径下结论；帧时长是时延，不是节奏。`presentation_status = unmeasured`（无 FrameTimeline，只有 doFrame 起点间隔）时不得给出呈现流畅度结论。
-  - `jank_type_stats`：掉帧类型分布，**注意 real_jank_count（真实掉帧）vs false_positive（假阳性）**
+  - `smoothness_basis`：按滑动区间×图层给出间隔、时延和 Buffer Stuffing。评级与三种比例使用同图层全区间的 `layer_*` 计数，同图层各行重复展示，不要累加。评级取 `primary_layer` 行。FrameTimeline 缺失、预算不可靠或呈现样本太少时保持未评级。`presentation_status = unmeasured`（无 FrameTimeline，只有 doFrame 起点间隔）时不得给出呈现流畅度结论。
+  - `jank_type_stats`：按框架类型拆分 Skill 混合计数（`real_jank_count`）及被其过滤的标签（`false_positive`）；语义仍受呈现节奏证据约束。
   - `scroll_sessions`：滑动区间列表
   - `input_data_check` / `input_latency_summary`：可选的 android.input 证据源检测和输入分发/处理/ACK/跟手度概览。缺数据时只能说明 trace 未包含完整 input event 链路，不可据此否定输入延迟问题
     - dispatch/handling/ACK 按事件精确测量。`speculative_frame_matches` 计的是只推测关联到同一 UI 线程下一个 `Choreographer#doFrame` 的事件：该帧未经证实消费了事件，只是候选；`input_backlog_frames`、`frame_matched_events` 和 `max_e2e_ms` 只按精确关联计算；`input_data_status = speculative_only` 表示只有推测关联，帧关联不可用。画面不由该线程产出（如 Flutter SurfaceView）或全部事件都是推测关联时，跟手度结论只能是候选或不可测量。
@@ -263,7 +278,7 @@ invoke_skill("scrolling_analysis", { start_ts: "<trace_start>", end_ts: "<trace_
 <!-- strategy-detail id="architecture_branches" title="滑动混合架构和 producer 分支" keywords="Flutter,TextureView,WebView,React Native,GLSurfaceView,Compose,mixed,architecture" -->
 **Phase 1.5 — 架构感知分支（基于 detect_architecture 结果）：**
 
-`detect_architecture` 的 `primary_pipeline_id` 是当前选中的主 pipeline，也是初始 plan hard gate 的架构事实。`candidates_list` 是排序候选和检测审计证据：runner-up 单独出现不等于该链路已激活，不得因此自动加入对应专属 Skill。只有 selected pipeline 明确为 mixed、结构化架构字段或用户问题明确要求该链路，或执行阶段新增 direct evidence 确认第二 producer 时，才按 **multi-pipeline** 处理；后者通过 `revise_plan` 最小补充，不在初始 plan 预占所有候选。
+`detect_architecture` 给出按目标 App 出图证据确认的主 pipeline 或 UNKNOWN。普通 AOSP 走宿主分析，UNKNOWN 仅使用已有数据源，不启用专属分支。`candidates_list` 是排序候选和检测审计证据：runner-up 单独出现不等于该链路已激活，不得因此自动加入对应专属 Skill。只有 selected pipeline 明确为 mixed、结构化架构字段或用户问题明确要求该链路，或执行阶段新增 direct evidence 确认第二 producer 时，才按 **multi-pipeline** 处理；后者通过 `revise_plan` 最小补充，不在初始 plan 预占所有候选。
 
 **混合出图规则：**
 1. **先分开看 HWUI host 链路**：始终调用 `scrolling_analysis` 获取宿主 App FrameTimeline、MainThread/RenderThread、SF 责任分布。
@@ -339,11 +354,12 @@ invoke_skill("scrolling_analysis", { start_ts: "<trace_start>", end_ts: "<trace_
 - Fence 要拆成 acquire / present / release：acquire 影响 SF latch，present 影响用户可见上屏，release 影响 producer 复用上一帧 buffer。
 - HWC 不是 BufferQueue consumer；SurfaceFlinger 消费 buffer 后，再通过 HWC validate/accept/present 或 RenderEngine 合成。
 - 刷新率/ARR/VRR 会改变帧预算。报告必须基于 `vsync_config`、VSYNC-sf、FrameTimeline 或等价证据，不默认 16.6ms。
-- 当 `performance_summary.fps_source = buffer_tx_rising_edge_fallback` 时，必须引用 `coverage_status`、`frame_timeline_to_buffer_tx_ratio`、`frame_source_track` 和 effective span，并按覆盖模式分层：
-  - `no_frame_timeline_coverage`：只能交付目标包 BufferTX 正向 delta 支持的帧产出数和 FPS；不能从 BufferTX 推出 App/SF 责任、掉帧率、峰值长帧或帧根因；实际主线程任务/等待仍可独立分析。相应小节标记“当前 trace 证据不可用”，不得填 0 或根据 FPS 推断无卡顿。
-  - `partial_frame_timeline_coverage`：overview 帧数/FPS 以 BufferTX 为准；`jank_type_stats` / `batch_frame_root_cause` 仅是 FrameTimeline 覆盖到的 sparse sample。只能表述“已观测样本中的根因”，必须引用 `evidence_scope=partial_sample` 和 coverage ratio，不得写成全量根因分布或用样本比例估算全量帧数。
-  - `frame_timeline_to_buffer_tx_ratio` = FrameTimeline 帧数 / BufferTX 产出帧数，是两个独立来源的比值，**不是有界覆盖率**（字段与标签都已按"帧数比"命名，不要再当成百分比覆盖率读）：`> 1 说明 BufferTX 少计`（track 选择或 rising-edge 判定漏帧），不代表覆盖超过 100%。此时以 FrameTimeline 为准并写明 BufferTX 少计，不要表述成“覆盖率 100.x%”。
-- `jank_type_stats` / `batch_frame_root_cause` 的 `evidence_scope`：只有 `full_frame_timeline` 是经 BufferTX 比对的全量分布；`frame_timeline_only_unbenchmarked`（精确 UPID 或无 BufferTX 候选）写成 FrameTimeline 统计并注明未经 BufferTX 校核；`coverage_unverified`（覆盖探针无结果或状态未知）只能写成“已观测样本中的根因”。
+- `BufferTX` 是 SF 侧 pending buffer transaction 更新计数。正向 delta 只支持 `received_buffer_updates`（接收更新数），不证明 producer 已写完、SF 已 latch 或显示了新帧；轨道按包名匹配且只选一条，不具备精确 UPID 归属。
+- 当 `perf_summary.fps_source = buffer_tx_rising_edge_fallback` 时，该值仅为兼容来源标识。交付 `received_buffer_updates`、`received_update_rate_hz`、`received_update_span_ns` 和 `frame_source_track`；速率按观测时长计算，不按面板刷新率截断，也不能称为 FPS。`total_frames`、`actual_fps` 与掉帧指标为 NULL，表示未测量，不能填 0。
+  - `no_frame_timeline_coverage`：不能从 BufferTX 推出 App/SF 责任、掉帧率、峰值长帧或帧根因；实际主线程任务/等待仍可独立分析。相应小节标记“当前 trace 证据不可用”。
+  - `partial_frame_timeline_coverage`：`jank_type_stats` / `batch_frame_root_cause` 仅分析已观测的 FrameTimeline sparse sample。引用 `evidence_scope=partial_sample`，不得用来源事件数比估计全量帧数或全量根因分布。
+  - `source_event_ratio` = 已观测 FrameTimeline 事件数 / BufferTX 接收更新数；旧字段 `frame_timeline_to_buffer_tx_ratio` 保留同值。两个来源对象和选择范围不同，该比值仅为启发式线索，不是有界覆盖率；大于 1 也不能证明 BufferTX 漏帧。`coverage_status` 的旧 sufficient/partial 命名保留用于路由，不能升级为全量证据。
+- `jank_type_stats` / `batch_frame_root_cause` 的 `evidence_scope`：`frame_timeline_only_unbenchmarked` 只表示 FrameTimeline 已观测统计，BufferTX 不能验证其全量性；`coverage_unverified`（探针无结果或状态未知）与 `partial_sample` 均只能写成“已观测样本中的根因”。任何 BufferTX 比值都不能建立 `full_frame_timeline`。
 - GraphicBuffer/dma-buf 是图形物理内存证据面；BufferQueue/Fence slice 只能证明队列、同步和背压候选，不能单独证明图形内存泄漏或占用峰值。
 
 **Phase 1.8 — 帧内指标 / GPU / CPU 利用率补充（按需执行）：**
@@ -358,6 +374,7 @@ invoke_skill("scrolling_analysis", { start_ts: "<trace_start>", end_ts: "<trace_
 | 每帧阻塞调用 | `invoke_skill("frame_blocking_calls")` | 将掉帧帧与 Binder/GC/锁竞争/futex/文件 IO 阻塞区间做重叠匹配 |
 | CPU process/thread 周期利用率 | `invoke_skill("cpu_process_utilization_period")` / `invoke_skill("cpu_thread_utilization_period")` | 用于 workload_heavy、后台抢占、线程归因 |
 | 进程 slice CPU 热点 | `invoke_skill("process_slice_cpu_hotspots", { process_name, start_ts, end_ts })` | 用 `thread_state=Running` 求交，确认掉帧窗口内真正消耗 CPU 的 named slice |
+| PMU 硬件计数器 | `invoke_skill("linux_perf_counter_hotspots", { process_name, start_ts, end_ts })` | 仅 trace 含 `perf_cpu_counter` 轨道时：cycles 占比、IPC、cache miss 比例 |
 | CPU cluster 拓扑 | `invoke_skill("cpu_cluster_mapping_view")` | 解释大小核分布，辅助 small_core_placement |
 | GPU work period | `invoke_skill("android_gpu_work_period_track")` | 只有 `gpu_work_period` capability 可用时才做 GPU active region 判断 |
 | Mali power state | `invoke_skill("mali_gpu_power_state")` | Mali 设备专用；无数据时标注设备/trace 不支持 |
@@ -498,23 +515,15 @@ invoke_skill("jank_frame_detail", {
 **输出结构遵循 frontmatter：报告须包含主线程连续执行与任务来源、掉帧与根因分布、代表帧分析、峰值/口径指标；缺失帧源仅限制帧指标，不删除主线程工作结论。**
 
 1. **概览**（必须包含以下数据）：
-   - 先检查 `fps_source` 和 `coverage_status`。如果是 `buffer_tx_rising_edge_fallback + no_frame_timeline_coverage`，本节只交付 BufferTX 帧数/FPS/effective span/证据轨道，下述掉帧、峰值、责任与评级要求改为显式“当前 trace 证据不可用”，不能从 NULL 填 0。如果是 `partial_frame_timeline_coverage`，同样不能输出全量掉帧/峰值/评级；可以附上 sparse root rows，但必须以 coverage ratio 标记为部分样本。
-   - 总帧数、**总真实掉帧数 = SUM(所有 jank_type 行的 real_jank_count)**
-   - 分类明细：App 侧掉帧 N 帧 + 隐形掉帧 N 帧 + 假阳性 N 帧
+   - 先检查 `fps_source` 和 `coverage_status`。如果来源为 `buffer_tx_rising_edge_fallback`，本节只交付 BufferTX 接收更新数/速率/观测时长/证据轨道，帧数、FPS、全量掉帧、峰值、责任与评级明确“当前 trace 证据不可用”，不能从 NULL 填 0。存在 sparse root rows 时可独立分析已观测样本，必须标记部分样本，不能按来源事件数比外推全量。
+   - 总帧数与框架标签分类；`real_jank_count` 是 Skill 混合口径，需同实测呈现间隔并列。
    - **峰值体验指标**（仅看掉帧率会掩盖极端长帧对用户感知的影响）：
      - 最长帧耗时：XXms（超预算 N 倍）
      - 最长连续丢帧 VSync 数：N 个 VSync（= XXms 无响应）
      - 如有 >3 帧超过 3× VSync 预算，标注"存在用户强感知卡顿峰值"
-   - **综合评级标准**（不能只看掉帧率，必须同时考虑峰值）：
-     - 优秀：掉帧率 <1% 且最长帧 <2× VSync
-     - 良好：掉帧率 <3% 且最长帧 <4× VSync
-     - 一般：掉帧率 <5% 或最长帧 <8× VSync
-     - 差：掉帧率 ≥5% 或最长帧 ≥8× VSync
-     - 例：掉帧率 2% 但最长帧 62ms（7.5× VSync）→ 评级应为"一般"而非"良好"
+   - **评级**：复用 `smoothness_basis.smoothness_rating`，并列三种口径。若 `Prediction Error` 抬高 Skill 感知掉帧率，解释其中的 Late Present 框架状态和实测节奏的差异，不能单凭前者定性。
    - **指标口径说明**：FPS 基于滑动时间窗口（非分析耗时），时间范围需标注来源
-   - 如果存在隐形掉帧（`jank_type=None` 但 `real_jank_count > 0`），**必须在概览中明确标注**：
-     "其中 N 帧为隐形掉帧（框架未标记但消费端检测到真实掉帧），可能与 SurfaceFlinger 合成延迟、管线积压或跨进程 Binder 阻塞有关"
-   - ⚠️ **`App Deadline Missed` 不等于全部真实掉帧**。例如 135 帧 App Deadline Missed + 165 帧隐形掉帧 = 300 总真实掉帧
+   - `App Deadline Missed` 只覆盖 App deadline；独立呈现异常、丢弃帧与无标签的异常另行报告。原因需要对应链路证据。
 
    最终报告中必须把上述峰值体验和指标口径整理到 `### 峰值/口径指标` 小节，不能只散落在概览或建议里。
 

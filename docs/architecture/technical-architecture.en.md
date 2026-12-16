@@ -69,14 +69,14 @@ POST /api/agent/v1/analyze
   -> AgentAnalyzeSessionService.prepareSession()
   -> resolve workspace / user / trace / provider / source / knowledge context
   -> createAgentOrchestrator()
-  -> select Claude / OpenAI / Pi / OpenCode / Qoder runtime
+  -> select the Pi runtime (or the hidden Claude / OpenAI fallback)
   -> typed intent pins scope, evidence access, budget, and deliverable
   -> product acquires strategy-declared scene entry evidence when eligible
   -> use the shared MCP registry for SQL, Skills, knowledge, and planning
   -> selected source: bounded lookup or structured SourceUseDecision stop
-  -> DataEnvelope + evidence/claim/identity sidecars
+  -> DataEnvelope + evidence/identity data
   -> exact runtime result + private finalization context
-  -> product-owned finalizeAnalysisResult: finite proof, at most one no-tool review, terminal state
+  -> product-owned finalizeAnalysisResult: canonical body, delivery assurance, terminal state (no model call)
   -> SSE chat projection + HTML report + snapshot + CLI artifact
 ```
 
@@ -128,15 +128,17 @@ popup or frontend workspace-selection flow.
 ## 4. Runtimes And Providers
 
 Every runtime currently registered by `PRODUCTION_RUNTIME_KINDS` implements the
-shared `IOrchestrator` contract:
+shared `IOrchestrator` contract. Pi Agent Core is the default and only selectable
+runtime; the Claude Agent SDK and OpenAI Agents SDK engines remain as a hidden
+fallback for one release (see the maintainer switch in
+[Agent Runtime](agent-runtime.en.md)); the OpenCode and Qoder engines are removed
+and their recorded labels stay readable:
 
 | Runtime | Primary providers | Resume state |
 |---|---|---|
-| `claude-agent-sdk` | Anthropic, Bedrock, Vertex, Claude-compatible | No native state across turns (provider pin only) |
-| `openai-agents-sdk` | OpenAI Responses, OpenAI-compatible, Ollama/chat-completions | No native state across turns (provider pin only) |
-| `pi-agent-core` | Provider Manager custom profile / Pi model config | No native state across turns (provider pin only) |
-| `opencode` | OpenCode SDK and custom providers | No native session across turns; isolated directories derived from the session id are reused |
-| `qoder-agent-sdk` | Qoder CLI login or PAT, custom providers | No native state across turns (provider pin only) |
+| `pi-agent-core` | Every provider type (Provider Manager profiles, `.env` endpoint variables, or Pi model config) | No native state across turns (provider pin only) |
+| `claude-agent-sdk` | Hidden fallback | No native state across turns (provider pin only) |
+| `openai-agents-sdk` | Hidden fallback | No native state across turns (provider pin only) |
 
 Canonical loaders and capabilities come from
 `backend/src/agentRuntime/runtimeDescriptors.ts`, with implementations under
@@ -145,14 +147,16 @@ compatibility facade for old import paths. `backend/src/agentv3/` still owns
 canonical shared MCP, strategy, planning, and verifier layers, so the namespace
 as a whole is not legacy.
 
-Selection order is request-level Provider Manager profile, persisted session
-snapshot, `SMARTPERFETTO_AGENT_RUNTIME`, then the default runtime. A session
+Selection precedence is the explicit or active Provider Manager profile, persisted
+session snapshot, the deprecated `SMARTPERFETTO_AGENT_RUNTIME`, then the default;
+every source resolves to one effective runtime, Pi Agent Core (or the engine the
+hidden fallback switch selects). A session
 pins its provider/runtime at creation; resume must not silently follow a newly
 activated profile.
 
-Provider Manager profiles override `.env` fallback. Claude Agent SDK requires
-explicit provider/env credentials in every run mode; Claude Code login does not
-establish SDK readiness.
+Provider Manager profiles override `.env` fallback. Every run mode requires
+explicit provider/env credentials; Claude Code login does not establish
+readiness.
 
 ## 5. MCP Tool Surface
 
@@ -187,12 +191,11 @@ in `backend/strategies/`; deterministic evidence lives in `backend/skills/`.
 Skill inventory, scene lists, and the pipeline catalog are discovered from the
 tree/frontmatter/index rather than copied into code or docs.
 
-Rendering-pipeline teaching content under `docs/rendering_pipelines/` is read at
-runtime through `doc_path`. It is synchronized from a pinned source rather than
-edited manually:
+Rendering teaching is product-owned structured data in `backend/skills/pipelines/index.yaml`.
+`doc_path` identifies its catalog card. Reference articles are not committed or bundled.
+After changing cards or detection references, run:
 
 ```bash
-npm run sync:rendering-pipelines -- --source <checkout> --apply
 npm run check:rendering-pipelines
 ```
 
@@ -216,7 +219,7 @@ is removed by the next backend start's orphan sweep.
 DataEnvelope output feeds:
 
 - the evidence contract;
-- deterministic claim verification;
+- Skill-reported units and totals the answer relies on;
 - process/thread identity resolution;
 - report provenance;
 - analysis-result snapshots;
@@ -261,12 +264,13 @@ acquisition. `SourceUseDecisionV1` records actual selected/queried/used IDs,
 status, and coverage.
 
 Trace/Skill/SQL supports observations, source bodies support mechanism analysis,
-and `CodeRef` metadata only locates source. `SourceClaimBindingV1` declares a
-claim's source/trace references; `source_claim_verifier@2` computes status from
-the actual ledger. `invalid` rejects the binding; `unbound`, `location_only`,
-and `source_only` remain partial. `trace_linked` means this run read the body
-and linked it to verified same-claim trace evidence; it does not independently
-prove a general mechanism or causal relation. One canonical projector provides safe
+and `CodeRef` metadata only locates source. New answers carry no model-authored
+source binding: `source_claim_verifier@2` matches each source location the
+answer writes against this run's issued references. All matched is `passed`; an
+unmatched or ambiguous citation is an advisory `coverage_incomplete`; no source
+access or no written citation is `not_applicable`. A match does not prove a
+general mechanism or causal relation. Historical results keep their per-claim
+`SourceClaimBindingV1` statuses. One canonical projector provides safe
 provenance for SSE, reports, CLI, snapshots, and APIs; Web further reduces it
 to the current-run receipt.
 
@@ -342,7 +346,7 @@ The final result is not one Markdown string:
 | Surface | Retained content |
 |---|---|
 | SSE / AI chat | Readable conclusion, necessary evidence summary, and progress |
-| HTML report | Evidence, claims, identity, background references, and appendix |
+| HTML report | Evidence, delivery assurance, identity, background references, and appendix |
 | CLI artifact | Turn, report, resume state, and machine-readable output |
 | Analysis-result snapshot | Standard metrics, evidence references, comparison input |
 | Logical session snapshot | Provider/runtime pin and product history; no native SDK session restoration across turns |
@@ -350,9 +354,10 @@ The final result is not one Markdown string:
 
 The product takes the private context from the exact runtime result and invokes
 `finalizeAnalysisResult` once. It preserves the original propositions and capture
-provenance, with independent completion, declaration, evidence, source, identity,
-and report assessments. Declarations are checked per entry; delivery model calls
-are admitted against the time left. See [Agent Runtime](agent-runtime.en.md#final-result-and-quality-artifacts).
+provenance and makes no model call. It checks native completion and dual-trace
+comparison identity, annotates source citations, and records claim, report and
+investigation assurance as `not_applicable`; data accuracy comes from Skills and
+SQL. Delivery model calls are admitted against the time left. See [Agent Runtime](agent-runtime.en.md#final-result-and-quality-artifacts).
 
 ## 12. Release Assets
 

@@ -70,7 +70,6 @@ async function main() {
     ...process.env,
     HOME: path.join(workRoot, 'user-home'),
     SMARTPERFETTO_HOME: sessionHome,
-    SMARTPERFETTO_AGENT_RUNTIME: 'openai-agents-sdk',
     SMARTPERFETTO_CLI_E2E_FAKE: '1',
     SMARTPERFETTO_CLI_E2E_FAKE_RESPONSE: 'CLI E2E fake conclusion: startup analysis completed.',
     SMARTPERFETTO_CLI_E2E_SECRET: rawSecret,
@@ -84,7 +83,6 @@ async function main() {
   const envFileValues = {
     NODE_ENV: baseEnv.NODE_ENV,
     SMARTPERFETTO_HOME: baseEnv.SMARTPERFETTO_HOME,
-    SMARTPERFETTO_AGENT_RUNTIME: baseEnv.SMARTPERFETTO_AGENT_RUNTIME,
     SMARTPERFETTO_CLI_E2E_FAKE: baseEnv.SMARTPERFETTO_CLI_E2E_FAKE,
     SMARTPERFETTO_CLI_E2E_FAKE_RESPONSE: baseEnv.SMARTPERFETTO_CLI_E2E_FAKE_RESPONSE,
     OPENAI_API_KEY: baseEnv.OPENAI_API_KEY,
@@ -125,7 +123,8 @@ async function main() {
 
   const doctor = parseJson(runCli('doctor json', ['doctor', '--format', 'json']).stdout);
   assert.equal(doctor.ok, true);
-  assert.equal(doctor.runtime.kind, 'openai-agents-sdk');
+  // Pi Agent Core runs the OpenAI-compatible endpoint the env names.
+  assert.equal(doctor.runtime.kind, 'pi-agent-core');
   assert.equal(doctor.cliHome, sessionHome);
 
   // Env-first entry: invoked from another directory, relative --env-file,
@@ -162,7 +161,7 @@ async function main() {
 
   const providerTest = parseJson(runCli('provider test system', ['provider', 'test', 'system', '--format', 'json']).stdout);
   assert.equal(providerTest.ok, true);
-  assert.equal(providerTest.runtime.kind, 'openai-agents-sdk');
+  assert.equal(providerTest.runtime.kind, 'pi-agent-core');
 
   const capturePresets = parseJson(runCli('capture presets json', ['capture', 'presets', '--format', 'json']).stdout);
   assert.equal(capturePresets.ok, true);
@@ -313,8 +312,8 @@ async function main() {
   assertFile(path.join(run.sessionDir, 'claim-verification.json'), 'run claim-verification sidecar');
   assertFile(path.join(run.sessionDir, 'identity-resolutions.json'), 'run identity-resolutions sidecar');
   assertFile(path.join(run.sessionDir, 'turns', '001.claim-support.json'), 'run turn claim-support sidecar');
-  const runClaimVerification = parseJson(fs.readFileSync(path.join(run.sessionDir, 'claim-verification.json'), 'utf-8'));
-  assert.equal(runClaimVerification.schemaVersion, 'claim_verifier@1');
+  // A new answer carries no claim verdict; the sidecar records its absence.
+  assert.equal(parseJson(fs.readFileSync(path.join(run.sessionDir, 'claim-verification.json'), 'utf-8')), null);
 
   const sessionId = run.sessionId;
   const ask = parseJson(runCli(
@@ -341,7 +340,7 @@ async function main() {
   assert.equal(reportJson.config.turnCount, 3);
   assert.match(reportJson.conclusion, /CLI E2E fake conclusion/);
   assert(Array.isArray(reportJson.claimSupport), 'report json should include claimSupport sidecar');
-  assert.equal(reportJson.claimVerificationResult.schemaVersion, 'claim_verifier@1');
+  assert.equal(reportJson.claimVerificationResult, null);
   assert(Array.isArray(reportJson.identityResolutions), 'report json should include identityResolutions sidecar');
 
   const reportMdPath = path.join(outputDir, 'report.md');
@@ -350,13 +349,13 @@ async function main() {
   assert.match(reportMd, /SmartPerfetto CLI Report/);
   // Latest evidence renders with the latest conclusion; earlier turns render their own once.
   assert.equal(reportMd.match(/^## (?:Evidence details|证据详情)$/gm)?.length, reportJson.config.turnCount);
-  assert.match(reportMd, /^### (?:Claim verification|声明核验)$/m);
+  assert.doesNotMatch(reportMd, /^### (?:Claim verification|声明核验)$/m);
 
   const reportHtmlPath = path.join(outputDir, 'report.html');
   runCli('report export html', ['report', 'export', sessionId, '--format', 'html', '--out', reportHtmlPath]);
   const exportedHtml = fs.readFileSync(reportHtmlPath, 'utf-8');
   assert.match(exportedHtml, /SmartPerfetto Agent-Driven/);
-  assert.match(exportedHtml, /断言验证结果|Claim Verification/);
+  assert.doesNotMatch(exportedHtml, /Claim verification: not checked|断言核验: 未核验|Verified Claims|已核验断言/);
 
   const turnReportJsonPath = path.join(outputDir, 'turn-001.json');
   runCli('report export turn json', ['report', 'export', sessionId, '--turn', '1', '--format', 'json', '--out', turnReportJsonPath]);
@@ -365,14 +364,14 @@ async function main() {
     assert.equal(turnReportJson.turn, 1);
     assert.match(turnReportJson.turnMarkdown, /分析启动慢的原因/);
     assert(Array.isArray(turnReportJson.claimSupport), 'turn json should include claimSupport sidecar');
-    assert.equal(turnReportJson.claimVerificationResult.schemaVersion, 'claim_verifier@1');
+    assert.equal(turnReportJson.claimVerificationResult, null);
 
     const turnReportMdPath = path.join(outputDir, 'turn-001.md');
     runCli('report export turn md', ['report', 'export', sessionId, '--turn', '1', '--format', 'md', '--out', turnReportMdPath]);
     const turnReportMd = fs.readFileSync(turnReportMdPath, 'utf-8');
     assert.match(turnReportMd, /SmartPerfetto CLI Turn Report/);
     assert.equal(turnReportMd.match(/^## (?:Evidence details|证据详情)$/gm)?.length, 1);
-    assert.match(turnReportMd, /^### (?:Claim verification|声明核验)$/m);
+    assert.doesNotMatch(turnReportMd, /^### (?:Claim verification|声明核验)$/m);
 
   const refTracePath = path.join(workRoot, 'reference.perfetto-trace');
   fs.copyFileSync(tracePath, refTracePath);

@@ -21,7 +21,7 @@
   "skills": {
     "ams_module": {
       "source_file": "backend/skills/modules/framework/ams_module.skill.yaml",
-      "source_sha256": "bfd2cd1f208acc814f9da8ed0ec0b02c0d5fd7226da25bec898e8de516e315cd",
+      "source_sha256": "3793610c048eb2cd2f719edc363d9f5cf72702f7b6b45fd0845449fba3423cd1",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [
@@ -260,7 +260,7 @@
     },
     "android_bitmap_memory_per_process": {
       "source_file": "backend/skills/atomic/android_bitmap_memory_per_process.skill.yaml",
-      "source_sha256": "c60050ad32c18950da78069dabe941919f7dd55aa3df9ac7ad86d51254da582d",
+      "source_sha256": "0b50760adf1ce6444677ccef1d5b8511489b81f17a4007ec9e3efff6c919964b",
       "type": "atomic",
       "execution": "steps",
       "declared_modules": [
@@ -269,6 +269,7 @@
       ],
       "top_level_steps": [
         "bitmap_memory",
+        "bitmap_live_shape",
         "heap_bitmap_availability",
         "heap_bitmap_metadata",
         "heap_bitmap_sender_attribution"
@@ -294,9 +295,41 @@
           "forceable": true
         },
         {
-          "id": "heap_bitmap_availability",
+          "id": "bitmap_live_shape",
           "at": "steps[1].sql",
           "top_level_index": 1,
+          "sha256": "ad62f73e6162e284147b9e1ceb01cdc7a112c8aa107d2fe550b1d533b8b6d90f",
+          "required_columns": [
+            "process_name",
+            "upid",
+            "samples",
+            "span_s",
+            "first_mb",
+            "last_mb",
+            "net_growth_mb",
+            "rise_steps",
+            "drop_steps",
+            "max_single_drop_mb",
+            "first_count",
+            "last_count",
+            "gcs_in_span",
+            "shape",
+            "process_identity"
+          ],
+          "has_condition": false,
+          "read_only": true,
+          "placeholders": [
+            "${bitmap_growth_min_mb|32}",
+            "${start_ts}",
+            "${end_ts}"
+          ],
+          "process_scope_valid": null,
+          "forceable": true
+        },
+        {
+          "id": "heap_bitmap_availability",
+          "at": "steps[2].sql",
+          "top_level_index": 2,
           "sha256": "71dd8beb2b834623bc22a5ee44200a88e4f5760502d1702d0a44672f9a704fc8",
           "required_columns": [
             "has_heap_graph_bitmaps"
@@ -309,8 +342,8 @@
         },
         {
           "id": "heap_bitmap_metadata",
-          "at": "steps[2].sql",
-          "top_level_index": 2,
+          "at": "steps[3].sql",
+          "top_level_index": 3,
           "sha256": "6994de1bc7fdc4ce5dbb241972011a47f4702da3dfef6a08f1935c058b995ac0",
           "required_columns": [
             "process_name",
@@ -333,8 +366,8 @@
         },
         {
           "id": "heap_bitmap_sender_attribution",
-          "at": "steps[3].sql",
-          "top_level_index": 3,
+          "at": "steps[4].sql",
+          "top_level_index": 4,
           "sha256": "0be6bbc35667240be608dc48e7f7508663a54513fbfa13bde2708bb7b8deead5",
           "required_columns": [
             "receiver_process",
@@ -502,7 +535,7 @@
     },
     "android_heap_graph_class_growth": {
       "source_file": "backend/skills/atomic/android_heap_graph_class_growth.skill.yaml",
-      "source_sha256": "7f3005702a7a0b160c86748bb1b535119fb9647f5d1bfa60496bf33c11551a55",
+      "source_sha256": "40b459de42bfa853710336f7f47aec2fe849028924a67ebb23858b458a589858",
       "type": "atomic",
       "execution": "steps",
       "declared_modules": [
@@ -523,7 +556,7 @@
           "id": "heap_class_table",
           "at": "steps[0].sql",
           "top_level_index": 0,
-          "sha256": "7415fc6f58b83c242d2dca25899715f2290fb59aed953d557a4d6351a86ff0d8",
+          "sha256": "3a257d48959bced2b7fd78c3b17b67762340303189bdabfe20ca0d0ea651d731",
           "required_columns": [
             "is_libcore_or_array",
             "dominated_obj_count",
@@ -660,12 +693,10 @@
     },
     "android_heap_graph_leak_candidates": {
       "source_file": "backend/skills/atomic/android_heap_graph_leak_candidates.skill.yaml",
-      "source_sha256": "e2af69bca6b92ed9ca91e615637c3e86b5fc9daba767af5db4f2ef7225f98f20",
+      "source_sha256": "c41f0120b9b755668072774b21de95a9e92de6717518aeebbb447c4fceab13c0",
       "type": "atomic",
       "execution": "steps",
-      "declared_modules": [
-        "android.memory.heap_graph.excluded_refs"
-      ],
+      "declared_modules": [],
       "top_level_steps": [
         "leak_candidates",
         "reference_holders"
@@ -706,7 +737,7 @@
           "id": "reference_holders",
           "at": "steps[1].sql",
           "top_level_index": 1,
-          "sha256": "7d6ff2765fa5490d287881a398fc783d4b079803dfc00e369a423a651341f6e5",
+          "sha256": "f3e903aaa0b510bb85f2505f7864662139a56194c95a65d0bae5094efaa7b500",
           "required_columns": [
             "process_name",
             "graph_sample_ts",
@@ -732,7 +763,7 @@
     },
     "android_heap_graph_summary": {
       "source_file": "backend/skills/atomic/android_heap_graph_summary.skill.yaml",
-      "source_sha256": "de6251b10137d1d773f7eef2c440c14fbe12fc4312d3dee7872e20ec632eb0e8",
+      "source_sha256": "f5350626d3f1c9d6f557b8b28012f94a39bdc438f4068e29b6fe3190c8a73bb4",
       "type": "atomic",
       "execution": "steps",
       "declared_modules": [
@@ -838,7 +869,7 @@
           "id": "top_retained_classes",
           "at": "steps[4].sql",
           "top_level_index": 4,
-          "sha256": "da8315239fab29d0a16b19e64255e20d7cdfde9844831cc36a0ed39cbe74e081",
+          "sha256": "0aec52c5e62a371dbb430a9bf55f18468db19e09f934fa28ccdfb40a9ab8f151",
           "required_columns": [
             "process_name",
             "graph_sample_ts",
@@ -1105,7 +1136,7 @@
     },
     "android_process_state_residency": {
       "source_file": "backend/skills/atomic/android_process_state_residency.skill.yaml",
-      "source_sha256": "226abdc8bd617a35c5005014a5020538455aa88290a2d96fa911645bbb2387b1",
+      "source_sha256": "fc2ade57e258c7a73f1bf2b9db64bfde546a14c1da8e18acddbfac65603bb8a3",
       "type": "atomic",
       "execution": "steps",
       "declared_modules": [
@@ -1233,7 +1264,7 @@
     },
     "anr_analysis": {
       "source_file": "backend/skills/composite/anr_analysis.skill.yaml",
-      "source_sha256": "1fa589ef5136298372b33fb125b7e0ffa15108e83ecabe89690df65f9bf71ed2",
+      "source_sha256": "f5a02f9bd8e59acab9537e22bc5ddcc6db2828930cd8fab0d630eb4ae1e079a2",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [
@@ -1245,6 +1276,7 @@
         "init_cpu_topology",
         "get_anr_context",
         "anr_detection",
+        "anr_event_brief",
         "trigger_classification",
         "system_cpu_health",
         "memory_pressure",
@@ -1255,6 +1287,7 @@
         "anr_overview",
         "get_anr_events",
         "top_cpu_processes",
+        "first_anr_binder_pool_saturation",
         "analyze_anr_events",
         "anr_diagnosis"
       ],
@@ -1279,9 +1312,25 @@
           "forceable": true
         },
         {
-          "id": "trigger_classification",
+          "id": "anr_event_brief",
           "at": "steps[3].sql",
           "top_level_index": 3,
+          "sha256": "2370bbc5acb86e4a66ec883f8d4a2fbb3c7187decc12a5c632f2017e6f25e638",
+          "required_columns": [
+            "process_name",
+            "anr_type",
+            "subject_preview"
+          ],
+          "has_condition": true,
+          "read_only": true,
+          "placeholders": [],
+          "process_scope_valid": null,
+          "forceable": true
+        },
+        {
+          "id": "trigger_classification",
+          "at": "steps[4].sql",
+          "top_level_index": 4,
           "sha256": "03ab2b10889854953a901b8b588d3e4f5fdab3069c3ab6a454e02a0e72a37a7f",
           "required_columns": [
             "source_anr_type",
@@ -1300,8 +1349,8 @@
         },
         {
           "id": "system_cpu_health",
-          "at": "steps[4].sql",
-          "top_level_index": 4,
+          "at": "steps[5].sql",
+          "top_level_index": 5,
           "sha256": "c2031d18f713c72c92c9c97bb9e3f2562d6f041c9c0a57914f9d59db71e0cb35",
           "required_columns": [
             "sched_covered_ns",
@@ -1323,8 +1372,8 @@
         },
         {
           "id": "memory_pressure",
-          "at": "steps[5].sql",
-          "top_level_index": 5,
+          "at": "steps[6].sql",
+          "top_level_index": 6,
           "sha256": "063a9beb430ee2a2730975614df1f6478d3de44f9262d13f70ed940e5bdcb98e",
           "required_columns": [
             "oom_score_adj",
@@ -1342,8 +1391,8 @@
         },
         {
           "id": "io_load",
-          "at": "steps[6].sql",
-          "top_level_index": 6,
+          "at": "steps[7].sql",
+          "top_level_index": 7,
           "sha256": "492318604b2be6bd357806b8523f486ccc3610a536fc1d1e223a062c6e80d32c",
           "required_columns": [
             "process_name",
@@ -1361,8 +1410,8 @@
         },
         {
           "id": "anr_process_io_wait",
-          "at": "steps[7].sql",
-          "top_level_index": 7,
+          "at": "steps[8].sql",
+          "top_level_index": 8,
           "sha256": "a589763a437d1cc115492740d4c988b8199f6081d5ddef35d807df68f5f6068e",
           "required_columns": [
             "process_name",
@@ -1386,8 +1435,8 @@
         },
         {
           "id": "system_freeze_check",
-          "at": "steps[9].sql",
-          "top_level_index": 9,
+          "at": "steps[10].sql",
+          "top_level_index": 10,
           "sha256": "7a31ecab01aa914f1e490de7d32daf3f202d1554c55804e5cb8977809ed135de",
           "required_columns": [
             "total_apps",
@@ -1411,8 +1460,8 @@
         },
         {
           "id": "anr_overview",
-          "at": "steps[10].sql",
-          "top_level_index": 10,
+          "at": "steps[11].sql",
+          "top_level_index": 11,
           "sha256": "aa77dbab34c8a6115a1eca2571c7be5bb7690e0cbdd8691288cc71abf9bf5e9e",
           "required_columns": [
             "anr_type",
@@ -1434,9 +1483,9 @@
         },
         {
           "id": "get_anr_events",
-          "at": "steps[11].sql",
-          "top_level_index": 11,
-          "sha256": "f148524c27567a1098cb3f7e88dd2b77ec93d47c3adb0b9e983a94006b92d77f",
+          "at": "steps[12].sql",
+          "top_level_index": 12,
+          "sha256": "5ccb292c5646013c40a8bff97e560ee8fbe8c867a4e67c34a37afe23d169215f",
           "required_columns": [
             "error_id",
             "process_name",
@@ -1444,13 +1493,17 @@
             "anr_type",
             "trigger_type",
             "anr_dur_ms",
+            "timer_delay",
             "anr_ts",
             "perfetto_start",
             "type_display",
             "timeout_source",
             "analysis_focus",
             "subject_preview",
-            "root_cause_pattern_hints"
+            "root_cause_pattern_hints",
+            "upid",
+            "perfetto_end",
+            "timer_delay_status"
           ],
           "has_condition": true,
           "read_only": true,
@@ -1460,8 +1513,8 @@
         },
         {
           "id": "top_cpu_processes",
-          "at": "steps[12].sql",
-          "top_level_index": 12,
+          "at": "steps[13].sql",
+          "top_level_index": 13,
           "sha256": "ec32f598217f6a942b01e1bf20bc0b9ebff9b71d60231121fe619c4422d796b1",
           "required_columns": [
             "process_name",
@@ -1481,7 +1534,7 @@
     },
     "anr_context_in_range": {
       "source_file": "backend/skills/atomic/anr_context_in_range.skill.yaml",
-      "source_sha256": "4a14d85ad7cd54b07f817c9c76948eefd985a4e2af90e0864f7f4360abc171d3",
+      "source_sha256": "2638bf278c4e442b3598989e310d9d4e540c575851799a40ddf09111ca78f376",
       "type": "atomic",
       "execution": "root",
       "declared_modules": [
@@ -1494,16 +1547,18 @@
           "id": "root",
           "at": "sql",
           "top_level_index": null,
-          "sha256": "332c7050027e52233296895e7013f84a9325cd8df8e5aed4c1bc60899aade0e6",
+          "sha256": "a4c97377c4a51cd37e92377e21d2c619da22cd04dc375fd93cab4542b974a691",
           "required_columns": [
             "anr_ts",
             "window_start_ts",
             "timeout_ns",
             "timeout_ms",
             "timeout_source",
+            "timer_delay",
             "process_name",
             "upid",
-            "anr_type"
+            "anr_type",
+            "timer_delay_status"
           ],
           "has_condition": false,
           "read_only": true,
@@ -1515,7 +1570,7 @@
     },
     "anr_detail": {
       "source_file": "backend/skills/composite/anr_detail.skill.yaml",
-      "source_sha256": "74e651ef4fa4d3949dacf7c4db5b28bd3f522b40e1ff76c40cb2829ea17d44a5",
+      "source_sha256": "163b0bfbab7564b735a5ceffe7d26e5eb48238a44ba9247b121603efb1463762",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [
@@ -1528,6 +1583,7 @@
         "system_cpu_context",
         "system_task_summary",
         "system_task_handoffs",
+        "system_runnable_cpu_occupancy",
         "init_cpu_topology",
         "anr_info",
         "main_thread_quadrant",
@@ -1535,6 +1591,7 @@
         "render_thread_analysis",
         "binder_calls",
         "main_thread_sync_binder",
+        "binder_pool_saturation",
         "sched_latency",
         "lock_contention",
         "app_freeze_check",
@@ -1572,8 +1629,8 @@
         },
         {
           "id": "anr_info",
-          "at": "steps[5].sql",
-          "top_level_index": 5,
+          "at": "steps[6].sql",
+          "top_level_index": 6,
           "sha256": "a8ed97b01dc96fb3689307c4c4ecc803ffd9b9c69b60526778dbb09242c8012e",
           "required_columns": [
             "process_name",
@@ -1606,8 +1663,8 @@
         },
         {
           "id": "main_thread_quadrant",
-          "at": "steps[6].sql",
-          "top_level_index": 6,
+          "at": "steps[7].sql",
+          "top_level_index": 7,
           "sha256": "6bdfc926e69f39c3d5fd542fffd2a2e363c93d9b32f08943d8f923c23a41f92b",
           "required_columns": [
             "upid",
@@ -1644,8 +1701,8 @@
         },
         {
           "id": "render_thread_analysis",
-          "at": "steps[8].sql",
-          "top_level_index": 8,
+          "at": "steps[9].sql",
+          "top_level_index": 9,
           "sha256": "0d730ecd9a22540ad5a8e60de7b728fa4bfd7a11a8b1c25289100c53fbd3af45",
           "required_columns": [
             "type",
@@ -1668,8 +1725,8 @@
         },
         {
           "id": "lock_contention",
-          "at": "steps[12].sql",
-          "top_level_index": 12,
+          "at": "steps[14].sql",
+          "top_level_index": 14,
           "sha256": "7a310ef365d659ed7dc5c814ad235d8c962fe494d4c0c2f5186e25c04ac01ee3",
           "required_columns": [
             "blocking_method",
@@ -1695,8 +1752,8 @@
         },
         {
           "id": "app_freeze_check",
-          "at": "steps[13].sql",
-          "top_level_index": 13,
+          "at": "steps[15].sql",
+          "top_level_index": 15,
           "sha256": "9adacbb5df3c96a9fdd9daeac7719750533735dd4f622de9b8198294461e405e",
           "required_columns": [
             "thread_type",
@@ -1720,8 +1777,8 @@
         },
         {
           "id": "wakeup_chain",
-          "at": "steps[14].sql",
-          "top_level_index": 14,
+          "at": "steps[16].sql",
+          "top_level_index": 16,
           "sha256": "0096c22272b63da81e0b796e65f0038ec048246e942f3213c8be6180e7de353b",
           "required_columns": [
             "upid",
@@ -1755,8 +1812,8 @@
         },
         {
           "id": "thread_evidence_availability",
-          "at": "steps[16].sql",
-          "top_level_index": 16,
+          "at": "steps[18].sql",
+          "top_level_index": 18,
           "sha256": "4b57bd9022ab3f51f5338833441b05a4dddfbda35b90a8e85647c8f2850e2ec0",
           "required_columns": [
             "has_thread_state",
@@ -1771,8 +1828,8 @@
         },
         {
           "id": "direct_blocker_evidence_gap",
-          "at": "steps[17].sql",
-          "top_level_index": 17,
+          "at": "steps[19].sql",
+          "top_level_index": 19,
           "sha256": "1c034d80cbcb083ab59e347effd0bfa7d73b77303c2ee9352a5e12673579aa43",
           "required_columns": [
             "direct_blocker_type",
@@ -1791,8 +1848,8 @@
         },
         {
           "id": "direct_blocker_classification",
-          "at": "steps[18].sql",
-          "top_level_index": 18,
+          "at": "steps[20].sql",
+          "top_level_index": 20,
           "sha256": "2d9b60739998601723e2b9d75cc16e121204cd72c839c0ed92526dc18aaa0ecd",
           "required_columns": [
             "direct_blocker_type",
@@ -1818,8 +1875,8 @@
         },
         {
           "id": "direct_blocker_slice_evidence_gap",
-          "at": "steps[19].sql",
-          "top_level_index": 19,
+          "at": "steps[21].sql",
+          "top_level_index": 21,
           "sha256": "9068628a61bcabc15f8d8d3609f646bb9210a92724e16b8be90cf66c8949c24f",
           "required_columns": [
             "direct_blocker_type",
@@ -1838,8 +1895,8 @@
         },
         {
           "id": "direct_blocker_slice_classification",
-          "at": "steps[20].sql",
-          "top_level_index": 20,
+          "at": "steps[22].sql",
+          "top_level_index": 22,
           "sha256": "dd3818a4d92493164f057af135477c1c361b71920bab5ba0060605c287fffbd7",
           "required_columns": [
             "direct_blocker_type",
@@ -1865,8 +1922,8 @@
         },
         {
           "id": "logcat_availability",
-          "at": "steps[21].sql",
-          "top_level_index": 21,
+          "at": "steps[23].sql",
+          "top_level_index": 23,
           "sha256": "eb1c451cf57b84c33206297a0e51ea70321663bab3d2c32d170f12858abb7188",
           "required_columns": [
             "has_android_logs"
@@ -1879,8 +1936,8 @@
         },
         {
           "id": "anr_logcat_evidence_gap",
-          "at": "steps[22].sql",
-          "top_level_index": 22,
+          "at": "steps[24].sql",
+          "top_level_index": 24,
           "sha256": "82fc84bc40eef5ae84fa03263ba3010b614fba602b383ff879961116dd38dba8",
           "required_columns": [
             "error_id",
@@ -1899,8 +1956,8 @@
         },
         {
           "id": "anr_logcat_context",
-          "at": "steps[23].sql",
-          "top_level_index": 23,
+          "at": "steps[25].sql",
+          "top_level_index": 25,
           "sha256": "44f39f5a5dc8956894587966447f39a992da76ffba693fd7d20a8a185dc0f554",
           "required_columns": [
             "error_id",
@@ -1930,7 +1987,7 @@
     },
     "anr_main_thread_blocking": {
       "source_file": "backend/skills/atomic/anr_main_thread_blocking.skill.yaml",
-      "source_sha256": "e19ece9595a2bf2bd22ead9b8e4c2236e061a672b7f6e76c0c5cd4cf94478349",
+      "source_sha256": "125f6c0f585e4fb4e02d376ddf8c103f5229e42fbdff3be9b176133960f18834",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [
@@ -1938,19 +1995,40 @@
         "android.monitor_contention"
       ],
       "top_level_steps": [
+        "analysis_window",
         "main_thread_state",
         "blocked_functions",
         "wakeup_chain",
         "binder_blocking",
+        "binder_pool_saturation",
         "lock_contention"
       ],
       "unexecuted_sql": false,
       "units": [
         {
-          "id": "main_thread_state",
+          "id": "analysis_window",
           "at": "steps[0].sql",
           "top_level_index": 0,
-          "sha256": "9333ce73931db01b1b4cba03223cf14f938532d4f951f68792b66a738fae335f",
+          "sha256": "3375d6bdb4ccd69c563b3b10661315abe15ca41a493931f4d52d62458342b57a",
+          "required_columns": [
+            "start_ts",
+            "end_ts"
+          ],
+          "has_condition": false,
+          "read_only": true,
+          "placeholders": [
+            "${start_ts}",
+            "${anr_ts}",
+            "${end_ts}"
+          ],
+          "process_scope_valid": true,
+          "forceable": true
+        },
+        {
+          "id": "main_thread_state",
+          "at": "steps[1].sql",
+          "top_level_index": 1,
+          "sha256": "274e5cfc5a90741c36aa40de932742770795d79e97211fef49363a42b62185ab",
           "required_columns": [
             "state",
             "state_display",
@@ -1973,9 +2051,9 @@
         },
         {
           "id": "blocked_functions",
-          "at": "steps[1].sql",
-          "top_level_index": 1,
-          "sha256": "8919103a0d0b33072d0d6e7d18c10b5623ae4a6bc656adfe32e3854fc2b4f743",
+          "at": "steps[2].sql",
+          "top_level_index": 2,
+          "sha256": "d31d66f47a39650fd2db1c162084f5ffb081894a2cd490e2784043bbac3dcc0f",
           "required_columns": [
             "ts",
             "blocked_function",
@@ -1996,8 +2074,8 @@
         },
         {
           "id": "wakeup_chain",
-          "at": "steps[2].sql",
-          "top_level_index": 2,
+          "at": "steps[3].sql",
+          "top_level_index": 3,
           "sha256": "0c2372c968e8bb4675d45cbc23e4118e06e0941b8be7937b8701373f8fee3007",
           "required_columns": [
             "process_name",
@@ -2045,32 +2123,35 @@
         },
         {
           "id": "binder_blocking",
-          "at": "steps[3].sql",
-          "top_level_index": 3,
-          "sha256": "13de7e884727b845ee7233e47fd8ac52cbf4f270414dc98215e732493e5b3898",
+          "at": "steps[4].sql",
+          "top_level_index": 4,
+          "sha256": "96e0b39033663ed3e3cc44df06c33dc17136b1a9753bcf85ffe238d32b3b7def",
           "required_columns": [
             "ts",
             "slice_name",
             "dur_ms",
             "server_process",
-            "server_thread"
+            "server_thread",
+            "end_ts",
+            "dur_ns",
+            "upid",
+            "wait_evidence"
           ],
           "has_condition": false,
           "read_only": true,
           "placeholders": [
-            "${start_ts}",
-            "${anr_ts}",
-            "${end_ts}",
-            "${process_name}"
+            "${process_name}",
+            "${analysis_window.data[0].start_ts|NULL}",
+            "${analysis_window.data[0].end_ts|NULL}"
           ],
           "process_scope_valid": null,
           "forceable": true
         },
         {
           "id": "lock_contention",
-          "at": "steps[4].sql",
-          "top_level_index": 4,
-          "sha256": "b3708a7531518a6da3df296de96deb25d4e0fed7ad76e9f10046a31a749f1582",
+          "at": "steps[6].sql",
+          "top_level_index": 6,
+          "sha256": "6426458bf6c8981b9e881dcb2929eedaaa89b840952d31a826e6fc0ea3fe9e6e",
           "required_columns": [
             "ts",
             "lock_type",
@@ -2081,10 +2162,9 @@
           "has_condition": false,
           "read_only": true,
           "placeholders": [
-            "${start_ts}",
-            "${anr_ts}",
-            "${end_ts}",
-            "${process_name}"
+            "${process_name}",
+            "${analysis_window.data[0].start_ts|NULL}",
+            "${analysis_window.data[0].end_ts|NULL}"
           ],
           "process_scope_valid": null,
           "forceable": true
@@ -2207,7 +2287,7 @@
     },
     "art_module": {
       "source_file": "backend/skills/modules/framework/art_module.skill.yaml",
-      "source_sha256": "420e56403b3df38fd4f2d2f938b611c484252d3bc7f733ba7b956813c7a02fcf",
+      "source_sha256": "ccf7ffb32cfd7c7aec9b11b5f2ea46b43afcc7223ca47f28d55eff74b710bb95",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [],
@@ -2352,26 +2432,54 @@
     },
     "battery_doze_state_timeline": {
       "source_file": "backend/skills/atomic/battery_doze_state_timeline.skill.yaml",
-      "source_sha256": "76538da9dab1b6f5e68441be298de8fa40633dbe1e8b0cf79d547d49c1f1e4a1",
+      "source_sha256": "38c6fc6d472d705aaa1f872ee022272227ec52cff40e8269d1c1f0f44b2cc021",
       "type": "atomic",
       "execution": "steps",
       "declared_modules": [
         "android.battery.doze"
       ],
       "top_level_steps": [
+        "doze_state_summary",
         "deep_idle_intervals",
         "light_idle_intervals"
       ],
       "unexecuted_sql": false,
       "units": [
         {
-          "id": "deep_idle_intervals",
+          "id": "doze_state_summary",
           "at": "steps[0].sql",
           "top_level_index": 0,
-          "sha256": "8f7ff82ae350c2ccb2b3b2ced71ee079b648daf4201756942082fb33ebafe2b8",
+          "sha256": "bb9ca1e95b328d5b7df0b4f30d1a4205d1a5aeec6a1bb707450de50e12a72a4b",
+          "required_columns": [
+            "state_machine",
+            "trace_intervals",
+            "window_intervals",
+            "outside_window_intervals",
+            "idle_entries",
+            "first_idle_ts",
+            "idle_total_s",
+            "min_dwell_ms",
+            "state_sequence",
+            "last_state"
+          ],
+          "has_condition": false,
+          "read_only": true,
+          "placeholders": [
+            "${start_ts}",
+            "${end_ts}"
+          ],
+          "process_scope_valid": null,
+          "forceable": true
+        },
+        {
+          "id": "deep_idle_intervals",
+          "at": "steps[1].sql",
+          "top_level_index": 1,
+          "sha256": "8bed0446e8a15bdeb2aed7510438cb4e660b56389729e511e34667074573f8c1",
           "required_columns": [
             "ts",
-            "dur_sec"
+            "dur_sec",
+            "deep_idle_state"
           ],
           "has_condition": false,
           "read_only": true,
@@ -2384,12 +2492,13 @@
         },
         {
           "id": "light_idle_intervals",
-          "at": "steps[1].sql",
-          "top_level_index": 1,
-          "sha256": "b1f50806aa7d638f9c170b256e6fe346d2da5ccfdfd36adbc65a304f3329f0f0",
+          "at": "steps[2].sql",
+          "top_level_index": 2,
+          "sha256": "c3992348686f963ea9f2a4f7e506c91fb690c6b565fe4c7571189c23dd2783d9",
           "required_columns": [
             "ts",
-            "dur_sec"
+            "dur_sec",
+            "light_idle_state"
           ],
           "has_condition": false,
           "read_only": true,
@@ -2476,7 +2585,7 @@
     },
     "binder_analysis": {
       "source_file": "backend/skills/composite/binder_analysis.skill.yaml",
-      "source_sha256": "fc34e062a7ce8185abceac60b9171ac039d0e631ee0ef1646f3d6ef0369cbeee",
+      "source_sha256": "afbc66c5633332309054bf23e4dc7bbebfec5f12bd9b6b494e68f270b19f8755",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [
@@ -2753,7 +2862,7 @@
     },
     "binder_detail": {
       "source_file": "backend/skills/composite/binder_detail.skill.yaml",
-      "source_sha256": "eeadbc879f3b3e4118c66913d5a022ebec45f310e3ea34a03306d58cb80b9141",
+      "source_sha256": "a769c1e7ae5e961d54f665ec8b4d7c8b6d56c5b0e20f816f67150ffcf6413197",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [],
@@ -2909,7 +3018,7 @@
     },
     "binder_module": {
       "source_file": "backend/skills/modules/kernel/binder_module.skill.yaml",
-      "source_sha256": "e374d828a42b45b2f0c2de0b02ca10fd40049073b3e8b52aedb4724592469f73",
+      "source_sha256": "a0d3130ef46dca29cdc90ca4ef4288c06f405f36121cc8c58ee997b455134811",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [
@@ -2986,6 +3095,133 @@
             "${package}"
           ],
           "process_scope_valid": null,
+          "forceable": true
+        }
+      ]
+    },
+    "binder_pool_saturation_in_range": {
+      "source_file": "backend/skills/atomic/binder_pool_saturation_in_range.skill.yaml",
+      "source_sha256": "d97947f0d5741f3e833349e9213a342b2eeb780815b6c1a53cba62ccf235a939",
+      "type": "atomic",
+      "execution": "steps",
+      "declared_modules": [],
+      "top_level_steps": [
+        "pool_saturation",
+        "in_progress_replies",
+        "waiting_sync_calls"
+      ],
+      "unexecuted_sql": false,
+      "units": [
+        {
+          "id": "pool_saturation",
+          "at": "steps[0].sql",
+          "top_level_index": 0,
+          "sha256": "8759bad4561c3ac300d0155a2b9a7694fb0cac2e687b8f75ee01b5a31f2a973a",
+          "required_columns": [
+            "window_start_ts",
+            "window_end_ts",
+            "window_dur_ns",
+            "upid",
+            "pid",
+            "process_name",
+            "target_role",
+            "pool_size",
+            "pool_size_basis",
+            "named_binder_threads",
+            "inactive_binder_threads",
+            "reply_serving_threads",
+            "busy_basis",
+            "peak_busy_threads",
+            "saturated_ns",
+            "busy_thread_ns",
+            "busy_slices",
+            "unfinished_busy_slices",
+            "in_progress_replies",
+            "unfinished_replies",
+            "waiting_sync_calls",
+            "unreplied_sync_calls",
+            "unreceived_sync_calls",
+            "max_sync_wait_ns",
+            "saturation_evidence",
+            "evidence_scope",
+            "pool_evidence_status"
+          ],
+          "has_condition": false,
+          "read_only": true,
+          "placeholders": [
+            "${start_ts}",
+            "${end_ts}"
+          ],
+          "process_scope_valid": true,
+          "forceable": true
+        },
+        {
+          "id": "in_progress_replies",
+          "at": "steps[1].sql",
+          "top_level_index": 1,
+          "sha256": "2f1f982c56264a48375b35cad3121863f8d2b7b42ddbc7dabd571654311cb924",
+          "required_columns": [
+            "upid",
+            "process_name",
+            "target_role",
+            "server_utid",
+            "server_tid",
+            "server_thread_name",
+            "reply_slice_id",
+            "reply_ts",
+            "reply_dur",
+            "is_unfinished",
+            "busy_in_window_ns",
+            "client_utid",
+            "client_tid",
+            "client_thread_name",
+            "client_upid",
+            "client_process_name"
+          ],
+          "has_condition": false,
+          "read_only": true,
+          "placeholders": [
+            "${start_ts}",
+            "${end_ts}",
+            "${max_rows|10}"
+          ],
+          "process_scope_valid": true,
+          "forceable": true
+        },
+        {
+          "id": "waiting_sync_calls",
+          "at": "steps[2].sql",
+          "top_level_index": 2,
+          "sha256": "d823423149cca1f732d21c9875da700f7b680856005af49904113f5e72c3303c",
+          "required_columns": [
+            "server_upid",
+            "server_process_name",
+            "target_role",
+            "call_slice_id",
+            "call_ts",
+            "call_dur",
+            "is_unfinished",
+            "waited_in_window_ns",
+            "call_state",
+            "client_utid",
+            "client_tid",
+            "client_thread_name",
+            "client_upid",
+            "client_process_name",
+            "client_is_main_thread",
+            "server_utid",
+            "server_tid",
+            "server_thread_name",
+            "reply_dur"
+          ],
+          "has_condition": false,
+          "read_only": true,
+          "placeholders": [
+            "${start_ts}",
+            "${end_ts}",
+            "${max_rows|10}"
+          ],
+          "process_scope_valid": true,
           "forceable": true
         }
       ]
@@ -3473,14 +3709,15 @@
     },
     "buffer_transaction_lifecycle": {
       "source_file": "backend/skills/atomic/buffer_transaction_lifecycle.skill.yaml",
-      "source_sha256": "38cb7cb1b6874a31a2da8e82406e81c04fade5230ec56e948f7bfd2539a6a85b",
+      "source_sha256": "977f9ee7b1e356090321193837d29dbd067b40b9ba43929e9c297508292d5421",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [],
       "top_level_steps": [
         "apply_transaction_summary",
         "queue_to_transaction_delay",
-        "per_layer_transactions"
+        "per_layer_transactions",
+        "buffer_tx_pending_observations"
       ],
       "unexecuted_sql": false,
       "units": [
@@ -3488,19 +3725,23 @@
           "id": "apply_transaction_summary",
           "at": "steps[0].sql",
           "top_level_index": 0,
-          "sha256": "6b0bb3b34dca03d7f10a6031473aadb867689c41c01575062c174469cc9e6c54",
+          "sha256": "bf4556194f70bbc2de66ffe0ea19761b9a7958ee6753df3f3c63e38fb25a2af7",
           "required_columns": [
             "total_apply_transactions",
             "total_set_transaction_state",
             "total_blast_bq",
             "total_queue_buffer",
-            "avg_apply_to_latch_ms"
+            "avg_apply_to_latch_ms",
+            "pairing_status",
+            "sf_event_scope",
+            "app_event_scope"
           ],
           "has_condition": false,
           "read_only": true,
           "placeholders": [
             "${start_ts}",
-            "${end_ts}"
+            "${end_ts}",
+            "${package|}"
           ],
           "process_scope_valid": null,
           "forceable": true
@@ -3509,17 +3750,15 @@
           "id": "queue_to_transaction_delay",
           "at": "steps[1].sql",
           "top_level_index": 1,
-          "sha256": "2e8919fad62ff3d770e9e525ef834bc9aede991935884939738845bd3d2165e6",
+          "sha256": "00b9bd1bf91815117f4a6711dbdc14514b91712fd3612d97b26ea033cf1ad0d8",
           "required_columns": [
             "bucket",
-            "count"
+            "count",
+            "pairing_status"
           ],
           "has_condition": false,
           "read_only": true,
-          "placeholders": [
-            "${start_ts}",
-            "${end_ts}"
-          ],
+          "placeholders": [],
           "process_scope_valid": null,
           "forceable": true
         },
@@ -3527,19 +3766,50 @@
           "id": "per_layer_transactions",
           "at": "steps[2].sql",
           "top_level_index": 2,
-          "sha256": "26b70db8e53204e1f67e2072f4bb54a5067c8e1eda1ae32fd8c7beafaef278de",
+          "sha256": "e323cd6c03cdc3d1cff5505e14205e93cb15cd0abc450e46237f9f389c40a4f8",
           "required_columns": [
+            "upid",
+            "process_name",
             "layer_name",
             "frame_count",
             "jank_count",
-            "avg_dur_ms"
+            "avg_dur_ms",
+            "evidence_scope"
           ],
           "has_condition": false,
           "read_only": true,
           "placeholders": [
             "${start_ts}",
             "${end_ts}",
-            "${package}"
+            "${package|}"
+          ],
+          "process_scope_valid": null,
+          "forceable": true
+        },
+        {
+          "id": "buffer_tx_pending_observations",
+          "at": "steps[3].sql",
+          "top_level_index": 3,
+          "sha256": "9320fd187d0b50c355604655976e8fb38345f79735ddda4a55c2487b36b12e16",
+          "required_columns": [
+            "track_id",
+            "track_name",
+            "sample_count",
+            "received_updates",
+            "removed_updates",
+            "min_pending_updates",
+            "max_pending_updates",
+            "last_pending_updates",
+            "coverage_status",
+            "evidence_scope",
+            "claim_boundary"
+          ],
+          "has_condition": false,
+          "read_only": true,
+          "placeholders": [
+            "${end_ts}",
+            "${package|}",
+            "${start_ts}"
           ],
           "process_scope_valid": null,
           "forceable": true
@@ -3717,7 +3987,7 @@
     },
     "camera_trace_evidence": {
       "source_file": "backend/skills/composite/camera_trace_evidence.skill.yaml",
-      "source_sha256": "d2f99680715212f30bafe86e1323d04cb469e5582ac89cad1e8c7b48f92e9c2e",
+      "source_sha256": "51f50653a5676ed9b3c272fc9c6fc7f51b670240aaf0b404b6b7fea9bdb6a994",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [
@@ -3729,6 +3999,12 @@
         "slices.with_context"
       ],
       "top_level_steps": [
+        "camera_frame_population",
+        "camera_callback_cadence",
+        "camera_display_cadence",
+        "camera_surface_cadence",
+        "camera_buffer_delivery",
+        "camera_binder_execution",
         "evidence_coverage",
         "camera_process_candidates",
         "camera_slice_candidates",
@@ -3739,9 +4015,161 @@
       "unexecuted_sql": false,
       "units": [
         {
-          "id": "evidence_coverage",
+          "id": "camera_frame_population",
           "at": "steps[0].sql",
           "top_level_index": 0,
+          "sha256": "9753c13fdc9c4773216ab5de4906c7ca0f6d33123b2a7e3ed904546d18db0937",
+          "required_columns": [
+            "frame_kind",
+            "upid",
+            "process_name",
+            "layer_name",
+            "frame_count",
+            "dropped_frames",
+            "incomplete_frames",
+            "window_excluded_endpoints",
+            "prediction_error_frames",
+            "scope",
+            "limitation"
+          ],
+          "has_condition": false,
+          "read_only": true,
+          "placeholders": [],
+          "process_scope_valid": true,
+          "forceable": true
+        },
+        {
+          "id": "camera_callback_cadence",
+          "at": "steps[1].sql",
+          "top_level_index": 1,
+          "sha256": "bf030a33219e0d7f520359298581a7d8aab332e81e4d2cf4a03c60ae05a7c3f1",
+          "required_columns": [
+            "source_upid",
+            "source_process",
+            "source_surface",
+            "callback_count",
+            "callback_threads",
+            "observed_intervals",
+            "avg_interval_ns",
+            "p95_interval_ns",
+            "max_interval_ns",
+            "observed_callback_fps",
+            "configured_target_status",
+            "scope",
+            "limitation"
+          ],
+          "has_condition": false,
+          "read_only": true,
+          "placeholders": [],
+          "process_scope_valid": true,
+          "forceable": true
+        },
+        {
+          "id": "camera_display_cadence",
+          "at": "steps[2].sql",
+          "top_level_index": 2,
+          "sha256": "c65c54ef4262a17af7edf234abe4e5866d4d0faf8c6ac8490c705918d6d9c1ff",
+          "required_columns": [
+            "upid",
+            "process_name",
+            "presented_display_frames",
+            "observed_intervals",
+            "avg_present_interval_ns",
+            "p50_present_interval_ns",
+            "p95_present_interval_ns",
+            "max_present_interval_ns",
+            "scope",
+            "source",
+            "limitation"
+          ],
+          "has_condition": false,
+          "read_only": true,
+          "placeholders": [],
+          "process_scope_valid": true,
+          "forceable": true
+        },
+        {
+          "id": "camera_surface_cadence",
+          "at": "steps[3].sql",
+          "top_level_index": 3,
+          "sha256": "f7ba7caa7376dd90462613ce5ae264701b9e8befd2e9ae39408422eba0405b15",
+          "required_columns": [
+            "sf_upid",
+            "bindable_surface",
+            "observed_buffer_keys",
+            "presented_buffers",
+            "unavailable_bindings",
+            "observed_intervals",
+            "p95_present_interval_ns",
+            "max_present_interval_ns",
+            "arrival_binding_status",
+            "scope",
+            "limitation"
+          ],
+          "has_condition": false,
+          "read_only": true,
+          "placeholders": [],
+          "process_scope_valid": true,
+          "forceable": true
+        },
+        {
+          "id": "camera_buffer_delivery",
+          "at": "steps[4].sql",
+          "top_level_index": 4,
+          "sha256": "934eed81f7e8962817d0282d16138542bdedc0559a3b6e18e21c913d71b65caa",
+          "required_columns": [
+            "sf_upid",
+            "bindable_surface",
+            "buffer_number",
+            "latch_id",
+            "commit_id",
+            "display_token",
+            "display_id",
+            "latch_ts",
+            "display_present_ts",
+            "binding_status",
+            "arrival_binding_status",
+            "limitation"
+          ],
+          "has_condition": false,
+          "read_only": true,
+          "placeholders": [],
+          "process_scope_valid": true,
+          "forceable": true
+        },
+        {
+          "id": "camera_binder_execution",
+          "at": "steps[5].sql",
+          "top_level_index": 5,
+          "sha256": "8801ac09393f8e3483f32967aa6a67b6fa9aefdb238c329ff31ea3c0ab0fd9e1",
+          "required_columns": [
+            "client_upid",
+            "server_upid",
+            "client_process",
+            "server_process",
+            "transactions",
+            "avg_client_wall_ns",
+            "avg_server_wall_ns",
+            "server_state_observed_txns",
+            "avg_server_running_ns",
+            "avg_server_state_observed_ns",
+            "headroom_status",
+            "limitation"
+          ],
+          "has_condition": false,
+          "read_only": true,
+          "placeholders": [
+            "${start_ts}",
+            "${end_ts}",
+            "${max_rows|20}"
+          ],
+          "process_scope_valid": true,
+          "forceable": true
+        },
+        {
+          "id": "evidence_coverage",
+          "at": "steps[6].sql",
+          "top_level_index": 6,
           "sha256": "d3fff49c18b116de3fcc33a877cf9fbfe33736a8a295eea83bd3c7b85d483ccb",
           "required_columns": [
             "evidence_family",
@@ -3757,13 +4185,13 @@
             "${end_ts}",
             "${max_rows|20}"
           ],
-          "process_scope_valid": null,
+          "process_scope_valid": true,
           "forceable": true
         },
         {
           "id": "camera_process_candidates",
-          "at": "steps[1].sql",
-          "top_level_index": 1,
+          "at": "steps[7].sql",
+          "top_level_index": 7,
           "sha256": "67a1c443529059c5307745ab214841b944f36f7ee3a0db5a9b3c2a170a649813",
           "required_columns": [
             "identity_kind",
@@ -3783,13 +4211,13 @@
             "${end_ts}",
             "${max_rows|20}"
           ],
-          "process_scope_valid": null,
+          "process_scope_valid": true,
           "forceable": true
         },
         {
           "id": "camera_slice_candidates",
-          "at": "steps[2].sql",
-          "top_level_index": 2,
+          "at": "steps[8].sql",
+          "top_level_index": 8,
           "sha256": "0c076c98119dc6d5d62c9355ea2b8dab8bd63001cb24cfe92091fa48c7655233",
           "required_columns": [
             "ts",
@@ -3809,13 +4237,13 @@
             "${end_ts}",
             "${max_rows|20}"
           ],
-          "process_scope_valid": null,
+          "process_scope_valid": true,
           "forceable": true
         },
         {
           "id": "camera_binder_summary",
-          "at": "steps[3].sql",
-          "top_level_index": 3,
+          "at": "steps[9].sql",
+          "top_level_index": 9,
           "sha256": "dabf48ae00c02172be7ff63d8c049eecc2efc2c646b81907568c69ae6daa33c3",
           "required_columns": [
             "ts",
@@ -3839,13 +4267,13 @@
             "${end_ts}",
             "${max_rows|20}"
           ],
-          "process_scope_valid": null,
+          "process_scope_valid": true,
           "forceable": true
         },
         {
           "id": "camera_dmabuf_summary",
-          "at": "steps[4].sql",
-          "top_level_index": 4,
+          "at": "steps[10].sql",
+          "top_level_index": 10,
           "sha256": "50306a722aadf023f5f7317112f29b859e61731e6540097b2e4f5129476a2ebf",
           "required_columns": [
             "process_name",
@@ -3867,13 +4295,13 @@
             "${end_ts}",
             "${max_rows|20}"
           ],
-          "process_scope_valid": null,
+          "process_scope_valid": true,
           "forceable": true
         },
         {
           "id": "pixel_camera_stage_summary",
-          "at": "steps[5].sql",
-          "top_level_index": 5,
+          "at": "steps[11].sql",
+          "top_level_index": 11,
           "sha256": "4ebb0a67ecee881049665ca5342d3c6279d51c1496a17d14c84fac86e7d82e29",
           "required_columns": [
             "cam_id",
@@ -3892,14 +4320,14 @@
             "${end_ts}",
             "${max_rows|20}"
           ],
-          "process_scope_valid": null,
+          "process_scope_valid": true,
           "forceable": true
         }
       ]
     },
     "choreographer_module": {
       "source_file": "backend/skills/modules/framework/choreographer_module.skill.yaml",
-      "source_sha256": "50ab26350db4695faed48050143b69a472c511af5a36fcc610e6e6b192860e66",
+      "source_sha256": "8311748b218989a899350adda0f5f535baf90c25d78f68faff7ac6657d241226",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [],
@@ -4159,7 +4587,7 @@
     },
     "click_response_analysis": {
       "source_file": "backend/skills/composite/click_response_analysis.skill.yaml",
-      "source_sha256": "03b5d4aa8b1a9a35544b024cba0e9f19905aed03fa034951999ef8dd10a8d371",
+      "source_sha256": "96cdbe5a4f10221d92c7760411a1985dcbb03f48d8f5250f002bb12d2aecf818",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [
@@ -4438,7 +4866,7 @@
     },
     "click_response_detail": {
       "source_file": "backend/skills/composite/click_response_detail.skill.yaml",
-      "source_sha256": "9e44f27b6343d60763ebf83af07b3dd5c2d9c22a357c8f8527c54a3f67b5e497",
+      "source_sha256": "adfdbf3a5aa0331ce9b3f554c31808a1998d10e09d2ad8c9c50bf55086b473c6",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [
@@ -4451,6 +4879,7 @@
         "system_cpu_context",
         "system_task_summary",
         "system_task_handoffs",
+        "system_runnable_cpu_occupancy",
         "init_cpu_topology",
         "event_info",
         "input_dispatch_breakdown",
@@ -4487,8 +4916,8 @@
         },
         {
           "id": "event_info",
-          "at": "steps[5].sql",
-          "top_level_index": 5,
+          "at": "steps[6].sql",
+          "top_level_index": 6,
           "sha256": "c0bffa57576a2ae92a63ef27e9ebbb002b071a090dc66edca2f9a86d6e842670",
           "required_columns": [
             "event_type",
@@ -4523,8 +4952,8 @@
         },
         {
           "id": "input_dispatch_breakdown",
-          "at": "steps[6].sql",
-          "top_level_index": 6,
+          "at": "steps[7].sql",
+          "top_level_index": 7,
           "sha256": "342942b8096b5201690d5d92f5a71aef259faa2e12148c05a302895417a66ba7",
           "required_columns": [
             "stage",
@@ -4543,8 +4972,8 @@
         },
         {
           "id": "input_app_receive",
-          "at": "steps[7].sql",
-          "top_level_index": 7,
+          "at": "steps[8].sql",
+          "top_level_index": 8,
           "sha256": "c43f1cdbf1d3670327305135ea20ea69a8e7680576c1d27d1f4d4bc5ea20b0f3",
           "required_columns": [
             "stage",
@@ -4566,8 +4995,8 @@
         },
         {
           "id": "input_pipeline_lifecycle",
-          "at": "steps[8].sql",
-          "top_level_index": 8,
+          "at": "steps[9].sql",
+          "top_level_index": 9,
           "sha256": "369f194396556889c2b3d7c973d40a8df9781cdc75be34af8ef18f48da2dffde",
           "required_columns": [
             "input_id",
@@ -4598,8 +5027,8 @@
         },
         {
           "id": "cpu_core_analysis",
-          "at": "steps[9].sql",
-          "top_level_index": 9,
+          "at": "steps[10].sql",
+          "top_level_index": 10,
           "sha256": "c87ad6f118493d06b3ba6bdeff5cfe7599e368796d810d3f398f84f044a15efb",
           "required_columns": [
             "upid",
@@ -4635,8 +5064,8 @@
         },
         {
           "id": "quadrant_analysis",
-          "at": "steps[10].sql",
-          "top_level_index": 10,
+          "at": "steps[11].sql",
+          "top_level_index": 11,
           "sha256": "4a1e23b7a7ea1e21628d5be17c803caeecabc5e598563228949fecc6ce5fbc1f",
           "required_columns": [
             "upid",
@@ -4867,7 +5296,7 @@
     },
     "consumer_jank_detection": {
       "source_file": "backend/skills/atomic/consumer_jank_detection.skill.yaml",
-      "source_sha256": "1cabbcaffac2059d6095ba3df586dcd0990a0a9879057a8e8d44f7c3bf3756fc",
+      "source_sha256": "ac3d4d860b931680d35242d13c0c406d5c5f51d5a908725f4f80130a9f622bfa",
       "type": "atomic",
       "execution": "steps",
       "declared_modules": [
@@ -4887,17 +5316,14 @@
           "id": "vsync_config",
           "at": "steps[0].sql",
           "top_level_index": 0,
-          "sha256": "2431c412b476a5318c7ec508cae22e8a0cd8558b43f50cd4378c79aebca4f695",
+          "sha256": "5f8f47fae493fc5fa572239b23b27795a274ea28fe768286dd6807de4014aec0",
           "required_columns": [
             "vsync_period_ns",
             "refresh_rate_hz"
           ],
           "has_condition": false,
           "read_only": true,
-          "placeholders": [
-            "${start_ts}",
-            "${end_ts}"
-          ],
+          "placeholders": [],
           "process_scope_valid": null,
           "forceable": true
         },
@@ -4905,7 +5331,7 @@
           "id": "presentation_cadence_audit",
           "at": "steps[1].sql",
           "top_level_index": 1,
-          "sha256": "cb50b6ccf30bea95bdd1947f67ac62170e2dbeef8b41b09e5133976464136550",
+          "sha256": "f95f8a278910c772228cd619f6fe3fcdf1d66080b856904072a5c13cad6ce46f",
           "required_columns": [
             "layer_name",
             "burst_id",
@@ -4928,10 +5354,10 @@
           "has_condition": false,
           "read_only": true,
           "placeholders": [
-            "${start_ts}",
-            "${end_ts}",
             "${package}",
-            "${layer_name}"
+            "${layer_name}",
+            "${start_ts}",
+            "${end_ts}"
           ],
           "process_scope_valid": null,
           "forceable": true
@@ -4940,7 +5366,7 @@
           "id": "consumer_jank_frames",
           "at": "steps[2].sql",
           "top_level_index": 2,
-          "sha256": "c8b174d3ef075528b507c1a43e2fee7265831a27abaa6e273d3ddcf0fedb9532",
+          "sha256": "17e32bbf71c268557894650e755c4966292f00843977a3162bd783d9674eb069",
           "required_columns": [
             "frame_id",
             "layer_name",
@@ -4960,10 +5386,10 @@
           "has_condition": false,
           "read_only": true,
           "placeholders": [
-            "${start_ts}",
-            "${end_ts}",
             "${package}",
-            "${layer_name}"
+            "${layer_name}",
+            "${start_ts}",
+            "${end_ts}"
           ],
           "process_scope_valid": null,
           "forceable": true
@@ -4972,7 +5398,7 @@
           "id": "consumer_jank_summary",
           "at": "steps[3].sql",
           "top_level_index": 3,
-          "sha256": "b06bd8bfa5baa49433da698b454996591f3c00062e6685a32126c9638cf03b6a",
+          "sha256": "288d7a9af61a7da26fb2122aaea8d0b2823c4990415f2aa1263d412b5e796355",
           "required_columns": [
             "total_frames",
             "consumer_jank_frames",
@@ -4989,10 +5415,10 @@
           "has_condition": false,
           "read_only": true,
           "placeholders": [
-            "${start_ts}",
-            "${end_ts}",
             "${package}",
-            "${layer_name}"
+            "${layer_name}",
+            "${start_ts}",
+            "${end_ts}"
           ],
           "process_scope_valid": null,
           "forceable": true
@@ -5001,7 +5427,7 @@
           "id": "jank_severity_distribution",
           "at": "steps[4].sql",
           "top_level_index": 4,
-          "sha256": "bc1c349c857c7beb56e1a1462ef80f12b3fb081acf96737ec639e212237e0628",
+          "sha256": "f6a217e3499abc1b6d870f9f7eae1c0c292575216bbf8665e7ed92f6fecf668b",
           "required_columns": [
             "severity",
             "count",
@@ -5010,10 +5436,10 @@
           "has_condition": false,
           "read_only": true,
           "placeholders": [
-            "${start_ts}",
-            "${end_ts}",
             "${package}",
-            "${layer_name}"
+            "${layer_name}",
+            "${start_ts}",
+            "${end_ts}"
           ],
           "process_scope_valid": null,
           "forceable": true
@@ -5022,7 +5448,7 @@
     },
     "cpu_analysis": {
       "source_file": "backend/skills/composite/cpu_analysis.skill.yaml",
-      "source_sha256": "d9d9bcda96cb9471278f153d74bd7bf5116d197b1f29e700e4ac9681d930e619",
+      "source_sha256": "a92fcecfaa391bf3e79d99fde999b7dcf21a49dfcd0fb35c65bbcd41af2d04b9",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [
@@ -5724,7 +6150,7 @@
     },
     "cpu_frequency_limit_attribution": {
       "source_file": "backend/skills/composite/cpu_frequency_limit_attribution.skill.yaml",
-      "source_sha256": "758e7664b2091d3e128ef1d06d88c4a311526ec85bac8f6db15d7dc1510901e3",
+      "source_sha256": "3a02b4ff9a5f35d376b33c2f64a5945563e89ad8cafb7cb6c62a22cc96d477fc",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [
@@ -6395,7 +6821,7 @@
     },
     "cpu_module": {
       "source_file": "backend/skills/modules/hardware/cpu_module.skill.yaml",
-      "source_sha256": "4a9d6de50b0314b731792232ca2a3ac602c68e7c870a4e4a3d95f97d9f84a688",
+      "source_sha256": "71a1d8cdf84e0180782c8c25b1f85eb615aea52e66ee0a8ed675fb1a0634b309",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [
@@ -7683,7 +8109,7 @@
     },
     "filesystem_module": {
       "source_file": "backend/skills/modules/kernel/filesystem_module.skill.yaml",
-      "source_sha256": "18dec147f2bfaecf6ae89f2942cc87828fb95e48502a1ff7633dd43fe54fa3d3",
+      "source_sha256": "435ec320f775e53fe918bea24a31a4c5584c3de7cb0e64c367fca92695457fa4",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [],
@@ -7821,7 +8247,7 @@
     },
     "flutter_scrolling_analysis": {
       "source_file": "backend/skills/composite/flutter_scrolling_analysis.skill.yaml",
-      "source_sha256": "1f345fc088535bbce0d3edac849ed979ebf199178b142f2f24cc08d716a5a5f0",
+      "source_sha256": "bc1a9d090640264149bc238944236a8eb8f3553859be2e91b54923b49f92a6b4",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [
@@ -7842,7 +8268,7 @@
           "id": "flutter_frame_overview",
           "at": "steps[0].sql",
           "top_level_index": 0,
-          "sha256": "8b4ec07ab4e461be0594c6abb4fe77b3c34c27ac990d5b82711f1dcdcf2339a1",
+          "sha256": "6258d6d6d242360253323e1bf5950cdf68ab9dfbed4db982c33599dfbd8636b3",
           "required_columns": [
             "total_frames",
             "avg_frame_ms",
@@ -7860,9 +8286,9 @@
           "has_condition": false,
           "read_only": true,
           "placeholders": [
+            "${vsync_period_ns}",
             "${start_ts}",
-            "${end_ts}",
-            "${vsync_period_ns}"
+            "${end_ts}"
           ],
           "process_scope_valid": null,
           "forceable": true
@@ -7894,7 +8320,7 @@
           "id": "flutter_consumer_jank",
           "at": "steps[2].sql",
           "top_level_index": 2,
-          "sha256": "a445d1e6fff5b699790ed22eddbd0729c5eebfa48afde01ecc7de2d7a0197a7f",
+          "sha256": "b9586bcff8f47c4aeb52bb13b3ad2d8414df9b941fea91c202fd85457e73c5e0",
           "required_columns": [
             "jank_type",
             "count",
@@ -8120,7 +8546,7 @@
     },
     "frame_production_gap": {
       "source_file": "backend/skills/atomic/frame_production_gap.skill.yaml",
-      "source_sha256": "221c153dbac8c5a1a4efd28a5c917e2ab50b05b1f9d7f87eab25292fd01ddff0",
+      "source_sha256": "103da5d1b61303209c3b80ca8d1dc120063e65d708967f4bf3ca1fd62cef18b6",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [],
@@ -8134,7 +8560,7 @@
           "id": "gap_summary",
           "at": "steps[0].sql",
           "top_level_index": 0,
-          "sha256": "044dc7bbd1a7ce94b2904caef3e749a7d113d11f79eaf8d53ddea26fc8392fb1",
+          "sha256": "107ff8ebe3aa7c60d787a7dd37b1d1b8fad414ac7eaca17f0ac94f2c491613a9",
           "required_columns": [
             "total_frames",
             "total_gaps",
@@ -8159,7 +8585,7 @@
           "id": "gap_list",
           "at": "steps[1].sql",
           "top_level_index": 1,
-          "sha256": "c3649d18880875042b0170f7d91b9369ba0fdd164637311240672854d4ef205e",
+          "sha256": "250c426764d5198ba03b03c64e359063971a823ccddaf7a507e834ad8437cb15",
           "required_columns": [
             "gap_start",
             "gap_ns",
@@ -9299,7 +9725,7 @@
     },
     "gpu_metrics": {
       "source_file": "backend/skills/atomic/gpu_metrics.skill.yaml",
-      "source_sha256": "80fe51882560c325dcd072ed62a0c07db6b43a2fdf215b072b366077ec1fbf51",
+      "source_sha256": "71bd759c1a90cfe6fde88b3906c27dc1ebc64dea33be751e5e07ae346935ccf1",
       "type": "atomic",
       "execution": "steps",
       "declared_modules": [
@@ -9384,7 +9810,7 @@
           "id": "gpu_fence_waits",
           "at": "steps[3].sql",
           "top_level_index": 3,
-          "sha256": "2989a8832533a7a6fb2fb06fcf2cf195346735050b6d6d4f76f16b162be12388",
+          "sha256": "0ee8e0c10dad9be71e3a970eb3cde5fa93e97d22fc006ee4a9f3357a627bc162",
           "required_columns": [
             "total_fence_waits",
             "total_wait_ms",
@@ -9425,7 +9851,7 @@
     },
     "gpu_module": {
       "source_file": "backend/skills/modules/hardware/gpu_module.skill.yaml",
-      "source_sha256": "579fe2d70ef30c53d7a5e32a06732ef2872ce8b45c31aea88cb079bf2a45c9e0",
+      "source_sha256": "b886833bb0a8ce73f11e481eb087092418db60082fdec57dda4d24dd6c000658",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [],
@@ -9826,7 +10252,7 @@
     },
     "input_module": {
       "source_file": "backend/skills/modules/framework/input_module.skill.yaml",
-      "source_sha256": "e514d3ba027d776732f4f451e54e709f259d7b79e371ab403971fb4925dfa977",
+      "source_sha256": "44cab906fb8f37dddce79e2c7407f2cef7d4c52307cb65f9890df0a5aaad681d",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [
@@ -10014,7 +10440,7 @@
     },
     "io_pressure": {
       "source_file": "backend/skills/composite/io_pressure.skill.yaml",
-      "source_sha256": "abd029a09336e7e2a849db7fba8b0e13357e976e20c5bd6fd7290e1997a29298",
+      "source_sha256": "43c67fe077b6a53000da236d4dfc90929b32b925511df0c99eb62ea61a241c0e",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [
@@ -10205,7 +10631,7 @@
     },
     "irq_analysis": {
       "source_file": "backend/skills/composite/irq_analysis.skill.yaml",
-      "source_sha256": "fea29723032ba827d7c7b294e22ea8ff4633c9c6e8abb832895f9a9642a6e595",
+      "source_sha256": "c70a064eb46aa65eea1e0e328d49c99c3713553733e4f2f3d1731bce766da30b",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [
@@ -10419,7 +10845,7 @@
     },
     "jank_frame_detail": {
       "source_file": "backend/skills/composite/jank_frame_detail.skill.yaml",
-      "source_sha256": "a0211e3d982714457a51437e411533797d8d6b214b85d9f67ce0d80ba4ad4c61",
+      "source_sha256": "d6ebc3c422f3b26600c2d705b90bc6dcfc6723fb3f9e259a094e207326d3915f",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [
@@ -10834,7 +11260,7 @@
     },
     "launcher_module": {
       "source_file": "backend/skills/modules/app/launcher_module.skill.yaml",
-      "source_sha256": "4c0d82a72e79c8ac5f42f5c57ff618e5bc0211d2d8f4c88c79642fbddd4ac263",
+      "source_sha256": "a90057ce86d59a8bc077f03215ec72166ba59b83b7bdc56297cdec0a28e38622",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [],
@@ -11029,14 +11455,15 @@
     },
     "linux_perf_counter_hotspots": {
       "source_file": "backend/skills/atomic/linux_perf_counter_hotspots.skill.yaml",
-      "source_sha256": "af7bb5a650cb5630f9a7660853cbc71766190fc42683c59a3cbdd8625d24f3aa",
+      "source_sha256": "c86639e8f7f1629839d6b73bc1369754c96e74ca1f44c2557f44df90717faf82",
       "type": "atomic",
       "execution": "steps",
       "declared_modules": [
         "linux.perf.counters"
       ],
       "top_level_steps": [
-        "perf_counter_hotspots"
+        "perf_counter_hotspots",
+        "perf_counter_ratios"
       ],
       "unexecuted_sql": false,
       "units": [
@@ -11044,24 +11471,55 @@
           "id": "perf_counter_hotspots",
           "at": "steps[0].sql",
           "top_level_index": 0,
-          "sha256": "146c14aa553bbbb0ff3189f440021fdb45cd7b08af88036a2f6195418152f5d4",
+          "sha256": "c14ef81dfb89e34098f689f7404f6ba02b61741b4996b228bcfd13874108764f",
           "required_columns": [
             "counter_name",
             "process_name",
             "thread_name",
             "sample_count",
-            "total_counter_value",
-            "avg_counter_value"
+            "total_counter_delta",
+            "avg_counter_delta"
           ],
           "has_condition": false,
           "read_only": true,
           "placeholders": [
+            "${__process_scope.upid}",
+            "${upid}",
             "${package|}",
             "${process_name|}",
-            "${start_ts}",
-            "${end_ts}"
+            "${start_ts}"
           ],
-          "process_scope_valid": null,
+          "process_scope_valid": true,
+          "forceable": true
+        },
+        {
+          "id": "perf_counter_ratios",
+          "at": "steps[1].sql",
+          "top_level_index": 1,
+          "sha256": "c0d0468903c7fcdc720b1244e6cbdb5aa960107f96e1d312f44e47c8e77b1e12",
+          "required_columns": [
+            "process_name",
+            "upid",
+            "samples",
+            "cycles_share_pct",
+            "cycles_m",
+            "instructions_m",
+            "ipc",
+            "cache_references_m",
+            "cache_misses_m",
+            "cache_miss_pct",
+            "mpki"
+          ],
+          "has_condition": false,
+          "read_only": true,
+          "placeholders": [
+            "${__process_scope.upid}",
+            "${upid}",
+            "${package|}",
+            "${process_name|}",
+            "${start_ts}"
+          ],
+          "process_scope_valid": true,
           "forceable": true
         }
       ]
@@ -11961,7 +12419,7 @@
     },
     "lock_contention_module": {
       "source_file": "backend/skills/modules/kernel/lock_contention_module.skill.yaml",
-      "source_sha256": "106819ab92ac89738c756cd296dd1da8aac142910477fdb313a8dc616a50bd08",
+      "source_sha256": "d07a8840cdaf1f8b7ef019cfc13abd3529dc7873f677593f06d5892a1ddf859a",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [],
@@ -12228,7 +12686,7 @@
     },
     "main_thread_frame_work": {
       "source_file": "backend/skills/composite/main_thread_frame_work.skill.yaml",
-      "source_sha256": "335e554b31f16b090c6d224e21718bd9e2c194ef268a06f9efdf4a36c9ec79d0",
+      "source_sha256": "afd9012024e1d46194fffd127e3507c4594bc3eb0990c1d19ced0b57f795a490",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [],
@@ -12237,6 +12695,7 @@
         "system_cpu_context",
         "system_task_summary",
         "system_task_handoffs",
+        "system_runnable_cpu_occupancy",
         "main_thread_work_summary",
         "main_thread_work_tasks",
         "main_thread_work_sources",
@@ -12264,8 +12723,8 @@
         },
         {
           "id": "main_thread_work_summary",
-          "at": "steps[4].sql",
-          "top_level_index": 4,
+          "at": "steps[5].sql",
+          "top_level_index": 5,
           "sha256": "e7548386d8f9d9264a14c5b79a78a6c814ac2686234ac75e63a7a141540b0c8a",
           "required_columns": [
             "phase",
@@ -12304,8 +12763,8 @@
         },
         {
           "id": "main_thread_work_tasks",
-          "at": "steps[5].sql",
-          "top_level_index": 5,
+          "at": "steps[6].sql",
+          "top_level_index": 6,
           "sha256": "4d53219e7e6df71e3022ae425a56d2db9ae5f9d3102439e728f5631c3e4b0c57",
           "required_columns": [
             "task_name",
@@ -12366,8 +12825,8 @@
         },
         {
           "id": "main_thread_work_sources",
-          "at": "steps[6].sql",
-          "top_level_index": 6,
+          "at": "steps[7].sql",
+          "top_level_index": 7,
           "sha256": "817c099ee73b8434d9f26614266ebfe188e1cc049016a35a9c8fb83f064f90e8",
           "required_columns": [
             "source_kind",
@@ -12403,8 +12862,8 @@
         },
         {
           "id": "main_thread_work_cadence",
-          "at": "steps[7].sql",
-          "top_level_index": 7,
+          "at": "steps[8].sql",
+          "top_level_index": 8,
           "sha256": "f0aeb222c5e50dcaa38a645d034f43f5fc976728d9a8e60e3eb7a9261ff6ae71",
           "required_columns": [
             "observed_start_interval_ms",
@@ -12704,7 +13163,7 @@
     },
     "memory_analysis": {
       "source_file": "backend/skills/composite/memory_analysis.skill.yaml",
-      "source_sha256": "1fb350c1d3eb4af09e605373da275721d9521ff7f20b34a245513f545b5b6dd1",
+      "source_sha256": "84ac77ef776250708d0bca27901eb5ceace572351055c4b6bf86dcd84986a1d0",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [],
@@ -12956,7 +13415,7 @@
     },
     "memory_module": {
       "source_file": "backend/skills/modules/hardware/memory_module.skill.yaml",
-      "source_sha256": "b987a26840357de829425e1b7deba3e412dee91d2541ade4ad72e4866c5c38ff",
+      "source_sha256": "f00717aba46f44cda52a71b3aac619d9a3dabf1eea6b54e5757a38a480c000bc",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [],
@@ -13321,7 +13780,7 @@
     },
     "navigation_analysis": {
       "source_file": "backend/skills/composite/navigation_analysis.skill.yaml",
-      "source_sha256": "c8bbe81d2a904151402e873ca39bfb964e77a0287f268961fbb540b88648da48",
+      "source_sha256": "5fe3a593785fdcd214084bbc644f0d6572cb21d9c8347976dd48bff48b31080e",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [
@@ -13609,7 +14068,7 @@
     },
     "network_analysis": {
       "source_file": "backend/skills/composite/network_analysis.skill.yaml",
-      "source_sha256": "b0d6f1c51fe5e8687db9cc5ec9b1df231029151ee389c92bfb42f096e1ac13e0",
+      "source_sha256": "390c291f6c2a0149d466965148a169836930c1d3393129ea790511f28db54319",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [
@@ -14059,7 +14518,7 @@
     },
     "pipeline_android_pip_freeform": {
       "source_file": "backend/skills/pipelines/android_pip_freeform.skill.yaml",
-      "source_sha256": "b33f9deea780ee4e15799d96eb4b84b88cec3e3394e25ce1cff31825a767b12a",
+      "source_sha256": "b3c1b0406609c691a5128de11b0bddbfd813087d8ef0f7b7b998ebbd73e75986",
       "type": "pipeline_definition",
       "execution": "none",
       "declared_modules": [],
@@ -14069,7 +14528,7 @@
     },
     "pipeline_android_view_mixed": {
       "source_file": "backend/skills/pipelines/android_view_mixed.skill.yaml",
-      "source_sha256": "12d5b834172b3c5517f36d3b378d7f9cffebbbfcc60c90c1b027fcf7dd8836c0",
+      "source_sha256": "bd11813a53f0ab65521f6e3b2bc94bf02a8b1543a0f741c533908c529bccea0b",
       "type": "pipeline_definition",
       "execution": "none",
       "declared_modules": [],
@@ -14079,7 +14538,7 @@
     },
     "pipeline_android_view_multi_window": {
       "source_file": "backend/skills/pipelines/android_view_multi_window.skill.yaml",
-      "source_sha256": "ffbbe1125236b1c0dc17d4f0b0c2221c8aa5ade3a3aeab26dd7056142f39f04f",
+      "source_sha256": "e139ed304f7fd9576a86ab07e4b96e709ca6ea905be5d58bcdf34d82a20e90e9",
       "type": "pipeline_definition",
       "execution": "none",
       "declared_modules": [],
@@ -14089,7 +14548,7 @@
     },
     "pipeline_android_view_software": {
       "source_file": "backend/skills/pipelines/android_view_software.skill.yaml",
-      "source_sha256": "5de7469c18f360c86b277d6c21f8979afdb2885745cb8dad15682a2469eb44bd",
+      "source_sha256": "c3c39c3bb0a993ea9e8b72fb8c697c2a97ff17a2cd5668994f4ca7af690d12a1",
       "type": "pipeline_definition",
       "execution": "none",
       "declared_modules": [],
@@ -14099,7 +14558,7 @@
     },
     "pipeline_android_view_standard_blast": {
       "source_file": "backend/skills/pipelines/android_view_standard_blast.skill.yaml",
-      "source_sha256": "78d0c2c42588b16a4a9fd020bd57a3ab3dd13c448ab9e726b3878ae30427e6b0",
+      "source_sha256": "9ece4eb7f323d02ab09a9343925e5ee8490a0e7b63be91c1b958f1bc9469bb21",
       "type": "pipeline_definition",
       "execution": "none",
       "declared_modules": [],
@@ -14109,7 +14568,7 @@
     },
     "pipeline_android_view_standard_legacy": {
       "source_file": "backend/skills/pipelines/android_view_standard_legacy.skill.yaml",
-      "source_sha256": "a1541a7ac62141bec397dc6d281b792fa3119ed2e8fc21f48ceb33d0264494b0",
+      "source_sha256": "5fcdb505d0195faace5ed8bceafc905ab5470b9a6331073e610921350668979a",
       "type": "pipeline_definition",
       "execution": "none",
       "declared_modules": [],
@@ -14119,7 +14578,17 @@
     },
     "pipeline_angle_gles_vulkan": {
       "source_file": "backend/skills/pipelines/angle_gles_vulkan.skill.yaml",
-      "source_sha256": "6534fbaf27524e1bb36aaa99335afadba617e5be071cd201e34b740930b94b02",
+      "source_sha256": "a1127f4e905b4539ae79e36b96dcabe11f332e3be0713b0267ba2eb8fb94dbb6",
+      "type": "pipeline_definition",
+      "execution": "none",
+      "declared_modules": [],
+      "top_level_steps": [],
+      "unexecuted_sql": false,
+      "units": []
+    },
+    "pipeline_aosp_standard": {
+      "source_file": "backend/skills/pipelines/aosp_standard.skill.yaml",
+      "source_sha256": "8ef4f43a6a98deea421e0b24b16be99678ef37ac2c9f391d05daf830b9fbed56",
       "type": "pipeline_definition",
       "execution": "none",
       "declared_modules": [],
@@ -14129,7 +14598,7 @@
     },
     "pipeline_camera_pipeline": {
       "source_file": "backend/skills/pipelines/camera_pipeline.skill.yaml",
-      "source_sha256": "71e8231904220fd671deda7e3eee30333fcfc609394f91dc11f4e400127739af",
+      "source_sha256": "dfd03d55255b61023ee1c0b4d7c285b6d532ca774e6c5dd05674bbece33510d4",
       "type": "pipeline_definition",
       "execution": "none",
       "declared_modules": [],
@@ -14139,7 +14608,7 @@
     },
     "pipeline_chrome_browser_viz": {
       "source_file": "backend/skills/pipelines/chrome_browser_viz.skill.yaml",
-      "source_sha256": "466d0a5cad5e8f40b35606a938cb63f3e17c75995c13f5df9629200c8d56b37b",
+      "source_sha256": "abe03605f50ff19e64dd57509e1f6154102979fc2dd863465c2a6338b58912d8",
       "type": "pipeline_definition",
       "execution": "none",
       "declared_modules": [],
@@ -14149,7 +14618,17 @@
     },
     "pipeline_compose_standard": {
       "source_file": "backend/skills/pipelines/compose_standard.skill.yaml",
-      "source_sha256": "331b58f702c25ea53aaae2c93c2f8842525d243ac6dd98d7d0fc8826f7173719",
+      "source_sha256": "180dc9350e5d5388811a4929d7be035ed98364c2a7db912d67c9eb0969750b8c",
+      "type": "pipeline_definition",
+      "execution": "none",
+      "declared_modules": [],
+      "top_level_steps": [],
+      "unexecuted_sql": false,
+      "units": []
+    },
+    "pipeline_flutter_surfaceview": {
+      "source_file": "backend/skills/pipelines/flutter_surfaceview.skill.yaml",
+      "source_sha256": "99b1980f20e4b3781d8ec326ead8b82d72fc8e2dfa4ed145c51dad00632763ac",
       "type": "pipeline_definition",
       "execution": "none",
       "declared_modules": [],
@@ -14159,7 +14638,7 @@
     },
     "pipeline_flutter_surfaceview_impeller": {
       "source_file": "backend/skills/pipelines/flutter_surfaceview_impeller.skill.yaml",
-      "source_sha256": "fa252f18052f9439a0b1e0b21b8659fc471c9831a4bd1937fe5270d119309c21",
+      "source_sha256": "55204a57d161b214cead6fe6390e2a79e1b2b671528fa98393e250b3255fb284",
       "type": "pipeline_definition",
       "execution": "none",
       "declared_modules": [],
@@ -14169,7 +14648,7 @@
     },
     "pipeline_flutter_surfaceview_skia": {
       "source_file": "backend/skills/pipelines/flutter_surfaceview_skia.skill.yaml",
-      "source_sha256": "6f73af0a28cf141538bb6f1dbafa4e5873b8ab4b43f8905ef0e55ec0b17c3429",
+      "source_sha256": "0ab6ee64f311eba980f1aee0603a2bab1d74634238cdba6d579edf7faa013b17",
       "type": "pipeline_definition",
       "execution": "none",
       "declared_modules": [],
@@ -14179,7 +14658,7 @@
     },
     "pipeline_flutter_textureview": {
       "source_file": "backend/skills/pipelines/flutter_textureview.skill.yaml",
-      "source_sha256": "8a914c731bf04e09db6201eeadde573f3db0c3b10197149ae7fddb7e0935985c",
+      "source_sha256": "bc38cb24f2db27ae7221d731985452d31abd9299fa59e5d964c4992692326110",
       "type": "pipeline_definition",
       "execution": "none",
       "declared_modules": [],
@@ -14189,7 +14668,7 @@
     },
     "pipeline_game_engine": {
       "source_file": "backend/skills/pipelines/game_engine.skill.yaml",
-      "source_sha256": "f757768862f521ac5c841eea741273b89f3bf3b80090a1bf2f18b605d629e7bd",
+      "source_sha256": "b2333b076f73e8443765798cbee48d8624194b502a12a2645ac29a281b66c1be",
       "type": "pipeline_definition",
       "execution": "none",
       "declared_modules": [],
@@ -14199,7 +14678,7 @@
     },
     "pipeline_hardware_buffer_renderer": {
       "source_file": "backend/skills/pipelines/hardware_buffer_renderer.skill.yaml",
-      "source_sha256": "f5c8504e0f47225e7f38c91e84aab2c8bbba582347aea5ea42e5a0b0d9957d0a",
+      "source_sha256": "c94cd030c7e5b3bc299d2b10213aa3d8bb6a5b8026df7c3cae27ce4dc3b0c6da",
       "type": "pipeline_definition",
       "execution": "none",
       "declared_modules": [],
@@ -14209,7 +14688,7 @@
     },
     "pipeline_imagereader_pipeline": {
       "source_file": "backend/skills/pipelines/imagereader_pipeline.skill.yaml",
-      "source_sha256": "5b2ccd004a9c5954b77897842a72d4e07412657f67fe7305fd90b0634a2ece8a",
+      "source_sha256": "6bc68439d354010e095a6d527e67a130decb96f051cffaf8476e058c5cdce708",
       "type": "pipeline_definition",
       "execution": "none",
       "declared_modules": [],
@@ -14260,7 +14739,7 @@
     },
     "pipeline_opengl_es": {
       "source_file": "backend/skills/pipelines/opengl_es.skill.yaml",
-      "source_sha256": "7cb6f71330758b7f1f8984490877f18f7618b5f628145db2cf3a14e1649313b8",
+      "source_sha256": "8c625f6c22a5281f846096159e1058de91a0eb5c6141edd7e5364919893c7671",
       "type": "pipeline_definition",
       "execution": "none",
       "declared_modules": [],
@@ -14270,7 +14749,7 @@
     },
     "pipeline_rn_new_arch": {
       "source_file": "backend/skills/pipelines/rn_new_arch.skill.yaml",
-      "source_sha256": "b1c2302f08990ed6de113cc0c6df17c823e84e7743529c3018ea18d1663068b3",
+      "source_sha256": "b8e0fdf1bbb8e859161bfbf405074a9ac3c9be4a74c72688cf97c0b0d4ba3857",
       "type": "pipeline_definition",
       "execution": "none",
       "declared_modules": [],
@@ -14280,7 +14759,7 @@
     },
     "pipeline_rn_old_arch": {
       "source_file": "backend/skills/pipelines/rn_old_arch.skill.yaml",
-      "source_sha256": "8fe98e016f146e01ca6d726872aa432c1de7b609f7b2161b3cf14bf25223cbbd",
+      "source_sha256": "850bbc75c0890fb5d3a6e770a7ae968f2e2dcaa2c669113be0151d5725984fa6",
       "type": "pipeline_definition",
       "execution": "none",
       "declared_modules": [],
@@ -14290,7 +14769,7 @@
     },
     "pipeline_rn_skia": {
       "source_file": "backend/skills/pipelines/rn_skia.skill.yaml",
-      "source_sha256": "5dcdc8cfea4ac1814a3752847cc411f2a696ddb9595b6a6b7bbfc552c8258486",
+      "source_sha256": "7a3a441f55e72ad32ba0de3b729ce49c7b14febdc575653a5523e7c85c76d2a6",
       "type": "pipeline_definition",
       "execution": "none",
       "declared_modules": [],
@@ -14300,7 +14779,7 @@
     },
     "pipeline_software_compositing": {
       "source_file": "backend/skills/pipelines/software_compositing.skill.yaml",
-      "source_sha256": "b33f5c40a40d7c5e8b7331bd420c27d8ddd50beb248469018ecfd156b425d78f",
+      "source_sha256": "2cbc45f112ed90c342d6ddbe556f2c55f21240819a1ce09a776c6d669c9bb4bb",
       "type": "pipeline_definition",
       "execution": "none",
       "declared_modules": [],
@@ -14310,7 +14789,17 @@
     },
     "pipeline_surface_control_api": {
       "source_file": "backend/skills/pipelines/surface_control_api.skill.yaml",
-      "source_sha256": "1266b84034af985d1a068b0c07d116bdae9ac9a81965014efb1ddcb9632912cd",
+      "source_sha256": "d281b535731f419cb2c9e2c5c11d65ed1a3ff15aa078c283a8c325dfec7236af",
+      "type": "pipeline_definition",
+      "execution": "none",
+      "declared_modules": [],
+      "top_level_steps": [],
+      "unexecuted_sql": false,
+      "units": []
+    },
+    "pipeline_surfaceview": {
+      "source_file": "backend/skills/pipelines/surfaceview.skill.yaml",
+      "source_sha256": "7288ad8e6d68dffa275589ff13b4c9a0c229dcb1d745194365090f6466849a37",
       "type": "pipeline_definition",
       "execution": "none",
       "declared_modules": [],
@@ -14320,7 +14809,7 @@
     },
     "pipeline_surfaceview_blast": {
       "source_file": "backend/skills/pipelines/surfaceview_blast.skill.yaml",
-      "source_sha256": "a2f85c38f862e278be9e101753de3d6cf726e3091f543b20876d6f754a57c6a0",
+      "source_sha256": "f9fe4de787e9e7a05fe436ff30f33fad487a9e45901a061690f9b3fc31dab08c",
       "type": "pipeline_definition",
       "execution": "none",
       "declared_modules": [],
@@ -14330,7 +14819,7 @@
     },
     "pipeline_textureview_standard": {
       "source_file": "backend/skills/pipelines/textureview_standard.skill.yaml",
-      "source_sha256": "71fbf458f59347c366ca9c96df9bd910bb8297d8ce2b4797e958cbe7e0113c94",
+      "source_sha256": "33b52f28615ab27330e108932b7e6011894ffa48a5d761cb1b9f24829aa99fda",
       "type": "pipeline_definition",
       "execution": "none",
       "declared_modules": [],
@@ -14340,7 +14829,7 @@
     },
     "pipeline_variable_refresh_rate": {
       "source_file": "backend/skills/pipelines/variable_refresh_rate.skill.yaml",
-      "source_sha256": "edd77a4cea13be86568ffc8a2e5ef058b0b41ed2341850531c2c9cb8a23b2a23",
+      "source_sha256": "3753f0be7b552c19a1d97f078c11e4797217d15755fadb14fff7fcc93afde263",
       "type": "pipeline_definition",
       "execution": "none",
       "declared_modules": [],
@@ -14350,7 +14839,17 @@
     },
     "pipeline_video_overlay_hwc": {
       "source_file": "backend/skills/pipelines/video_overlay_hwc.skill.yaml",
-      "source_sha256": "39a1bcfe778caa41af3ba3a4846e06d6988f55761e0694cd93efde66f042eabd",
+      "source_sha256": "cdf52ce5a6ae64a4a70b56402994d7b4a5893f578840ce7049860b54d1f3d951",
+      "type": "pipeline_definition",
+      "execution": "none",
+      "declared_modules": [],
+      "top_level_steps": [],
+      "unexecuted_sql": false,
+      "units": []
+    },
+    "pipeline_video_playback": {
+      "source_file": "backend/skills/pipelines/video_playback.skill.yaml",
+      "source_sha256": "48c118e271b736ecc90c30c3bf8849e9705f24e7205cc78c94cf2aa6554ffa61",
       "type": "pipeline_definition",
       "execution": "none",
       "declared_modules": [],
@@ -14360,7 +14859,7 @@
     },
     "pipeline_vulkan_native": {
       "source_file": "backend/skills/pipelines/vulkan_native.skill.yaml",
-      "source_sha256": "f2ebbc1d3e8b4454f4ea200f00bca9f606746d70eb395cf18ebfba854d6c4d50",
+      "source_sha256": "bfb78f28b39fe0c32baf230c91848c934c1d8ceba237f400dba2ade254440c61",
       "type": "pipeline_definition",
       "execution": "none",
       "declared_modules": [],
@@ -14370,7 +14869,7 @@
     },
     "pipeline_webview_gl_functor": {
       "source_file": "backend/skills/pipelines/webview_gl_functor.skill.yaml",
-      "source_sha256": "f3cce36c857d9a7f0230a0fdc774d66920dcf35253596eef8419c18c59497206",
+      "source_sha256": "7191fa7f411863e906bfc4eb3c76abdbd3c95ffd834321cb2f793906d4c168e1",
       "type": "pipeline_definition",
       "execution": "none",
       "declared_modules": [],
@@ -14380,7 +14879,7 @@
     },
     "pipeline_webview_surface_control": {
       "source_file": "backend/skills/pipelines/webview_surface_control.skill.yaml",
-      "source_sha256": "d6310e6c9cf9ce4049d65ba6c4b213cb0a4c401ca99c1ad81b069a6686cc1ef8",
+      "source_sha256": "3d41717e549ad4fcdb706bffecae961263d8c6be369afc35d5c725bc64355c85",
       "type": "pipeline_definition",
       "execution": "none",
       "declared_modules": [],
@@ -14390,7 +14889,7 @@
     },
     "pipeline_webview_surfaceview_wrapper": {
       "source_file": "backend/skills/pipelines/webview_surfaceview_wrapper.skill.yaml",
-      "source_sha256": "15a526a010a329ca90a47f84637259669b5a7aa7aa2fa97415db686588282080",
+      "source_sha256": "43a64d174f8353f37a2afce86fd9933c58ad5c44853ae7a0d4e8be08f3a9b41a",
       "type": "pipeline_definition",
       "execution": "none",
       "declared_modules": [],
@@ -14400,7 +14899,7 @@
     },
     "pipeline_webview_textureview_custom": {
       "source_file": "backend/skills/pipelines/webview_textureview_custom.skill.yaml",
-      "source_sha256": "6c771335298179b05c20755f8c7716f9296836a061b73eab41a3d78467d5e36d",
+      "source_sha256": "7732f2a78f68b2aa4224c8b441c5661c5f59c9fa26087d16b5a979b1cc21eb63",
       "type": "pipeline_definition",
       "execution": "none",
       "declared_modules": [],
@@ -14443,7 +14942,7 @@
     },
     "power_module": {
       "source_file": "backend/skills/modules/hardware/power_module.skill.yaml",
-      "source_sha256": "b1684cac1874ae453391ccfe88614289405b052dad8ab7ec594255347bb37acb",
+      "source_sha256": "cd2beb4f76696242a572e25220b5f4bfb755d932498796fb7b3098dd5759ec18",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [],
@@ -14623,7 +15122,7 @@
     },
     "present_fence_timing": {
       "source_file": "backend/skills/atomic/present_fence_timing.skill.yaml",
-      "source_sha256": "9e5adfaae742b5ab37687acc966a57565c867df82c5a3c63c794d89bf486b258",
+      "source_sha256": "10b97eb7befeb22eb6bbecffde0247df0ad4d74d2b781bfcc26441f3367aa93e",
       "type": "atomic",
       "execution": "steps",
       "declared_modules": [
@@ -14638,7 +15137,7 @@
           "id": "present_fence_stats",
           "at": "steps[0].sql",
           "top_level_index": 0,
-          "sha256": "3fb78595c3d6c36e01a64b918d63c2ee7e6e8c0547f2c3eb8a40fa69c2284d22",
+          "sha256": "1a57d5da6d051ddf7649e1b38212b57e9828b3f51701ecbcf2f974b3d1a9fd67",
           "required_columns": [
             "total_fences",
             "avg_wait_ms",
@@ -15031,7 +15530,7 @@
     },
     "rendering_pipeline_detection": {
       "source_file": "backend/skills/atomic/rendering_pipeline_detection.skill.yaml",
-      "source_sha256": "87f939ac151574036322b3c254144ce82fb5750075efcb49168175f093ad5569",
+      "source_sha256": "182b5f8be57c3813733568e74008cb4d47a7ae7763bcb5dfbfe81c2bfbb79aa2",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [
@@ -15040,11 +15539,11 @@
       ],
       "top_level_steps": [
         "score_pipelines",
+        "layer_signals",
         "determine_pipeline",
         "subvariants",
         "trace_requirements",
         "active_rendering_processes",
-        "layer_signals",
         "extra_rhythm_signals",
         "bufferqueue_path_signals"
       ],
@@ -15054,7 +15553,7 @@
           "id": "score_pipelines",
           "at": "steps[0].sql",
           "top_level_index": 0,
-          "sha256": "d7a4b49cf8593c5f36c23491466b631f531ecaadaca0a00ecaf2dae3a71ab475",
+          "sha256": "1f2264c2ed973821d5b6fb10b55c6c3a7d9351f72a14494fe27e937cf5e23249",
           "required_columns": [],
           "has_condition": false,
           "read_only": true,
@@ -15065,38 +15564,30 @@
           "forceable": true
         },
         {
-          "id": "determine_pipeline",
+          "id": "layer_signals",
           "at": "steps[1].sql",
           "top_level_index": 1,
-          "sha256": "fec2f0a3773db4f348e32ef5e2c1ecd57ab119022a2b6dfb4c9024e287295f49",
+          "sha256": "44bb69640bea9fd45ff506b400f0b1f2606816724306f9f90e8eb49cf859aab0",
           "required_columns": [
-            "primary_pipeline_id",
-            "primary_rendering_type_id",
-            "primary_confidence",
-            "candidates_list",
-            "rendering_type_candidates_list",
-            "related_rendering_type_candidates_list",
-            "features_list",
-            "doc_path"
-          ],
-          "has_condition": false,
-          "read_only": true,
-          "placeholders": [
-            "${pipeline_scores}"
-          ],
-          "process_scope_valid": null,
-          "forceable": true
-        },
-        {
-          "id": "subvariants",
-          "at": "steps[2].sql",
-          "top_level_index": 2,
-          "sha256": "f4ce1292253408c3083a78e07349e15ca8cdfd9acffaf734c14312f0aced666d",
-          "required_columns": [
-            "buffer_mode",
-            "flutter_engine",
-            "webview_mode",
-            "game_engine"
+            "observed_path",
+            "target_process",
+            "output_share",
+            "hwui_draw_frames",
+            "host_submissions",
+            "surfaceview_submissions",
+            "texture_submissions",
+            "sf_host_frames",
+            "sf_surfaceview_frames",
+            "sf_surface_latches",
+            "camera_latches",
+            "video_latches",
+            "webview_draw_frames",
+            "app_layer_count",
+            "app_layer_names",
+            "has_surfaceview_layer",
+            "has_video_layer",
+            "has_camera_layer",
+            "has_flutter_layer"
           ],
           "has_condition": false,
           "read_only": true,
@@ -15107,10 +15598,65 @@
           "forceable": true
         },
         {
-          "id": "trace_requirements",
+          "id": "determine_pipeline",
+          "at": "steps[2].sql",
+          "top_level_index": 2,
+          "sha256": "35b5ec37b896cf965a5c46f214413ba22977397c5c3962ed24f88043ece96367",
+          "required_columns": [
+            "primary_pipeline_id",
+            "primary_rendering_type_id",
+            "primary_confidence",
+            "primary_basis",
+            "target_process",
+            "hwui_draw_frames",
+            "host_submissions",
+            "surfaceview_submissions",
+            "texture_submissions",
+            "sf_host_frames",
+            "sf_surfaceview_frames",
+            "sf_surface_latches",
+            "camera_latches",
+            "video_latches",
+            "webview_draw_frames",
+            "candidates_list",
+            "rendering_type_candidates_list",
+            "related_rendering_type_candidates_list",
+            "features_list",
+            "doc_path"
+          ],
+          "has_condition": false,
+          "read_only": true,
+          "placeholders": [
+            "${pipeline_scores}",
+            "${layer_signals}"
+          ],
+          "process_scope_valid": null,
+          "forceable": true
+        },
+        {
+          "id": "subvariants",
           "at": "steps[3].sql",
           "top_level_index": 3,
-          "sha256": "12be9a31c327dc85b8529a131c63d7c973daa2d3814258d512f5fa4d9916c17f",
+          "sha256": "e967233f7c9364f835e284fdb9ffb3a71da7f0f31dea3a02db8dcb7fbfdd1d51",
+          "required_columns": [
+            "buffer_mode",
+            "flutter_engine",
+            "webview_mode",
+            "game_engine"
+          ],
+          "has_condition": false,
+          "read_only": true,
+          "placeholders": [
+            "${pipeline_result}"
+          ],
+          "process_scope_valid": null,
+          "forceable": true
+        },
+        {
+          "id": "trace_requirements",
+          "at": "steps[4].sql",
+          "top_level_index": 4,
+          "sha256": "6306c0502cf636d1225e72775953db78e3216c5a40f950cf3206c228436d63cd",
           "required_columns": [
             "hint_gfx",
             "hint_input",
@@ -15128,9 +15674,9 @@
         },
         {
           "id": "active_rendering_processes",
-          "at": "steps[4].sql",
-          "top_level_index": 4,
-          "sha256": "34a6cbb62165c766be0b7d0cbe6f19fce7db0dc04b624f67e5de049d27dbccb4",
+          "at": "steps[5].sql",
+          "top_level_index": 5,
+          "sha256": "8cff95d7518ab9c7450f4792e096ef3def3018abe718556b201ea48e4bbca467",
           "required_columns": [
             "upid",
             "process_name",
@@ -15146,31 +15692,10 @@
           "forceable": true
         },
         {
-          "id": "layer_signals",
-          "at": "steps[5].sql",
-          "top_level_index": 5,
-          "sha256": "65e3636a52ee4c05abf47814728891057c75ebe063c42fd00d4816b71795c6ac",
-          "required_columns": [
-            "app_layer_count",
-            "app_layer_names",
-            "has_surfaceview_layer",
-            "has_video_layer",
-            "has_flutter_layer",
-            "has_camera_layer"
-          ],
-          "has_condition": false,
-          "read_only": true,
-          "placeholders": [
-            "${package}"
-          ],
-          "process_scope_valid": null,
-          "forceable": true
-        },
-        {
           "id": "extra_rhythm_signals",
           "at": "steps[6].sql",
           "top_level_index": 6,
-          "sha256": "809f2523cdacacfd38b55d15e8f101e8700bd23bba7a068c30691aa9e058080f",
+          "sha256": "2137b7c6236af19206dc2c8c730ad4329eeab32e8c8a77ebdcc767508200b283",
           "required_columns": [
             "swappy_count",
             "swappy_vk_count",
@@ -15194,7 +15719,7 @@
           "id": "bufferqueue_path_signals",
           "at": "steps[7].sql",
           "top_level_index": 7,
-          "sha256": "acdc6aea90bd09378cbb21e3093cccb24f7e6e45d7a157cc84f363d4f66af8d0",
+          "sha256": "d0d1dc43e72fe2bcda9b1f0ebe3fe250f4347558d28572b32a49fe8ae8991bc2",
           "required_columns": [
             "blast_bq_count",
             "apply_transaction_count",
@@ -15217,7 +15742,7 @@
     },
     "rn_bridge_to_frame_jank": {
       "source_file": "backend/skills/atomic/rn_bridge_to_frame_jank.skill.yaml",
-      "source_sha256": "84b3c782c3627ecbb0379829518edfd9a119e5d2ad035c3b8ad9c06e5107618e",
+      "source_sha256": "309ae1fd570b17c709ce1c1fbe2d30e362b0f1f368cd0fa80e61fce137be7af7",
       "type": "atomic",
       "execution": "steps",
       "declared_modules": [
@@ -15233,7 +15758,7 @@
           "id": "rn_bridge_frame_overlap",
           "at": "steps[0].sql",
           "top_level_index": 0,
-          "sha256": "d191b04ea8159ecd61ca0f071d2b24ebaaedb60a9a6aef302319c5798e69070c",
+          "sha256": "d97e10dc109d23bf50fc16ebe74ebc1f1b70f56c47272502794eccd4cd627ed3",
           "required_columns": [
             "ts",
             "dur_ns",
@@ -15262,7 +15787,7 @@
     },
     "rn_fabric_render_jank": {
       "source_file": "backend/skills/atomic/rn_fabric_render_jank.skill.yaml",
-      "source_sha256": "3db80f70cb79855ae72bfefc3e8d9937dff93e81daa6b2452aab13391ea03748",
+      "source_sha256": "0b4059ccf173b5a84ad0088eb2307ddccb7221c94c4cfe9c6601cd3aac93f150",
       "type": "atomic",
       "execution": "steps",
       "declared_modules": [
@@ -15278,7 +15803,7 @@
           "id": "fabric_frame_overlap",
           "at": "steps[0].sql",
           "top_level_index": 0,
-          "sha256": "e9bc507031dd86cbd4b7bb128a0cf071fbd0547e1acee456df0c00dab4e1926c",
+          "sha256": "e7ad5022731339653fa05f7b89a23b214bb40d1ba8f139e44d081f88cfcc6eaf",
           "required_columns": [
             "ts",
             "dur_ns",
@@ -15301,6 +15826,75 @@
             "${end_ts}"
           ],
           "process_scope_valid": null,
+          "forceable": true
+        }
+      ]
+    },
+    "runnable_cpu_occupancy_in_range": {
+      "source_file": "backend/skills/atomic/runnable_cpu_occupancy_in_range.skill.yaml",
+      "source_sha256": "a49f4b9043c7f6d13ecf147f6202d2d1ffa887e62e7a71c78d89663a5717587f",
+      "type": "atomic",
+      "execution": "root",
+      "declared_modules": [
+        "intervals.intersect",
+        "linux.threads"
+      ],
+      "top_level_steps": [],
+      "unexecuted_sql": false,
+      "units": [
+        {
+          "id": "root",
+          "at": "sql",
+          "top_level_index": null,
+          "sha256": "85e91231e8d8459d5982797bc0794dba704310c1c9ae1420a2fec95acd0fc1e5",
+          "required_columns": [
+            "window_id",
+            "window_start_ts",
+            "window_end_ts",
+            "window_dur_ns",
+            "upid",
+            "pid",
+            "process_name",
+            "utid",
+            "tid",
+            "thread_name",
+            "role",
+            "runnable_ns",
+            "targets_with_runnable",
+            "targets_omitted",
+            "ucpu",
+            "cpu",
+            "cpu_basis",
+            "cpu_runnable_ns",
+            "cpu_segment_count",
+            "idle_ns",
+            "unattributed_ns",
+            "occupant_kind",
+            "occupant_rank",
+            "occupant_utid",
+            "occupant_tid",
+            "occupant_thread_name",
+            "occupant_upid",
+            "occupant_pid",
+            "occupant_process_name",
+            "occupant_is_kernel",
+            "occupant_count",
+            "occupied_ns",
+            "segment_count",
+            "share_of_runnable",
+            "occupancy_evidence",
+            "kernel_thread_source",
+            "evidence_scope"
+          ],
+          "has_condition": false,
+          "read_only": true,
+          "placeholders": [
+            "${start_ts}",
+            "${end_ts}",
+            "${max_targets|4}",
+            "${max_occupants|5}"
+          ],
+          "process_scope_valid": true,
           "forceable": true
         }
       ]
@@ -16046,7 +16640,7 @@
     },
     "scheduler_module": {
       "source_file": "backend/skills/modules/kernel/scheduler_module.skill.yaml",
-      "source_sha256": "67ddcf3a040cfc8fb5ace854ca824d699330c03bfd3894272d6df7d804f91677",
+      "source_sha256": "0ed2dae7a8e3c77d9cae3d3a2266333ae7ca980b3f7bc1efdb94ae5a00ca5b37",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [
@@ -16276,7 +16870,7 @@
     },
     "scroll_session_analysis": {
       "source_file": "backend/skills/composite/scroll_session_analysis.skill.yaml",
-      "source_sha256": "59e06a212efc4660c3d1eb10335f4fc1f33c7120448effb115823ec96915d9b5",
+      "source_sha256": "1e937837e79fae2d38ba4a154c578122e18b6005033d677ef55b78cf8d0c9a57",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [],
@@ -16285,6 +16879,7 @@
         "system_cpu_context",
         "system_task_summary",
         "system_task_handoffs",
+        "system_runnable_cpu_occupancy",
         "full_session_stats",
         "touch_phase_stats",
         "fling_phase_stats",
@@ -16314,8 +16909,8 @@
         },
         {
           "id": "full_session_stats",
-          "at": "steps[4].sql",
-          "top_level_index": 4,
+          "at": "steps[5].sql",
+          "top_level_index": 5,
           "sha256": "c6ef5561c850169387017001613540644052f4d9e05f1cc6ae67c54af1034b64",
           "required_columns": [
             "session_id",
@@ -16343,8 +16938,8 @@
         },
         {
           "id": "touch_phase_stats",
-          "at": "steps[5].sql",
-          "top_level_index": 5,
+          "at": "steps[6].sql",
+          "top_level_index": 6,
           "sha256": "354c33772a6fc97a244e5d84fc622e19033f55b0e09c584ea1515081e12e6d55",
           "required_columns": [
             "phase",
@@ -16370,8 +16965,8 @@
         },
         {
           "id": "fling_phase_stats",
-          "at": "steps[6].sql",
-          "top_level_index": 6,
+          "at": "steps[7].sql",
+          "top_level_index": 7,
           "sha256": "e21927ba2bd014b9e331b73a5e78f909c85bca115a9aaed39651590915422bfe",
           "required_columns": [
             "phase",
@@ -16397,8 +16992,8 @@
         },
         {
           "id": "identify_janky_frames",
-          "at": "steps[7].sql",
-          "top_level_index": 7,
+          "at": "steps[8].sql",
+          "top_level_index": 8,
           "sha256": "57ddd1f01c7b90f04ea165de75d14ca6ca19f9c15a5d2719c24af06fe24d99da",
           "required_columns": [
             "frame_number",
@@ -16425,7 +17020,7 @@
     },
     "scrolling_analysis": {
       "source_file": "backend/skills/composite/scrolling_analysis.skill.yaml",
-      "source_sha256": "6477646cef570e1307827660c7b299ca4ecfebabb1a1b3995ac27b00129919a2",
+      "source_sha256": "c8fa8d9388bb239f0a86f35669ebe6c6c70f8b1cc8e13bdd22531b1fa4a1668f",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [
@@ -16434,13 +17029,15 @@
         "android.frames.timeline",
         "android.garbage_collection",
         "android.input",
-        "android.monitor_contention"
+        "android.monitor_contention",
+        "intervals.intersect"
       ],
       "top_level_steps": [
         "system_context_window",
         "system_cpu_context",
         "system_task_summary",
         "system_task_handoffs",
+        "system_runnable_cpu_occupancy",
         "main_thread_work_summary",
         "main_thread_work_tasks",
         "main_thread_work_sources",
@@ -16453,6 +17050,7 @@
         "performance_summary",
         "buffer_tx_performance_fallback",
         "smoothness_basis",
+        "flutter_swap_touch_gaps",
         "input_data_fallback_view",
         "input_data_check",
         "input_latency_summary",
@@ -16493,8 +17091,8 @@
         },
         {
           "id": "main_thread_work_summary",
-          "at": "steps[4].sql",
-          "top_level_index": 4,
+          "at": "steps[5].sql",
+          "top_level_index": 5,
           "sha256": "e7548386d8f9d9264a14c5b79a78a6c814ac2686234ac75e63a7a141540b0c8a",
           "required_columns": [
             "phase",
@@ -16533,8 +17131,8 @@
         },
         {
           "id": "main_thread_work_tasks",
-          "at": "steps[5].sql",
-          "top_level_index": 5,
+          "at": "steps[6].sql",
+          "top_level_index": 6,
           "sha256": "4d53219e7e6df71e3022ae425a56d2db9ae5f9d3102439e728f5631c3e4b0c57",
           "required_columns": [
             "task_name",
@@ -16595,8 +17193,8 @@
         },
         {
           "id": "main_thread_work_sources",
-          "at": "steps[6].sql",
-          "top_level_index": 6,
+          "at": "steps[7].sql",
+          "top_level_index": 7,
           "sha256": "817c099ee73b8434d9f26614266ebfe188e1cc049016a35a9c8fb83f064f90e8",
           "required_columns": [
             "source_kind",
@@ -16632,8 +17230,8 @@
         },
         {
           "id": "main_thread_work_cadence",
-          "at": "steps[7].sql",
-          "top_level_index": 7,
+          "at": "steps[8].sql",
+          "top_level_index": 8,
           "sha256": "f0aeb222c5e50dcaa38a645d034f43f5fc976728d9a8e60e3eb7a9261ff6ae71",
           "required_columns": [
             "observed_start_interval_ms",
@@ -16663,8 +17261,8 @@
         },
         {
           "id": "frame_timeline_check",
-          "at": "steps[9].sql",
-          "top_level_index": 9,
+          "at": "steps[10].sql",
+          "top_level_index": 10,
           "sha256": "e3ec03ce45b9b33563bd50d6e4bbbd33dc1d6ce90cc9208b8b62b04ae6717c42",
           "required_columns": [
             "has_frame_timeline"
@@ -16677,8 +17275,8 @@
         },
         {
           "id": "vsync_config",
-          "at": "steps[10].sql",
-          "top_level_index": 10,
+          "at": "steps[11].sql",
+          "top_level_index": 11,
           "sha256": "21bde88271404ffaaad38ace4d78c5c9ef2a880f43fdbd9a87d409eb2bd9585b",
           "required_columns": [
             "refresh_rate_hz",
@@ -16699,8 +17297,8 @@
         },
         {
           "id": "frame_timeline_population",
-          "at": "steps[11].sql",
-          "top_level_index": 11,
+          "at": "steps[12].sql",
+          "top_level_index": 12,
           "sha256": "d75d05c35dbd7f76ce6d7e800e66760cbe1844dec22aff39d517738dad8fc553",
           "required_columns": [
             "total_frames",
@@ -16720,20 +17318,23 @@
         },
         {
           "id": "buffer_tx_coverage_probe",
-          "at": "steps[12].sql",
-          "top_level_index": 12,
-          "sha256": "58e3f404a6b66427f1268df714a7a482c6448c0a9b5a0a684a0dcc4e527d5218",
+          "at": "steps[13].sql",
+          "top_level_index": 13,
+          "sha256": "671086bfd06e0a499319b64381e7382bcdce17a84601345a42e1eead7cc2eada",
           "required_columns": [
             "target_process_count",
             "target_process_status",
             "frame_timeline_frames",
             "buffer_tx_frames",
+            "received_buffer_updates",
             "frame_timeline_to_buffer_tx_ratio",
+            "source_event_ratio",
             "buffer_tx_track_id",
             "frame_source_track",
             "buffer_tx_effective_span_ns",
             "coverage_status",
             "should_fallback",
+            "source_event_ratio_status",
             "root_cause_evidence_scope"
           ],
           "has_condition": true,
@@ -16748,9 +17349,9 @@
         },
         {
           "id": "performance_summary",
-          "at": "steps[13].sql",
-          "top_level_index": 13,
-          "sha256": "534c710531d908bb0a41fb4bc946faaa8b51e00140ba25d0099ad56e8ea5127e",
+          "at": "steps[14].sql",
+          "top_level_index": 14,
+          "sha256": "bf921564d6057f353e232f0a48641cf27c3f06f414b83b4b7bbcfac6bec8b727",
           "required_columns": [
             "total_frames",
             "perceived_jank_frames",
@@ -16763,26 +17364,28 @@
             "refresh_rate",
             "avg_frame_dur",
             "p95_frame_dur",
-            "present_interval_source",
-            "rating"
+            "present_interval_source"
           ],
           "has_condition": true,
           "read_only": true,
           "placeholders": [
-            "${start_ts}",
-            "${end_ts}",
             "${__process_scope.upid}",
-            "${package}"
+            "${package}",
+            "${start_ts}",
+            "${end_ts}"
           ],
           "process_scope_valid": true,
           "forceable": true
         },
         {
           "id": "buffer_tx_performance_fallback",
-          "at": "steps[14].sql",
-          "top_level_index": 14,
-          "sha256": "1d167502030d3526b1566496a4238f14526eb5c420e8147ad94e2d5859874c78",
+          "at": "steps[15].sql",
+          "top_level_index": 15,
+          "sha256": "770f5d2914a5f3da841c8c5df972e0f3883ae98d92a85d934b9f8a151437dc90",
           "required_columns": [
+            "received_buffer_updates",
+            "received_update_rate_hz",
+            "received_update_span_ns",
             "total_frames",
             "actual_fps",
             "duration_sec",
@@ -16791,6 +17394,8 @@
             "vsync_source",
             "frame_source_track",
             "frame_timeline_to_buffer_tx_ratio",
+            "source_event_ratio",
+            "source_event_ratio_status",
             "coverage_status",
             "evidence_status",
             "present_interval_source",
@@ -16808,14 +17413,24 @@
         },
         {
           "id": "smoothness_basis",
-          "at": "steps[15].sql",
-          "top_level_index": 15,
-          "sha256": "dadcf0d5d571680ec9e13d5d0cbdde0b1d5ed6b068f982fa411a75b71cd8e98c",
+          "at": "steps[16].sql",
+          "top_level_index": 16,
+          "sha256": "993590272194ece560c9d5614f8ed92b5dec9d17e93b3930f4629e3b559932ac",
           "required_columns": [
             "process_name",
             "session_id",
             "layer_name",
             "verdict_basis",
+            "primary_layer",
+            "smoothness_rating",
+            "layer_frames",
+            "layer_tagged_frames",
+            "layer_tagged_pct",
+            "layer_hybrid_frames",
+            "layer_hybrid_pct",
+            "layer_present_gap_count",
+            "layer_over_budget_gaps",
+            "layer_over_budget_pct",
             "cadence_metric",
             "cadence_gap_p50_ns",
             "cadence_gap_p95_ns",
@@ -16854,9 +17469,40 @@
           "forceable": true
         },
         {
+          "id": "flutter_swap_touch_gaps",
+          "at": "steps[17].sql",
+          "top_level_index": 17,
+          "sha256": "cc08e68e4daeb1586275c0d61215a982a960c20d67ec438399eb7e2d2fee3065",
+          "required_columns": [
+            "process_name",
+            "swap_count",
+            "complete_contacts",
+            "gap_budget_ns",
+            "gap_class",
+            "gaps",
+            "max_gap_ns",
+            "max_touch_overlap_ns",
+            "touch_over_budget_gaps",
+            "between_contact_gaps",
+            "unresolved_touch_gaps",
+            "longest_touch_gap_ns",
+            "longest_unresolved_gap_ns"
+          ],
+          "has_condition": false,
+          "read_only": true,
+          "placeholders": [
+            "${__process_scope.upid}",
+            "${package}",
+            "${start_ts}",
+            "${end_ts}"
+          ],
+          "process_scope_valid": true,
+          "forceable": true
+        },
+        {
           "id": "input_data_fallback_view",
-          "at": "steps[16].sql",
-          "top_level_index": 16,
+          "at": "steps[18].sql",
+          "top_level_index": 18,
           "sha256": "797ec03db4a540ddd186e48e500151a807e2ac0664d51bfadbc4942b46a138b5",
           "required_columns": [
             "dispatch_latency_dur",
@@ -16893,13 +17539,14 @@
         },
         {
           "id": "input_data_check",
-          "at": "steps[17].sql",
-          "top_level_index": 17,
-          "sha256": "d934f8314af4524f26ba5b11a09b578b8cbaac85111fadf744e35835feb5f20a",
+          "at": "steps[19].sql",
+          "top_level_index": 19,
+          "sha256": "9ad15c5ad125f762f1814e8a4316104ecf48823207c0bad086d6bf8bc0a71412",
           "required_columns": [
             "input_data_status",
             "total_input_events",
             "move_events",
+            "move_event_source",
             "frame_matched_events",
             "target_processes"
           ],
@@ -16907,16 +17554,18 @@
           "read_only": true,
           "placeholders": [
             "${__process_scope.upid}",
-            "${package}"
+            "${package}",
+            "${start_ts}",
+            "${end_ts}"
           ],
           "process_scope_valid": true,
           "forceable": true
         },
         {
           "id": "input_latency_summary",
-          "at": "steps[18].sql",
-          "top_level_index": 18,
-          "sha256": "a49f419a9e11ab1e1aecc1dded9ea39881f18e1c061a23d54ba9546d4c720234",
+          "at": "steps[20].sql",
+          "top_level_index": 20,
+          "sha256": "130a3396934ea271b34b0c175db06dfd01e78103e1c54fd440d6523d20f3f6e1",
           "required_columns": [
             "target_process",
             "total_input_events",
@@ -16933,8 +17582,6 @@
           "has_condition": true,
           "read_only": true,
           "placeholders": [
-            "${start_ts}",
-            "${end_ts}",
             "${__process_scope.upid}",
             "${package}",
             "${input_handling_budget_ratio|0.5}",
@@ -16945,8 +17592,8 @@
         },
         {
           "id": "expert_analysis_window",
-          "at": "steps[19].sql",
-          "top_level_index": 19,
+          "at": "steps[21].sql",
+          "top_level_index": 21,
           "sha256": "ef4a9b5f1aa2fc613db0fa685ca3aaa24ca7dd72fbfc7116a1b10f947fe92c4a",
           "required_columns": [
             "window_start_ts",
@@ -16967,9 +17614,9 @@
         },
         {
           "id": "jank_type_stats",
-          "at": "steps[21].sql",
-          "top_level_index": 21,
-          "sha256": "69839b1893f9ce126571f4315dac7628c6d0c9a8920ad330124ba98046948f30",
+          "at": "steps[23].sql",
+          "top_level_index": 23,
+          "sha256": "5716b123b8e7bdb0f9a462547060e304bbd061d3426673ad6d3838b9d8479183",
           "required_columns": [
             "jank_type",
             "count",
@@ -16985,10 +17632,10 @@
           "has_condition": true,
           "read_only": true,
           "placeholders": [
-            "${start_ts}",
-            "${end_ts}",
             "${__process_scope.upid}",
             "${package}",
+            "${start_ts}",
+            "${end_ts}",
             "${buffer_tx_coverage.data[0].coverage_status|probe_unavailable}",
             "${buffer_tx_coverage.data[0].frame_timeline_to_buffer_tx_ratio|NULL}",
             "${buffer_tx_coverage.data[0].root_cause_evidence_scope|coverage_unverified}"
@@ -16998,9 +17645,9 @@
         },
         {
           "id": "scroll_sessions",
-          "at": "steps[22].sql",
-          "top_level_index": 22,
-          "sha256": "28180efed37ab407fceb9a606b5538e24061885aecb95ccfe9ec720de391a7f4",
+          "at": "steps[24].sql",
+          "top_level_index": 24,
+          "sha256": "9a973ae967445e0a2655f1542d819f2c3db1b2bc6088df0bbcae6fc4fe08b985",
           "required_columns": [
             "session_id",
             "process_name",
@@ -17016,19 +17663,19 @@
           "has_condition": true,
           "read_only": true,
           "placeholders": [
-            "${start_ts}",
-            "${end_ts}",
             "${__process_scope.upid}",
-            "${package}"
+            "${package}",
+            "${start_ts}",
+            "${end_ts}"
           ],
           "process_scope_valid": true,
           "forceable": true
         },
         {
           "id": "session_stats_batch",
-          "at": "steps[23].sql",
-          "top_level_index": 23,
-          "sha256": "2ae328e81205028c807027454acead4d8314d26602dc47d55369fdfbdbdb5253",
+          "at": "steps[25].sql",
+          "top_level_index": 25,
+          "sha256": "97b3c87a8a020539af3b9c5e2343737e9d268cc1b85570f3fe2b5e1f33cdbb0d",
           "required_columns": [
             "upid",
             "session_id",
@@ -17041,19 +17688,19 @@
           "has_condition": true,
           "read_only": true,
           "placeholders": [
-            "${start_ts}",
-            "${end_ts}",
             "${__process_scope.upid}",
-            "${package}"
+            "${package}",
+            "${start_ts}",
+            "${end_ts}"
           ],
           "process_scope_valid": true,
           "forceable": true
         },
         {
           "id": "session_jank",
-          "at": "steps[24].sql",
-          "top_level_index": 24,
-          "sha256": "c9538360f442d987631f482bcde5c3b84356d69f3a32baf0f7588524eb07e09c",
+          "at": "steps[26].sql",
+          "top_level_index": 26,
+          "sha256": "f86c7d6b81601ae82c6f2844b05073ca688f9fd3e3b73ebca2e1dbf42ad1f952",
           "required_columns": [
             "session_id",
             "frame_count",
@@ -17067,19 +17714,19 @@
           "has_condition": true,
           "read_only": true,
           "placeholders": [
-            "${start_ts}",
-            "${end_ts}",
             "${__process_scope.upid}",
-            "${package}"
+            "${package}",
+            "${start_ts}",
+            "${end_ts}"
           ],
           "process_scope_valid": true,
           "forceable": true
         },
         {
           "id": "get_app_jank_frames",
-          "at": "steps[25].sql",
-          "top_level_index": 25,
-          "sha256": "845c88b99118261cbb0defbc26de912fdb61f8ca32cbe4182d0614f1486549e9",
+          "at": "steps[27].sql",
+          "top_level_index": 27,
+          "sha256": "577004435c7e4b5f2ecf5d828a017fab956f0257631aca98a7a8960146db9dd0",
           "required_columns": [
             "frame_id",
             "frame_identity_key",
@@ -17115,19 +17762,19 @@
           "has_condition": true,
           "read_only": true,
           "placeholders": [
-            "${start_ts}",
-            "${end_ts}",
             "${__process_scope.upid}",
-            "${package}"
+            "${package}",
+            "${start_ts}",
+            "${end_ts}"
           ],
           "process_scope_valid": true,
           "forceable": true
         },
         {
           "id": "batch_frame_root_cause",
-          "at": "steps[26].sql",
-          "top_level_index": 26,
-          "sha256": "c806bacbc68f741ed7d7ccdb210f207d22b5280110f9fdd19fdde9c7bfb1141b",
+          "at": "steps[28].sql",
+          "top_level_index": 28,
+          "sha256": "f93c5b9499ff65977a412b1037a8788f774551c204f70f8ef4abfd4953bda5b6",
           "required_columns": [
             "system_evidence_json",
             "frame_id",
@@ -17239,8 +17886,8 @@
         },
         {
           "id": "global_context_flags",
-          "at": "steps[27].sql",
-          "top_level_index": 27,
+          "at": "steps[29].sql",
+          "top_level_index": 29,
           "sha256": "cc40526c0a4b844bcfa45f30985a845d8f1d7a09b9aaeef99a8ac726ab1ed9f8",
           "required_columns": [
             "video_during_scroll",
@@ -17276,8 +17923,8 @@
         },
         {
           "id": "session_quadrant_summary",
-          "at": "steps[28].sql",
-          "top_level_index": 28,
+          "at": "steps[30].sql",
+          "top_level_index": 30,
           "sha256": "470a3cec7a602bf939203e4969eaf0bef45822e710c55a7cce835211a9b2298f",
           "required_columns": [
             "window_id",
@@ -17310,8 +17957,8 @@
         },
         {
           "id": "session_cpu_freq",
-          "at": "steps[29].sql",
-          "top_level_index": 29,
+          "at": "steps[31].sql",
+          "top_level_index": 31,
           "sha256": "071f76279ff2a073c0e98875ed25b0fcdb3b82450f4bfc34a1ada1a6e44e21da",
           "required_columns": [
             "window_id",
@@ -17334,8 +17981,8 @@
         },
         {
           "id": "session_thread_core_affinity",
-          "at": "steps[30].sql",
-          "top_level_index": 30,
+          "at": "steps[32].sql",
+          "top_level_index": 32,
           "sha256": "01be20c8375b21163f2527de7de36d9e11621e690157d96ef6b7d574ac3b9ede",
           "required_columns": [
             "window_id",
@@ -17360,9 +18007,9 @@
         },
         {
           "id": "root_cause_classification",
-          "at": "steps[31].sql",
-          "top_level_index": 31,
-          "sha256": "aad23e61096351a712e2f47f436a08789a2f324f89357c7c5d1919168c795b5a",
+          "at": "steps[33].sql",
+          "top_level_index": 33,
+          "sha256": "0b79067fd67fa79e2895e52b4a5d169e8b3922aa19059af0b61dfb0722c74c47",
           "required_columns": [
             "problem_category",
             "problem_component",
@@ -17373,10 +18020,10 @@
           "has_condition": true,
           "read_only": true,
           "placeholders": [
-            "${start_ts}",
-            "${end_ts}",
             "${__process_scope.upid}",
             "${package}",
+            "${start_ts}",
+            "${end_ts}",
             "${input_handling_budget_ratio|0.5}"
           ],
           "process_scope_valid": true,
@@ -17384,9 +18031,9 @@
         },
         {
           "id": "fallback_no_frame_timeline",
-          "at": "steps[32].sql",
-          "top_level_index": 32,
-          "sha256": "2b2d963521058e260c0742490de5d54a11b49204824a61e2893622941895a979",
+          "at": "steps[34].sql",
+          "top_level_index": 34,
+          "sha256": "7e083b7da4382385a295938986e28ef6c8aecc474199f273cb3dfd64356df837",
           "required_columns": [
             "status",
             "missing_table",
@@ -17686,7 +18333,7 @@
     },
     "startup_analysis": {
       "source_file": "backend/skills/composite/startup_analysis.skill.yaml",
-      "source_sha256": "14530d7c621f830e66c59b8e2fa47be7e7c4d9a3035b10ab724d1b3cd541d5e1",
+      "source_sha256": "f1db20fbe92a630f049e094ce31ac82e2bd6959658a1fd2350cdff6eff9f37c8",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [
@@ -17817,7 +18464,7 @@
     },
     "startup_binder_pool_analysis": {
       "source_file": "backend/skills/atomic/startup_binder_pool_analysis.skill.yaml",
-      "source_sha256": "89f077e064e5a82c5b38e4601ec000cf53e5ac5e84cf735895b7ef5f5c86281a",
+      "source_sha256": "6dc1ad094f6c5fa3d93f9e8bbc7c45845c041036651a7db899ed9a646e2d9f0e",
       "type": "atomic",
       "execution": "root",
       "declared_modules": [],
@@ -17828,7 +18475,7 @@
           "id": "root",
           "at": "sql",
           "top_level_index": null,
-          "sha256": "58291873f2dbe0eec397cacc4b833a8b4facdc1850fe6ef51fd89392e02e2863",
+          "sha256": "961f8aa2d5e2e6827b47e0b6c8b0dd279d2022491d1fd1dfdbbf624ad5a0a3d1",
           "required_columns": [
             "metric",
             "value",
@@ -18041,7 +18688,7 @@
     },
     "startup_detail": {
       "source_file": "backend/skills/composite/startup_detail.skill.yaml",
-      "source_sha256": "4892e80cff5fa2a747e968f6a61d5298f2e68f5e1f20aba97e9eba7b399f5e8b",
+      "source_sha256": "ed969e56ba05e84ded2d40cbd89f78596235f1970bd7ccb87bc1da30923a3ac3",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [
@@ -18320,7 +18967,7 @@
     },
     "startup_events_in_range": {
       "source_file": "backend/skills/atomic/startup_events_in_range.skill.yaml",
-      "source_sha256": "038e6baef3bea018d57ff5db83ee6b30d4f089f339989e7aeaac6cd804ee108d",
+      "source_sha256": "d18b40a771126f6f1c763132777176b3b2ed839052dba01b332888d3383756b3",
       "type": "atomic",
       "execution": "root",
       "declared_modules": [
@@ -18335,7 +18982,7 @@
           "id": "root",
           "at": "sql",
           "top_level_index": null,
-          "sha256": "f7cfe06fd429333f498d6f9538127394939c805a29802db0c82778526559ed81",
+          "sha256": "1f247005faebbf6af7532e57589c746254dd369a368e459ea24be128f4060549",
           "required_columns": [
             "startup_id",
             "upid",
@@ -18351,6 +18998,16 @@
             "ttfd_ms",
             "rating",
             "original_type",
+            "stdlib_platform_marker",
+            "classification_basis",
+            "bind_application_dur_ms",
+            "activity_start_dur_ms",
+            "activity_resume_dur_ms",
+            "bind_app_start_ts",
+            "bind_app_end_ts",
+            "process_start_ts",
+            "process_first_state_ts",
+            "first_state_before_start_ms",
             "type_reclassified",
             "type_confidence"
           ],
@@ -19175,7 +19832,7 @@
     },
     "surfaceflinger_analysis": {
       "source_file": "backend/skills/composite/surfaceflinger_analysis.skill.yaml",
-      "source_sha256": "4d6e1ad9bf86293bfb2b3488cd30b3ff6d382e7560b18a6923e32b2150de4e27",
+      "source_sha256": "a794835994fbefb7b094d38dec6a447e5c5c3229d7e61937ddc1ce792b3653dd",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [
@@ -19215,7 +19872,7 @@
           "id": "vsync_config",
           "at": "steps[1].sql",
           "top_level_index": 1,
-          "sha256": "5599f05a55c289539b7a439bef32d586a6e1fd6cb5bedb792caa490862f349ff",
+          "sha256": "0079400522cd0896bd24f04f84b129eadd7a4313bb5bde36a13e06500bd7c9ca",
           "required_columns": [
             "refresh_rate_hz",
             "vsync_period_ms",
@@ -19223,10 +19880,7 @@
           ],
           "has_condition": true,
           "read_only": true,
-          "placeholders": [
-            "${start_ts}",
-            "${end_ts}"
-          ],
+          "placeholders": [],
           "process_scope_valid": null,
           "forceable": true
         },
@@ -19414,7 +20068,7 @@
     },
     "surfaceflinger_module": {
       "source_file": "backend/skills/modules/framework/surfaceflinger_module.skill.yaml",
-      "source_sha256": "e3f857a0ef0e7ea322a5a6f0f6e2f13149fe4684ded79833c5a1421a53b93124",
+      "source_sha256": "1ab8ca32abdfd4935e0a65eb1c83e73cb7d16dfac3a75a9ff0e24508f75769ba",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [
@@ -19514,7 +20168,7 @@
     },
     "suspend_wakeup_analysis": {
       "source_file": "backend/skills/composite/suspend_wakeup_analysis.skill.yaml",
-      "source_sha256": "cf54dd26038da1a8e319353fce7eef8b92cc4962e217cb1873d6bc9f74fa70ee",
+      "source_sha256": "4a2128e808996386dac3b72b899746989b84cc0117844e75b30b84dc52c4a367",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [
@@ -19800,7 +20454,7 @@
     },
     "systemui_module": {
       "source_file": "backend/skills/modules/app/systemui_module.skill.yaml",
-      "source_sha256": "878a322c6ecb8d008c5c1eb3a818f63e55dfb38cdd5a00236fef47da90c6bd0a",
+      "source_sha256": "7bad353475730c50d78e32f5389eef8a18f13d37f2838d318c9d9bfe0c0a577a",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [],
@@ -20237,7 +20891,7 @@
     },
     "thermal_module": {
       "source_file": "backend/skills/modules/hardware/thermal_module.skill.yaml",
-      "source_sha256": "704e180a6465afd151d94ae86efccee580680462a62262896290e7844e46f481",
+      "source_sha256": "fe7a3a653181e5bd0aa0efdbaae32faaec177c0cf2d8bd446618e66cde9eb944",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [],
@@ -20441,7 +21095,7 @@
     },
     "thermal_throttling": {
       "source_file": "backend/skills/composite/thermal_throttling.skill.yaml",
-      "source_sha256": "03d5214cde82b7f701aaf49433f9e9dd86053d0c50cd7845247da2506662c32e",
+      "source_sha256": "620dd9f223481611ba06792821dc77d4665abcd5d4727f571688f31742da6903",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [],
@@ -20727,7 +21381,7 @@
     },
     "third_party_module": {
       "source_file": "backend/skills/modules/app/third_party_module.skill.yaml",
-      "source_sha256": "187161c0bb28c5b2c3fc7793981fd519e399d3a17ee5a07d05ea9d64daf388b5",
+      "source_sha256": "39751b02d647c86152142d1d75ba69d8b950f6ea97c884c16908e3696104804b",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [
@@ -20922,7 +21576,7 @@
     },
     "thread_preemption_handoffs_in_range": {
       "source_file": "backend/skills/atomic/thread_preemption_handoffs_in_range.skill.yaml",
-      "source_sha256": "0d6aa446f7bc33de7c1867ce6be9c1042f9c3ba2c3da5fa80100744c268332ef",
+      "source_sha256": "314a8d9538add55e06340510e604aa7f4d35524ca0aea870a0beb3f4b859ea10",
       "type": "atomic",
       "execution": "root",
       "declared_modules": [
@@ -20935,7 +21589,7 @@
           "id": "root",
           "at": "sql",
           "top_level_index": null,
-          "sha256": "6d287f238703b86beca8857f1ec09245fa0ccd7e1be3b9e607fe579cbad8e1fb",
+          "sha256": "f635f4f95fcca6f4d044939a904169e54195b04fb4ad1449f4dc06b08283704f",
           "required_columns": [
             "window_id",
             "window_start_ts",
@@ -20983,10 +21637,7 @@
           "read_only": true,
           "placeholders": [
             "${start_ts}",
-            "${end_ts}",
-            "${__process_scope.upid}",
-            "${package}",
-            "${utid}"
+            "${end_ts}"
           ],
           "process_scope_valid": true,
           "forceable": true
@@ -20995,7 +21646,7 @@
     },
     "thread_system_summary_in_range": {
       "source_file": "backend/skills/atomic/thread_system_summary_in_range.skill.yaml",
-      "source_sha256": "e523b849bf1e8c93117737f0a334009b9877f6001a098b8e3eed2888cf077dac",
+      "source_sha256": "9d692a4bd1145d6fc1e2aa3c2f797d801f5d4ec12b48be553970d629b539fc06",
       "type": "atomic",
       "execution": "root",
       "declared_modules": [
@@ -21008,7 +21659,7 @@
           "id": "root",
           "at": "sql",
           "top_level_index": null,
-          "sha256": "78151d52cf3ef959291b9d75a653ad9c8f0db61571aec66e73d54ac19e21cc59",
+          "sha256": "bf18e39e913e4f3f31c7bcbf02e7cd11c88d25543eadcf93ec6d8020f8768267",
           "required_columns": [
             "window_id",
             "window_start_ts",
@@ -21027,6 +21678,7 @@
             "running_ns",
             "runnable_ns",
             "runnable_preempted_ns",
+            "runnable_non_preempted_ns",
             "sleeping_ns",
             "uninterruptible_ns",
             "other_state_ns",
@@ -21061,10 +21713,7 @@
           "read_only": true,
           "placeholders": [
             "${start_ts}",
-            "${end_ts}",
-            "${__process_scope.upid}",
-            "${package}",
-            "${utid}"
+            "${end_ts}"
           ],
           "process_scope_valid": true,
           "forceable": true
@@ -21287,7 +21936,7 @@
     },
     "vsync_config": {
       "source_file": "backend/skills/atomic/vsync_config.skill.yaml",
-      "source_sha256": "858c68177948578c7ae8c5322363a3a413fa92c30afdf297fc3bd64f41a80bef",
+      "source_sha256": "70dde981c9e1419f313fa5afc605115e10f4b4acc4cffc13b945673151f61d0a",
       "type": "atomic",
       "execution": "steps",
       "declared_modules": [
@@ -21302,7 +21951,7 @@
           "id": "detect_vsync_config",
           "at": "steps[0].sql",
           "top_level_index": 0,
-          "sha256": "957e39bff2ebb84256f4f1e501bc11b8a6f6cfc3542969d81b7f7bbae94104d1",
+          "sha256": "e886d501d6db05706bc11c9128c73fb85818178b3c4cda81856f7a307a5adfa0",
           "required_columns": [
             "vsync_period_ns",
             "refresh_rate_hz",
@@ -21323,7 +21972,7 @@
     },
     "vsync_period_detection": {
       "source_file": "backend/skills/atomic/vsync_period_detection.skill.yaml",
-      "source_sha256": "3e6fef81b5490d36eb957296b47334e49b8c55adb5509d01ad7dae8765c6bec1",
+      "source_sha256": "bc6d252098fae01ef88bf0a09c4a47cebfd6b4d8793de3aeaabc983a7deae16e",
       "type": "atomic",
       "execution": "steps",
       "declared_modules": [
@@ -21338,7 +21987,7 @@
           "id": "detect_vsync_period",
           "at": "steps[0].sql",
           "top_level_index": 0,
-          "sha256": "a8ceacd60f9bf8c893d825e6c8abee0f7de63bdd5ce1509968acc1e6603510fa",
+          "sha256": "06f49e1fa298670cd76f125011880aff69e26465c91c9fdef6cfb8bf8f5d2578",
           "required_columns": [
             "vsync_period_ns",
             "detected_refresh_rate_hz",
@@ -21695,7 +22344,7 @@
     },
     "webview_drawfunctor_jank_chain": {
       "source_file": "backend/skills/composite/webview_drawfunctor_jank_chain.skill.yaml",
-      "source_sha256": "23169f041556c7bfe0b33f5a86d7248694d522332bcb1e0db972702d7f68e337",
+      "source_sha256": "9a4f57e03a4b9d5b87c89e9d05046d4520832b43bcd747d37309589b207bd6ef",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [
@@ -21713,7 +22362,7 @@
           "id": "drawfunctor_signal_summary",
           "at": "steps[0].sql",
           "top_level_index": 0,
-          "sha256": "758c0c826f2e5e3d6fc8e201bc2873a01f23983ed9fafd75b7a47bf36163e385",
+          "sha256": "c8febf5b089c9ceebbf74fa545748cda2b4ae122224be4e490ed6cb256d94e64",
           "required_columns": [
             "phase",
             "process_name",
@@ -21738,7 +22387,7 @@
           "id": "drawfunctor_frame_overlap",
           "at": "steps[1].sql",
           "top_level_index": 1,
-          "sha256": "595c9f7c6cf348f6dec4675421b13a01d210d7a948ce8ab4be4ada48d5a03913",
+          "sha256": "cd7f82efc8c90b49c1bbc01f485e2b3aafbba98ed8efa7649abfd404e733eaab",
           "required_columns": [
             "ts",
             "dur_ns",
@@ -21879,7 +22528,7 @@
     },
     "wms_module": {
       "source_file": "backend/skills/modules/framework/wms_module.skill.yaml",
-      "source_sha256": "4bd2c147a32250b3c3ae71af00fb8bbfb8b99256c68cc8fa44a0131ebe25d794",
+      "source_sha256": "c52bd0ea0df3f2c51b66d81b1951baa545c62d35b7e103541c2e25cf88051e39",
       "type": "composite",
       "execution": "steps",
       "declared_modules": [],

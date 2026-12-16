@@ -13,6 +13,185 @@ Detailed commit-level history is available via `git log`.
 
 ## [Unreleased]
 
+## [1.21.1] - 2026-12-09
+
+### Security
+
+- Update the aligned Pi SDK packages and their process-launch dependencies to pick up upstream Windows security fixes. Refresh the locked upload, request validation, MCP, and WebSocket dependencies addressed by the production advisory audit.
+
+This release includes the Provider setup, conversation, and memory changes listed under 1.21.0.
+
+## [1.21.0] - 2026-12-09
+
+Superseded during packaging. The source tag is retained. Use 1.21.1 for distributed builds.
+
+### Added
+
+- Authorized workspace curators can withdraw individual learned patterns or reset prior workspace learning. A withdrawal remains in effect across recall, stale runs, and supported knowledge snapshot restores. Scope-wide withdrawal preserves manually maintained project records and product-curated notes.
+- Maintainers can prepare isolated trace fixtures, diagnose training prerequisites, and compare memory policies with frozen inputs and recorded exposure. These tools run from a full source checkout. The comparison harness does not establish an accuracy gain on its own.
+
+### Changed
+
+- The AI Assistant offers starter questions that populate the composer for editing and explains when to use quick, smart, or full analysis. When resuming a conversation, the composer shows whether the next message can use the earlier trace.
+- The opt-in Perfetto Chat experiment shows query names and native result row counts, including queries with no matching rows. It can look up the pinned SQL definition to explain what a result measures. The experiment remains off by default and requires a trusted, single-user macOS arm64 source checkout.
+- Preserve the current memory withdrawal journal and authority markers alongside persisted data when restoring a workspace. Legacy file-backed ProjectMemory is no longer readable or writable from nondefault tenants or workspaces. There is no automatic historical backfill.
+
+### Fixed
+
+- Open Providers from the home page sidebar or AI Conversation before loading a trace. The same Provider Manager handles saving, testing, and activating a profile.
+- Keep drafts editable while a prior conversation resumes, avoid duplicate submissions during recovery, and indicate when a displayed answer ended before completion.
+- Keep Perfetto Chat's trace attachment and time context tied to the current turn, retain bounded measurements from native queries and workflows, and distinguish an empty result from a failed or unauthorized query.
+
+## [1.20.3] - 2026-11-27
+
+### Security
+
+- Update Express's locked `body-parser` and `proxy-addr` dependencies to include upstream security fixes. The update preserves support for compressed request bodies.
+
+This release also includes the analysis and timeline fixes listed under 1.20.2.
+
+## [1.20.2] - 2026-11-27
+
+Superseded during release verification. Use 1.20.3 for distributed builds.
+
+### Fixed
+
+- Identify the target app's rendering path from its recorded frame and composition evidence. Leave the path unknown when the trace cannot establish it, and keep the timeline's teaching cards aligned with that result.
+- Use observed display ticks for scrolling frame budgets and session boundaries, fall back to app frame callbacks when presentation data is insufficient, and require stronger evidence before attributing jank to input handling or other causes.
+- Keep whole-interaction and selected-window measurements distinct in scrolling reports. Flag conflicting measurements and retain trace evidence when source lookups fill the analysis closeout budget.
+- Preserve the full time range when analyzing a timeline selection that spans many tracks. Bound the track hints sent with the request and identify invalid selection fields in API errors.
+- Bound transient Pi provider retries, expose output-length stops and retain report artifact references in bounded calls. Recover from conflicting Skill lookup arguments with actionable guidance.
+
+## [1.20.1] - 2026-11-25
+
+### Added
+
+- Add an opt-in Perfetto Chat for trusted, single-user macOS arm64 source installations. Open it from the sidebar to ask a question or attach the current trace, share a selection with your configured model and jump back to a time range returned by a query.
+- Run the pinned public Perfetto Skills bundle locally through Pi with a separate model configuration and in-memory conversation. The attachment prompt identifies the model service that can receive selection details and bounded query results.
+
+### Fixed
+
+- Keep Viewer timestamps and track labels in the user turn. The chat system prompt describes the available capabilities, and each follow-up retains the focus of its own question.
+- Expose the public query's nullable parameters during discovery and account for reclaimable memory on macOS when deciding whether a local Trace Processor can start.
+- Restore both Viewers in dual-trace comparison by allowing the application to embed its own Viewer document.
+- Keep ports previously exposed to the Viewer available for Viewer reuse while reserving undisclosed ports for private analysis. This allows a follow-up question to continue after a dual-trace comparison.
+
+## [1.20.0] - 2026-11-24
+
+### Added
+
+- The Perfetto timeline shows Android framework process and freezer states when those events are recorded. Selecting an Android input slice shows its lifecycle arrows and a latency breakdown in the details panel.
+
+### Changed
+
+- Synchronize the Perfetto UI, WASM engine, native Trace Processor and SQL reference assets to Google Perfetto main at `6327533d57`, using its five-platform post-submit processor builds. This includes upstream fixes for Android CUJ frame attribution and Java heap graph root distances.
+- Scrolling analysis shows the selected layer's pacing rating alongside the measured over-budget gaps, FrameTimeline labels and the combined signal. Touch-aligned gaps remain linked to their evidence, and scoped measurements remain available when the model summarizes early.
+- Update CLI and backend dependencies, including the Claude Agent SDK compatibility runtime, Markdown parser, authentication client and TOML parser.
+
+### Fixed
+
+- Keep SQL schema recovery grounded in documented module columns and carry portable SQL guidance into the public export.
+- Restore Java heap leak candidate reference details after the upstream private heap graph table was removed. The filter still excludes weak, phantom and finalizer referent edges and keeps soft referents.
+- Use the public Perfetto class category for multi-dump heap growth reports so library and array rankings work across the old and new processors.
+- Prevent the selection card from querying for a selection replaced or removed before its task starts, while retaining the upstream Perfetto memo lifecycle.
+
+## [1.19.1] - 2026-11-16
+
+### Fixed
+
+- Clarify legal SQL window-function shapes with an executable CTE example, expand the unsupported-table quick card, and show the counter-to-track join instead of guessed counter columns.
+- Give side-specific `client_ts` / `server_ts` recovery guidance when a failed query unambiguously requests `android_binder_txns.ts`, preserving the failed-query and evidence boundaries.
+- Document INCLUDE requirements for module-created tables and views, including Binder, monitor contention and startup relations.
+- Preserve the recorded Skill and stdlib startup classifications and expose the evidence behind any classification difference.
+- Remove Pi's implicit whole-request elapsed cap; explicit limits remain enforced, and users can request a summary of evidence already collected.
+
+## [1.19.0] - 2026-11-15
+
+### Added
+
+- **Bitmap memory shape**: inspect per-process Bitmap live sets, size distributions and large objects, with recorded allocation/heap evidence kept separate from total process memory.
+- **Doze state timeline**: labelled light/deep idle states and transitions; rapid transitions are reported as observations rather than proof of abnormal power use.
+- **CPU PMU evidence**: expose counter deltas, event ratios and process attribution when the trace records the required counters; unsupported or missing data remains explicit.
+
+### Changed
+
+- Continue hardening the **Pi Agent Core** default introduced in 1.18.0: cap model-facing tool rows while retaining retrievable evidence, retain a larger bounded investigation working set, and preserve tool result facts and complete discovery catalogs through transport previews.
+- Rendering explanations now come from maintained product teaching cards. Pipeline detection and Buffer/Transaction analysis distinguish recorded frame-production and presentation evidence, including WebView, React Native and browser compositor boundaries.
+- Camera analysis measures observed frame cadence and reuses a single SurfaceFlinger binding decision; presentation conclusions stay bounded by the available binding and frame evidence.
+- Skill discovery explains how to execute a Skill and exposes pinned invocation parameters. Plans report missing, successful and failed phase calls with actual tool-call IDs; object-shaped legacy expectations normalize into the same validation contract.
+- Timestamp previews derive exact seconds only from witnessed nanosecond units without changing source cells or the trace clock. SQL guidance now includes schema-grounded core columns, slice/thread joins and supported stdlib use.
+
+### Fixed
+
+- Recover transient Pi provider/idle-stream failures within the retry contract, preserve the last useful tool evidence, and honor billed-failure and cost-cap retry limits. Enforce the final model-facing tool budget and name the exhausted budget when closing out.
+- Keep identity rejection reasons and safe next actions visible in CLI output even when a parameter contract is large. Parameter hints cannot bypass process-identity verification.
+- Report bounded missing SQL table/column/function identifiers alongside the query hash without logging raw SQL; correct the invalid `sched.is_idle` guidance to use `thread.is_idle` through a thread join.
+- Explain original-trace query refusals and the supported recovery path; distinguish Skill discovery from Skill execution.
+- Preserve HTML report delivery in the text CLI and persisted turn artifacts.
+
+### Validation and limits
+
+- This release consolidates deterministic regressions and earlier real-provider investigations. Historical batches used different source revisions and workloads; they are not a single final-release benchmark or a measured accuracy rate.
+- The 30-trace investigation originally completed 29 cases with one failure caused by concurrent runtime-asset drift. Three cases were subsequently replayed in isolation; the resulting evidence combines 27 original completions and three replays. Semantic review still identified overstrong causal wording in some model conclusions.
+- Fresh50-driven fixes received focused camera/thermal CLI reruns and controlled diagnostic probes; the full 50-case batch was not rerun after those fixes. A one-case SQL-error reduction does not establish a general percentage improvement. A thermal report frequency-unit label was still noted as unresolved.
+- Provider, identity, authorization and missing-evidence boundaries remain in force. Trace omissions still limit Bitmap/Doze/PMU/rendering attribution; model completion alone does not establish a correct causal diagnosis. The hidden legacy-runtime fallback remains available; its removal is not part of this release.
+
+## [1.18.1] - 2026-11-10
+
+### Added
+
+- **Source per conversation**: source selection is saved per conversation, and a new conversation starts from your most recent selection.
+- **Quick source selection**: choose a folder from the composer's analysis context. When you name a folder in the composer, a card opens the system folder dialog at that path; only your choice there grants access. The trace-less AI conversation page now has the same control.
+- **Import from local AI tools**: Provider Management can import a third-party gateway configured in Claude Code or Codex, including one activated through CC Switch. It runs only after you start it, reads two named files, never shows the key, and asks for confirmation in a system dialog. See the configuration guide for what is and is not read.
+
+### Fixed
+
+- The npm package now carries `better-sqlite3` bindings for macOS arm64/x64, Linux x64/arm64 and Windows x64 on Node.js 24, so it works when npm does not run install scripts (the npm 12 default).
+- Strategy files with CRLF line endings now parse the same as LF, and the repository checks out with LF on every platform.
+- The Docker release gate now checks out the Perfetto submodule, which 1.18.0 needed to publish its image, and the npm public smoke follows the Pi default runtime.
+
+### Security
+
+- `providers.json` is created readable only by the current user, without a brief wider-permission window.
+
+## [1.18.0] - 2026-11-09
+
+### Added
+
+- Run supplements: send extra context to an analysis while it runs. The panel shows whether each supplement was queued, delivered, or could not be applied. On by default; set `SMARTPERFETTO_RUN_SUPPLEMENT=false` to turn it off.
+- Producer semantic notes and structured facts on Skill results, and a first-turn acquisition status for investigation requirements, so the agent reasons from the producer's units and row scope.
+
+### Changed
+
+- **Pi Agent Core is now the default analysis agent**, and answer drafts stream on it. External-issue triage and Self-Evolution review also run on Pi.
+- Existing providers and env-only setups migrate without action: the API surface, endpoint, model, and credential form stay the same, and recovered sessions keep their provider pin only when the target is unchanged.
+- The Claude and OpenAI engines remain a hidden fallback for this release through `SMARTPERFETTO_LEGACY_AGENT_RUNTIME`.
+- Provider settings are Pi-only in the UI. Switching a provider's API surface requires re-entering a key when the request host changes, so a stored key is never sent to another vendor.
+- Provider tuning and the `CLAUDE_*` / `OPENAI_*` limits now apply on Pi as `AGENT_MAX_TURNS`, `AGENT_QUICK_MAX_TURNS`, `AGENT_QUICK_PER_TURN_MS`, `AGENT_FULL_PER_TURN_MS`, `AGENT_CLASSIFIER_TIMEOUT_MS`, `SMARTPERFETTO_PI_MAX_BUDGET_USD`, and `SMARTPERFETTO_PI_EFFORT`. An explicit Pi setting wins.
+
+### Removed
+
+- OpenCode and Qoder runtimes. A provider that used them reports an explicit error asking for an Anthropic- or OpenAI-compatible endpoint.
+- The runtime declaration and claim-verification chain. Analysis now trusts Skill and SQL results and fixes acquisition at the source.
+
+### Fixed
+
+- Third-party Anthropic-compatible endpoints keep the thinking effort the previous engine sent. In the 11-case acceptance set, cumulative time fell from 43.9 to 13.2 minutes on GLM and from 37.0 to 25.6 minutes on DeepSeek.
+- A run that reaches its turn limit now writes a conclusion through the closeout turn. Acquisition previously consumed that turn, so such runs could end without one.
+- A long run no longer ends on an empty reply when its context fills up: acquisition stops and the closeout writes the conclusion.
+- A closeout or correction keeps the run's thinking level and the model's full output allowance, so thinking cannot truncate the conclusion.
+- A retried or restored private supplement stays out of browser storage.
+
+### Known limits
+
+- Real-credential acceptance covered GLM and DeepSeek only. Anthropic, OpenAI, Bedrock, and Vertex were not verified with real credentials.
+- `SMARTPERFETTO_EVIDENCE_FIRST` stays off by default; it did not pass its accuracy gates.
+- Synthesized Vertex models and Claude models behind a relay run without extended thinking on Pi.
+- The per-run cost cap applies only to models with known pricing, and one closeout call can still run after it is reached.
+- `enableSubAgents` and the light-model field have no effect on Pi. `max` effort acts as `high`.
+- With thinking off, DeepSeek occasionally ends a run after one sentence.
+- Claude Code login alone has never configured SmartPerfetto: a subscription-only user needs an API key.
+
 ## [1.17.0] - 2026-11-05
 
 ### Added
@@ -1126,7 +1305,14 @@ Detailed commit-level history is available via `git log`.
 - HTML report generation and CSV / JSON export.
 - AGPL v3.0 licensing throughout.
 
-[Unreleased]: https://github.com/Gracker/SmartPerfetto/compare/v1.14.0...HEAD
+[Unreleased]: https://github.com/Gracker/SmartPerfetto/compare/v1.21.1...HEAD
+[1.21.1]: https://github.com/Gracker/SmartPerfetto/compare/v1.20.3...v1.21.1
+[1.21.0]: https://github.com/Gracker/SmartPerfetto/compare/v1.20.3...v1.21.0
+[1.20.3]: https://github.com/Gracker/SmartPerfetto/compare/v1.20.1...v1.20.3
+[1.20.2]: https://github.com/Gracker/SmartPerfetto/compare/v1.20.1...v1.20.2
+[1.20.1]: https://github.com/Gracker/SmartPerfetto/compare/v1.20.0...v1.20.1
+[1.20.0]: https://github.com/Gracker/SmartPerfetto/compare/v1.19.1...v1.20.0
+[1.19.0]: https://github.com/Gracker/SmartPerfetto/compare/v1.18.1...v1.19.0
 [1.14.0]: https://github.com/Gracker/SmartPerfetto/compare/v1.13.0...v1.14.0
 [1.13.0]: https://github.com/Gracker/SmartPerfetto/compare/v1.12.1...v1.13.0
 [1.12.1]: https://github.com/Gracker/SmartPerfetto/compare/v1.12.0...v1.12.1

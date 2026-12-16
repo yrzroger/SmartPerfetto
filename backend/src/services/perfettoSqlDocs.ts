@@ -136,11 +136,52 @@ export function loadPerfettoSqlDocsAsset(): PerfettoSqlDocsAsset | null {
   }
 }
 
+/** Compact discovery card for Android event relations with source-specific time columns. */
+export function documentedAndroidEventSqlRows(): string[] {
+  return (loadPerfettoSqlDocsAsset()?.entries ?? []).flatMap(entry => {
+    if ((entry.type !== 'table' && entry.type !== 'view') ||
+      !entry.name.startsWith('android_') || !entry.name.endsWith('_events') || !entry.module) return [];
+    const columns = entry.columns?.map(column => column.name) ?? [];
+    // Skip conventional event schemas and metadata tables without event timestamps.
+    if (columns.includes('ts') || !columns.some(column => column.endsWith('_ts'))) return [];
+    const fields = columns.filter(column => /^[a-z]+_(ts|dur|type|action)$/.test(column));
+    return [`|${entry.name}=${entry.module}|${fields.join(',')}|`];
+  });
+}
+
 /** @internal Test seam. */
 export function clearPerfettoSqlDocsCache(): void {
   cachedAsset = undefined;
   cachedModuleMap = null;
   cachedRelationColumns = null;
+}
+
+// Keyed by the asset object, so a reloaded or substituted asset never reads a stale index.
+const relationDocIndexes = new WeakMap<PerfettoSqlDocsAsset, Map<string, PerfettoSqlDocEntry | null>>();
+
+/**
+ * The single documented table or view called `name` among trace-processor
+ * prelude built-ins (`prelude`) or stdlib module relations (`module`).
+ * Undefined when it is absent, documented more than once in that scope, or
+ * documented without columns.
+ */
+export function findPerfettoRelationDoc(
+  docs: PerfettoSqlDocsAsset,
+  name: string,
+  scope: 'prelude' | 'module',
+): PerfettoSqlDocEntry | undefined {
+  let index = relationDocIndexes.get(docs);
+  if (!index) {
+    index = new Map();
+    for (const entry of docs.entries) {
+      if ((entry.type !== 'table' && entry.type !== 'view') || !entry.name) continue;
+      const key = `${entry.package === 'prelude' ? 'prelude' : 'module'}:${entry.name.toLowerCase()}`;
+      index.set(key, index.has(key) ? null : entry);
+    }
+    relationDocIndexes.set(docs, index);
+  }
+  const entry = index.get(`${scope}:${name.toLowerCase()}`);
+  return entry?.columns?.length ? entry : undefined;
 }
 
 /**
@@ -254,6 +295,14 @@ export function searchPerfettoSqlDocs(
   query: string,
   options: { limit?: number; includePrivate?: boolean; type?: string; module?: string } = {},
 ): PerfettoSqlDocSearchResult[] {
+  return searchAllPerfettoSqlDocs(query, options).slice(0, options.limit ?? 30);
+}
+
+/** Ranked matches before pagination; callers must page their model-facing view. */
+export function searchAllPerfettoSqlDocs(
+  query: string,
+  options: {includePrivate?: boolean; type?: string; module?: string} = {},
+): PerfettoSqlDocSearchResult[] {
   const asset = loadPerfettoSqlDocsAsset();
   if (!asset || !query.trim()) return [];
 
@@ -277,7 +326,13 @@ export function searchPerfettoSqlDocs(
     || a.entry.name.localeCompare(b.entry.name)
     || a.entry.module.localeCompare(b.entry.module)
   );
-  return results.slice(0, options.limit ?? 30);
+  return results;
+}
+
+/** Exact public definition lookup. Multiple matches remain ambiguous, never first-match wins. */
+export function findPerfettoSqlDocDefinitions(locator: {name: string; module: string; type: string}): PerfettoSqlDocEntry[] {
+  return (loadPerfettoSqlDocsAsset()?.entries ?? []).filter(entry => entry.visibility !== 'private'
+    && !entry.name.startsWith('_') && entry.name === locator.name && entry.module === locator.module && entry.type === locator.type);
 }
 
 export function getPerfettoSqlModuleDoc(moduleName: string): PerfettoSqlModuleDoc | undefined {

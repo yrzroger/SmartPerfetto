@@ -52,18 +52,25 @@ describe('resolveAgentRuntimeSelection', () => {
   const originalAiEnabled = process.env.SMARTPERFETTO_AI_ENABLED;
   const originalExperimentalEnabled = process.env.SMARTPERFETTO_ENABLE_EXPERIMENTAL_AGENT_RUNTIME;
   const originalExperimentalRuntime = process.env.SMARTPERFETTO_EXPERIMENTAL_AGENT_RUNTIME;
+  // The no-provider default depends on Claude credentials in env (hasClaudeCredentials); isolate them.
+  const originalEnv = {...process.env};
 
   beforeEach(() => {
+    for (const key of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX']) {
+      delete process.env[key];
+    }
     provider = undefined;
     providerEnv = null;
     delete process.env.SMARTPERFETTO_AGENT_RUNTIME;
     delete process.env.SMARTPERFETTO_AI_ENABLED;
     delete process.env.SMARTPERFETTO_ENABLE_EXPERIMENTAL_AGENT_RUNTIME;
     delete process.env.SMARTPERFETTO_EXPERIMENTAL_AGENT_RUNTIME;
+    delete process.env.SMARTPERFETTO_LEGACY_AGENT_RUNTIME;
     jest.resetModules();
   });
 
   afterEach(() => {
+    process.env = {...originalEnv};
     if (originalRuntime === undefined) delete process.env.SMARTPERFETTO_AGENT_RUNTIME;
     else process.env.SMARTPERFETTO_AGENT_RUNTIME = originalRuntime;
     if (originalAiEnabled === undefined) delete process.env.SMARTPERFETTO_AI_ENABLED;
@@ -93,22 +100,54 @@ describe('resolveAgentRuntimeSelection', () => {
     });
   });
 
-  it('uses Claude Agent SDK by default when no provider, snapshot, or env runtime exists', async () => {
+  it('uses Pi Agent Core by default when no provider, snapshot, env runtime or Claude credentials exist', async () => {
     const { resolveAgentRuntimeSelection } = await import('../runtimeSelection');
     expect(resolveAgentRuntimeSelection()).toEqual({
-      kind: 'claude-agent-sdk',
+      kind: 'pi-agent-core',
       source: 'default',
     });
   });
 
-  it('uses explicit SMARTPERFETTO_AGENT_RUNTIME when no provider is active', async () => {
-    process.env.SMARTPERFETTO_AGENT_RUNTIME = 'openai-agents-sdk';
-
+  it('runs an env-only setup with Claude credentials on Pi', async () => {
+    process.env.ANTHROPIC_API_KEY = 'sk-ant-env-only';
     const { resolveAgentRuntimeSelection } = await import('../runtimeSelection');
-    expect(resolveAgentRuntimeSelection()).toMatchObject({
-      kind: 'openai-agents-sdk',
-      source: 'env',
+    expect(resolveAgentRuntimeSelection()).toEqual({
+      kind: 'pi-agent-core',
+      source: 'default',
     });
+  });
+
+  it.each(['claude-agent-sdk', 'openai-agents-sdk', 'opencode', 'qoder-agent-sdk', 'experimental-pi-agent-core'])(
+    'maps a retired SMARTPERFETTO_AGENT_RUNTIME=%s to Pi with one deprecation warning', async (value) => {
+      process.env.SMARTPERFETTO_AGENT_RUNTIME = value;
+      const logger = (await import('../../utils/logger')).default;
+      const warn = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+      try {
+        const { resolveAgentRuntimeSelection } = await import('../runtimeSelection');
+        expect(resolveAgentRuntimeSelection()).toEqual({kind: 'pi-agent-core', source: 'env'});
+        expect(resolveAgentRuntimeSelection(null)).toEqual({kind: 'pi-agent-core', source: 'env'});
+        expect(warn.mock.calls.filter(([, message]) => String(message).includes('SMARTPERFETTO_AGENT_RUNTIME'))).toHaveLength(1);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+  it('selects the hidden legacy runtime only through SMARTPERFETTO_LEGACY_AGENT_RUNTIME', async () => {
+    process.env.SMARTPERFETTO_LEGACY_AGENT_RUNTIME = 'claude-agent-sdk';
+    process.env.SMARTPERFETTO_AGENT_RUNTIME = 'openai-agents-sdk';
+    const { resolveAgentRuntimeSelection } = await import('../runtimeSelection');
+    // The old variable maps to the effective runtime, which the opt-in decides.
+    expect(resolveAgentRuntimeSelection(null)).toEqual({kind: 'claude-agent-sdk', source: 'env'});
+    // A recorded pin resolves through the same function.
+    expect(resolveAgentRuntimeSelection(null, 'pi-agent-core')).toEqual({kind: 'claude-agent-sdk', source: 'snapshot'});
+    delete process.env.SMARTPERFETTO_AGENT_RUNTIME;
+    expect(resolveAgentRuntimeSelection(null)).toEqual({kind: 'claude-agent-sdk', source: 'env'});
+  });
+
+  it('fails closed on an unknown legacy runtime opt-in', async () => {
+    process.env.SMARTPERFETTO_LEGACY_AGENT_RUNTIME = 'opencode';
+    const { resolveAgentRuntimeSelection } = await import('../runtimeSelection');
+    expect(() => resolveAgentRuntimeSelection(null)).toThrow('Unsupported SMARTPERFETTO_LEGACY_AGENT_RUNTIME="opencode"');
   });
 
   it('accepts public Pi agent-core through SMARTPERFETTO_AGENT_RUNTIME', async () => {
@@ -130,8 +169,9 @@ describe('resolveAgentRuntimeSelection', () => {
     };
 
     const { resolveAgentRuntimeSelection } = await import('../runtimeSelection');
+    // A recorded retired label keeps its precedence; its execution re-resolves to Pi.
     expect(resolveAgentRuntimeSelection(undefined, 'claude-agent-sdk')).toMatchObject({
-      kind: 'claude-agent-sdk',
+      kind: 'pi-agent-core',
       source: 'snapshot',
     });
   });
@@ -141,7 +181,7 @@ describe('resolveAgentRuntimeSelection', () => {
 
     const { resolveAgentRuntimeSelection } = await import('../runtimeSelection');
     expect(resolveAgentRuntimeSelection(null, 'claude-agent-sdk')).toEqual({
-      kind: 'claude-agent-sdk',
+      kind: 'pi-agent-core',
       source: 'snapshot',
     });
   });
@@ -156,7 +196,7 @@ describe('resolveAgentRuntimeSelection', () => {
 
     const { resolveAgentRuntimeSelection } = await import('../runtimeSelection');
     expect(resolveAgentRuntimeSelection(null)).toMatchObject({
-      kind: 'claude-agent-sdk',
+      kind: 'pi-agent-core',
       source: 'default',
     });
   });
@@ -172,7 +212,7 @@ describe('resolveAgentRuntimeSelection', () => {
 
     const { resolveAgentRuntimeSelection } = await import('../runtimeSelection');
     expect(resolveAgentRuntimeSelection(null)).toEqual({
-      kind: 'openai-agents-sdk',
+      kind: 'pi-agent-core',
       source: 'env',
     });
   });
@@ -232,65 +272,14 @@ describe('resolveAgentRuntimeSelection', () => {
     );
   });
 
-  it('keeps experimental runtime values out of public SMARTPERFETTO_AGENT_RUNTIME', async () => {
-    process.env.SMARTPERFETTO_AGENT_RUNTIME = 'experimental-pi-agent-core';
-    process.env.SMARTPERFETTO_ENABLE_EXPERIMENTAL_AGENT_RUNTIME = '1';
-    process.env.SMARTPERFETTO_EXPERIMENTAL_AGENT_RUNTIME = 'experimental-pi-agent-core';
-
-    const { resolveAgentRuntimeSelection } = await import('../runtimeSelection');
-    expect(() => resolveAgentRuntimeSelection(null)).toThrow(
-      'Unsupported SMARTPERFETTO_AGENT_RUNTIME="experimental-pi-agent-core"',
-    );
-  });
-
-  it('keeps experimental OpenCode out of public SMARTPERFETTO_AGENT_RUNTIME', async () => {
-    process.env.SMARTPERFETTO_AGENT_RUNTIME = 'experimental-opencode';
+  it('ignores the retired experimental runtime switches', async () => {
     process.env.SMARTPERFETTO_ENABLE_EXPERIMENTAL_AGENT_RUNTIME = '1';
     process.env.SMARTPERFETTO_EXPERIMENTAL_AGENT_RUNTIME = 'experimental-opencode';
 
     const { resolveAgentRuntimeSelection } = await import('../runtimeSelection');
-    expect(() => resolveAgentRuntimeSelection(null)).toThrow(
-      'Unsupported SMARTPERFETTO_AGENT_RUNTIME="experimental-opencode"',
-    );
-  });
-
-  it('requires the hidden experiment enable flag before selecting the experimental runtime', async () => {
-    process.env.SMARTPERFETTO_EXPERIMENTAL_AGENT_RUNTIME = 'experimental-pi-agent-core';
-
-    const { resolveAgentRuntimeSelection } = await import('../runtimeSelection');
-    expect(() => resolveAgentRuntimeSelection(null)).toThrow(
-      'SMARTPERFETTO_EXPERIMENTAL_AGENT_RUNTIME requires SMARTPERFETTO_ENABLE_EXPERIMENTAL_AGENT_RUNTIME=1',
-    );
-  });
-
-  it('selects the hidden experimental runtime only after provider, snapshot, and public env fallbacks', async () => {
-    process.env.SMARTPERFETTO_ENABLE_EXPERIMENTAL_AGENT_RUNTIME = '1';
-    process.env.SMARTPERFETTO_EXPERIMENTAL_AGENT_RUNTIME = 'experimental-pi-agent-core';
-
-    const { resolveAgentRuntimeSelection } = await import('../runtimeSelection');
-    expect(resolveAgentRuntimeSelection(null)).toEqual({
-      kind: 'experimental-pi-agent-core',
-      source: 'env',
-    });
-    expect(resolveAgentRuntimeSelection(null, 'claude-agent-sdk')).toEqual({
-      kind: 'claude-agent-sdk',
-      source: 'snapshot',
-    });
-  });
-
-  it('selects the hidden experimental OpenCode runtime only behind the shared experiment gate', async () => {
-    process.env.SMARTPERFETTO_ENABLE_EXPERIMENTAL_AGENT_RUNTIME = '1';
-    process.env.SMARTPERFETTO_EXPERIMENTAL_AGENT_RUNTIME = 'experimental-opencode';
-
-    const { resolveAgentRuntimeSelection } = await import('../runtimeSelection');
-    expect(resolveAgentRuntimeSelection(null)).toEqual({
-      kind: 'experimental-opencode',
-      source: 'env',
-    });
-    expect(resolveAgentRuntimeSelection(null, 'openai-agents-sdk')).toEqual({
-      kind: 'openai-agents-sdk',
-      source: 'snapshot',
-    });
+    expect(resolveAgentRuntimeSelection(null)).toEqual({kind: 'pi-agent-core', source: 'default'});
+    delete process.env.SMARTPERFETTO_ENABLE_EXPERIMENTAL_AGENT_RUNTIME;
+    expect(resolveAgentRuntimeSelection(null)).toEqual({kind: 'pi-agent-core', source: 'default'});
   });
 
   it('lets an active Provider Manager runtime win over the hidden experimental env', async () => {
@@ -311,7 +300,8 @@ describe('resolveAgentRuntimeSelection', () => {
     });
   });
 
-  it('passes the resolved Claude runtime selection snapshot into the runtime instance', async () => {
+  it('passes the resolved legacy Claude runtime selection snapshot into the runtime instance', async () => {
+    process.env.SMARTPERFETTO_LEGACY_AGENT_RUNTIME = 'claude-agent-sdk';
     const claudeRuntime = createMockOrchestrator('claude');
     const createClaudeRuntime = jest.fn(() => claudeRuntime);
     jest.doMock('../engines/claude', () => ({ createClaudeRuntime }));
@@ -325,12 +315,13 @@ describe('resolveAgentRuntimeSelection', () => {
     expect(createClaudeRuntime).toHaveBeenCalledWith(
       traceProcessorService,
       undefined,
-      { kind: 'claude-agent-sdk', source: 'default' },
+      { kind: 'claude-agent-sdk', source: 'env' },
     );
   });
 
   it('blocks runtime creation while leaving runtime selection inspectable when AI is disabled', async () => {
     process.env.SMARTPERFETTO_AI_ENABLED = 'false';
+    process.env.SMARTPERFETTO_LEGACY_AGENT_RUNTIME = 'claude-agent-sdk';
     const claudeRuntime = createMockOrchestrator('claude');
     const createClaudeRuntime = jest.fn(() => claudeRuntime);
     jest.doMock('../engines/claude', () => ({ createClaudeRuntime }));
@@ -340,7 +331,7 @@ describe('resolveAgentRuntimeSelection', () => {
 
     expect(resolveAgentRuntimeSelection()).toEqual({
       kind: 'claude-agent-sdk',
-      source: 'default',
+      source: 'env',
     });
     expect(() => createAgentOrchestrator({ traceProcessorService })).toThrow('AI is disabled');
     expect(createClaudeRuntime).not.toHaveBeenCalled();
@@ -427,73 +418,7 @@ describe('resolveAgentRuntimeSelection', () => {
     }
   });
 
-  it('passes provider-isolated env overlay into the public OpenCode runtime', async () => {
-    provider = {
-      id: 'provider-opencode',
-      name: 'OpenCode Provider',
-      type: 'custom',
-      connection: { agentRuntime: 'opencode' },
-    };
-    providerEnv = {
-      SMARTPERFETTO_AGENT_RUNTIME: 'opencode',
-      OPENAI_BASE_URL: 'https://provider-opencode.example/v1',
-      OPENAI_MODEL: 'opencode-provider-model',
-      SMARTPERFETTO_OPENCODE_SDK_MODULE_PATH: '/provider/opencode-sdk.mjs',
-      SMARTPERFETTO_OPENCODE_PROJECT_DIR: '/provider/opencode-project',
-      SMARTPERFETTO_OPENCODE_MCP_COMMAND_JSON: '["node","provider-mcp.js"]',
-    };
-    const originalProcessOpenCodeProject = process.env.SMARTPERFETTO_OPENCODE_PROJECT_DIR;
-    const originalProcessPiModule = process.env.SMARTPERFETTO_PI_AGENT_CORE_MODULE_PATH;
-    process.env.SMARTPERFETTO_OPENCODE_PROJECT_DIR = '/process/opencode';
-    process.env.SMARTPERFETTO_PI_AGENT_CORE_MODULE_PATH = '/process/pi-agent-core.mjs';
-    const openCodeRuntime = createMockOrchestrator('opencode');
-    const OpenCodeRuntime = jest.fn((_input: any, _options: any) => openCodeRuntime);
-    jest.doMock('../engines/opencode/openCodeRuntime', () => ({ OpenCodeRuntime }));
-
-    try {
-      const traceProcessorService = { kind: 'trace-processor' } as any;
-      const { createAgentOrchestrator } = await import('../runtimeSelection');
-      const orchestrator = createAgentOrchestrator({
-        traceProcessorService,
-        providerId: 'provider-opencode',
-      });
-
-      expect(orchestrator).toBe(openCodeRuntime);
-      expectDirectUpdateEvents(orchestrator);
-      const [runtimeInput, runtimeOptions] = OpenCodeRuntime.mock.calls[0] as any[];
-      expect(runtimeInput.selection).toMatchObject({
-        kind: 'opencode',
-        source: 'provider',
-        providerId: 'provider-opencode',
-      });
-      expect(runtimeOptions.env.SMARTPERFETTO_OPENCODE_PROJECT_DIR)
-        .toBe('/provider/opencode-project');
-      expect(runtimeOptions.env.SMARTPERFETTO_OPENCODE_MCP_COMMAND_JSON)
-        .toBe('["node","provider-mcp.js"]');
-      expect(runtimeOptions.env.SMARTPERFETTO_PI_AGENT_CORE_MODULE_PATH).toBeUndefined();
-    } finally {
-      if (originalProcessOpenCodeProject === undefined) delete process.env.SMARTPERFETTO_OPENCODE_PROJECT_DIR;
-      else process.env.SMARTPERFETTO_OPENCODE_PROJECT_DIR = originalProcessOpenCodeProject;
-      if (originalProcessPiModule === undefined) delete process.env.SMARTPERFETTO_PI_AGENT_CORE_MODULE_PATH;
-      else process.env.SMARTPERFETTO_PI_AGENT_CORE_MODULE_PATH = originalProcessPiModule;
-      jest.dontMock('../engines/opencode/openCodeRuntime');
-    }
-  });
-
-  it('creates the hidden experimental runtime as the direct orchestrator', async () => {
-    process.env.SMARTPERFETTO_ENABLE_EXPERIMENTAL_AGENT_RUNTIME = '1';
-    process.env.SMARTPERFETTO_EXPERIMENTAL_AGENT_RUNTIME = 'experimental-pi-agent-core';
-
-    const traceProcessorService = { kind: 'trace-processor' } as any;
-    const { createAgentOrchestrator } = await import('../runtimeSelection');
-    const orchestrator = createAgentOrchestrator({ traceProcessorService, providerId: null });
-
-    expect(orchestrator).not.toBeUndefined();
-    expect((orchestrator as any).constructor?.name).toBe('PiAgentCoreRuntime');
-    expectDirectUpdateEvents(orchestrator);
-  });
-
-  it('creates the hidden experimental OpenCode runtime as the direct orchestrator', async () => {
+  it('creates Pi, not a retired experimental runtime, when the experimental switch is still set', async () => {
     process.env.SMARTPERFETTO_ENABLE_EXPERIMENTAL_AGENT_RUNTIME = '1';
     process.env.SMARTPERFETTO_EXPERIMENTAL_AGENT_RUNTIME = 'experimental-opencode';
 
@@ -501,8 +426,7 @@ describe('resolveAgentRuntimeSelection', () => {
     const { createAgentOrchestrator } = await import('../runtimeSelection');
     const orchestrator = createAgentOrchestrator({ traceProcessorService, providerId: null });
 
-    expect(orchestrator).not.toBeUndefined();
-    expect((orchestrator as any).constructor?.name).toBe('OpenCodeRuntime');
+    expect((orchestrator as any).constructor?.name).toBe('PiAgentCoreRuntime');
     expectDirectUpdateEvents(orchestrator);
   });
 

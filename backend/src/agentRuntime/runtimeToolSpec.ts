@@ -2,12 +2,9 @@
 // Copyright (C) 2024-2026 Gracker (Chris)
 // This file is part of SmartPerfetto. See LICENSE for details.
 
-import {
-  tool as createClaudeSdkTool,
-  type SdkMcpToolDefinition,
-} from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import {isPlaceholderToolString} from './toolArgPlaceholders';
+import {projectRuntimeToolEventPayload} from '../services/security/runtimeToolEventProjection';
 import type {RunAuthorizationCheck} from './runAuthorizationFence';
 import type { McpToolExposure } from '../types/sparkContracts';
 import type {RunManifestAttributionSink} from '../types/selfEvolution';
@@ -33,9 +30,64 @@ export type {
   RuntimeToolScheduling,
 } from './runtimeToolConcurrency';
 
-type ClaudeSdkToolHandler = SdkMcpToolDefinition['handler'];
-export type RuntimeToolResult = Awaited<ReturnType<ClaudeSdkToolHandler>>;
-export type RuntimeToolAnnotations = NonNullable<SdkMcpToolDefinition['annotations']>;
+// The tool result and annotation shapes are the MCP protocol's `CallToolResult`
+// and `ToolAnnotations`, declared here so the shared tool layer depends on no
+// agent SDK. A runtime adapter hands them to its SDK unchanged.
+
+interface RuntimeToolContentAnnotations {
+  audience?: Array<'user' | 'assistant'>;
+  priority?: number;
+  lastModified?: string;
+}
+
+interface RuntimeToolContentBase {
+  annotations?: RuntimeToolContentAnnotations;
+  _meta?: Record<string, unknown>;
+}
+
+type RuntimeToolContentBlock =
+  | RuntimeToolContentBase & {type: 'text'; text: string}
+  | RuntimeToolContentBase & {type: 'image' | 'audio'; data: string; mimeType: string}
+  | {
+    type: 'resource_link';
+    uri: string;
+    name: string;
+    title?: string;
+    description?: string;
+    mimeType?: string;
+    size?: number;
+    annotations?: RuntimeToolContentAnnotations;
+    icons?: Array<{src: string; mimeType?: string; sizes?: string[]; theme?: 'light' | 'dark'}>;
+    _meta?: {[key: string]: unknown};
+  }
+  | RuntimeToolContentBase & {
+    type: 'resource';
+    resource:
+      | {uri: string; mimeType?: string; _meta?: Record<string, unknown>; text: string}
+      | {uri: string; mimeType?: string; _meta?: Record<string, unknown>; blob: string};
+  };
+
+/** An MCP `CallToolResult`: what every SmartPerfetto tool handler returns. */
+export interface RuntimeToolResult {
+  [key: string]: unknown;
+  _meta?: {
+    [key: string]: unknown;
+    progressToken?: string | number;
+    'io.modelcontextprotocol/related-task'?: {taskId: string};
+  };
+  content: RuntimeToolContentBlock[];
+  structuredContent?: Record<string, unknown>;
+  isError?: boolean;
+}
+
+/** MCP `ToolAnnotations`: behaviour hints a runtime may pass to its model host. */
+export interface RuntimeToolAnnotations {
+  title?: string;
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+}
 
 export interface RuntimeToolExtra {
   runtime?: string;
@@ -63,6 +115,8 @@ export type RuntimeToolHandler = (
  * acquisition.
  */
 export type RuntimeToolEvidenceEffect = 'none' | 'read_existing' | 'background' | 'acquire';
+/** Server registration metadata; never an authorization capability or a model argument. */
+export type RuntimeToolRole = 'final_candidate_submission';
 
 export interface SharedToolSpec {
   name: string;
@@ -75,6 +129,7 @@ export interface SharedToolSpec {
   annotations?: RuntimeToolAnnotations;
   concurrency?: RuntimeToolConcurrencyPolicy;
   evidenceEffect?: RuntimeToolEvidenceEffect;
+  role?: RuntimeToolRole;
 }
 
 const TIMED_SHARED_TOOL_HANDLER = Symbol('TIMED_SHARED_TOOL_HANDLER');
@@ -114,12 +169,42 @@ function resolveRuntimeToolTimingSink(
   }
 }
 
-export interface ClaudeSdkToolLike {
+/**
+ * One tool body before registration: its name, description, input shape,
+ * annotations and handler. `defineRuntimeTool` builds it; the registry turns it
+ * into a `SharedToolSpec` with the exposure and evidence policy of the call site.
+ */
+export interface RuntimeToolDefinition {
   name: string;
   description: string;
   inputSchema: z.ZodRawShape;
   annotations?: RuntimeToolAnnotations;
   handler: (args: Record<string, unknown>, extra: RuntimeToolExtra) => Promise<RuntimeToolResult>;
+}
+
+/** The parsed arguments of an input shape, one required key per field (optional fields may be undefined). */
+export type RuntimeToolInput<Shape extends z.ZodRawShape> = {
+  [K in keyof Shape]: Shape[K] extends {_output: infer O} ? O : never;
+} & {};
+
+/**
+ * Define a tool body from its input shape. The handler's arguments are typed
+ * from the shape; the result is a plain definition with no runtime binding.
+ */
+export function defineRuntimeTool<Shape extends z.ZodRawShape>(
+  name: string,
+  description: string,
+  inputSchema: Shape,
+  handler: (args: RuntimeToolInput<Shape>, extra: unknown) => Promise<RuntimeToolResult>,
+  extras?: {annotations?: RuntimeToolAnnotations},
+): RuntimeToolDefinition {
+  return {
+    name,
+    description,
+    inputSchema,
+    handler: handler as RuntimeToolDefinition['handler'],
+    annotations: extras?.annotations,
+  };
 }
 
 export const RUNTIME_TOOL_DESCRIPTION_MAX_CHARS = 1000;
@@ -357,7 +442,12 @@ export function withRuntimeToolConcurrency(
     const suppressObservation = timingSinkResolution.kind === 'suppressed' || observation.kind === 'suppressed';
     const activityRecorder = !suppressObservation && observation.kind === 'available' ? observation.recorder : undefined;
     let activity: RuntimeActivitySpan | undefined;
-    try { activity = activityRecorder?.startToolActivity(timedSpec.name, args); } catch { /* Observability only. */ }
+    const observedArgs = projectRuntimeToolEventPayload(timedSpec.role, {params: args}).params;
+    try {
+      // The redacted documents cannot establish exact argument equality.
+      if (timedSpec.role === 'final_candidate_submission') activityRecorder?.markActivityPartial();
+      activity = activityRecorder?.startToolActivity(timedSpec.name, observedArgs);
+    } catch { /* Observability only. */ }
     const execute = async () => {
       try {
         const result = await coordinator.run({
@@ -469,8 +559,9 @@ export function withRuntimeToolGuard(
   return {...spec, handler};
 }
 
-export function isClaudeSdkToolLike(value: unknown): value is ClaudeSdkToolLike {
-  const toolLike = value as Partial<ClaudeSdkToolLike>;
+// Typed callers cannot pass a malformed body; this guards forced casts.
+function isRuntimeToolDefinition(value: unknown): value is RuntimeToolDefinition {
+  const toolLike = value as Partial<RuntimeToolDefinition>;
   return !!toolLike
     && typeof toolLike.name === 'string'
     && typeof toolLike.description === 'string'
@@ -479,47 +570,42 @@ export function isClaudeSdkToolLike(value: unknown): value is ClaudeSdkToolLike 
     && typeof toolLike.handler === 'function';
 }
 
-export function sharedToolSpecFromClaudeSdkTool(
+export function sharedToolSpecFromRuntimeToolDefinition(
   name: string,
-  sdkTool: unknown,
+  definition: RuntimeToolDefinition,
   exposure: McpToolExposure,
-  extras: Pick<SharedToolSpec, 'summary' | 'requires' | 'concurrency' | 'evidenceEffect'> = {},
+  extras: Pick<SharedToolSpec, 'summary' | 'requires' | 'concurrency' | 'evidenceEffect' | 'role'> = {},
 ): SharedToolSpec {
-  if (!isClaudeSdkToolLike(sdkTool)) {
-    throw new Error(`Cannot build shared tool spec for ${name}: unsupported SDK descriptor shape`);
+  if (!isRuntimeToolDefinition(definition)) {
+    throw new Error(`Cannot build shared tool spec for ${name}: unsupported tool definition shape`);
   }
   return withRuntimeToolTiming({
     name,
-    description: sdkTool.description,
+    description: definition.description,
     exposure,
-    inputSchema: sdkTool.inputSchema,
-    handler: sdkTool.handler,
-    annotations: sdkTool.annotations,
+    inputSchema: definition.inputSchema,
+    handler: definition.handler,
+    annotations: definition.annotations,
     ...extras,
   });
 }
 
-export function createClaudeSdkToolFromSharedSpec(
-  spec: SharedToolSpec,
-): SdkMcpToolDefinition {
+/**
+ * The spec with its one timing receipt, and a handler a runtime adapter hands
+ * to its SDK in the spec's place. The handler delegates to the timed spec and
+ * is itself marked timed, so a descriptor built from it and converted back into
+ * a shared spec is not timed a second time.
+ */
+export function delegateRuntimeToolHandler(spec: SharedToolSpec): {
+  spec: SharedToolSpec;
+  handler: (args: Record<string, unknown>, extra: unknown) => Promise<RuntimeToolResult>;
+} {
   const timedSpec = withRuntimeToolTiming(spec);
-  const handler: ClaudeSdkToolHandler & TimedRuntimeToolHandler = async (args, extra) => timedSpec.handler(
-    args as Record<string, unknown>,
-    normalizeRuntimeToolExtra(extra),
+  const handler = Object.assign(
+    async (args: Record<string, unknown>, extra: unknown) => timedSpec.handler(args, normalizeRuntimeToolExtra(extra)),
+    {[TIMED_SHARED_TOOL_HANDLER]: true as const},
   );
-  // SDK -> shared conversion may wrap this descriptor again; this bridge already delegates timing.
-  handler[TIMED_SHARED_TOOL_HANDLER] = true;
-  const sdkTool = createClaudeSdkTool(
-    timedSpec.name,
-    timedSpec.description,
-    timedSpec.inputSchema,
-    handler,
-    timedSpec.annotations ? { annotations: timedSpec.annotations } : undefined,
-  );
-  return Object.assign(sdkTool, {
-    inputSchema: timedSpec.inputSchema,
-    annotations: timedSpec.annotations,
-  });
+  return {spec: timedSpec, handler};
 }
 
 /** Detect open `z.record(z.string(), z.any())` argument containers. */
@@ -576,6 +662,37 @@ export function createJsonSchemaFromZodRawShape(
   return sanitizeToolJsonSchema(jsonSchema) as Record<string, unknown>;
 }
 
+/** SDK strict conversion copies optional-field descriptions onto both the
+ * nullable wrapper and its child. Keep the wrapper's identical annotation once.
+ * Only JSON-schema positions are visited; instance data is never interpreted. */
+export function deduplicateNullableSchemaDescriptions<T>(schema: T): T {
+  const schemaMaps = new Set(['properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas']);
+  const schemaArrays = new Set(['anyOf', 'oneOf', 'allOf', 'prefixItems']);
+  const schemaSingles = new Set(['additionalProperties', 'additionalItems', 'unevaluatedProperties',
+    'unevaluatedItems', 'contains', 'propertyNames', 'not', 'if', 'then', 'else']);
+  const walk = (value: unknown, redundantDescription?: string): unknown => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    const record = value as Record<string, unknown>;
+    const nullable = Array.isArray(record.anyOf) && record.anyOf.some(branch =>
+      branch && typeof branch === 'object' && (branch as {type?: unknown}).type === 'null');
+    return Object.fromEntries(Object.entries(record).flatMap(([key, child]) => {
+      if (key === 'description' && child === redundantDescription) return [];
+      if (schemaMaps.has(key) && child && typeof child === 'object' && !Array.isArray(child)) {
+        return [[key, Object.fromEntries(Object.entries(child).map(([name, nested]) => [name, walk(nested)]))]];
+      }
+      if (schemaArrays.has(key) && Array.isArray(child)) return [[key, child.map(nested =>
+        walk(nested, key === 'anyOf' && nullable && typeof record.description === 'string' ? record.description : undefined))]];
+      if (key === 'items') return [[key, Array.isArray(child) ? child.map(nested => walk(nested)) : walk(child)]];
+      if (key === 'dependencies' && child && typeof child === 'object' && !Array.isArray(child)) {
+        return [[key, Object.fromEntries(Object.entries(child).map(([name, nested]) =>
+          [name, Array.isArray(nested) ? nested : walk(nested)]))]];
+      }
+      return [[key, schemaSingles.has(key) ? walk(child) : child]];
+    }));
+  };
+  return walk(schema) as T;
+}
+
 function parseJsonContainerString(value: string): unknown {
   const trimmed = value.trim();
   if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) {
@@ -594,6 +711,15 @@ function parseJsonContainerString(value: string): unknown {
  * input shape, top-level optional fields holding one are dropped before the
  * handler sees them; required fields and nested values are left to the handler.
  */
+const literalRuntimeStringFields = new WeakSet<object>();
+
+/** Opt a text-data field out of selector placeholder coercion. Apply after
+ * optional()/describe(); the marker stays private and never enters JSON schema. */
+export function preserveRuntimeLiteralStrings<T extends z.ZodType>(field: T): T {
+  literalRuntimeStringFields.add(field);
+  return field;
+}
+
 function dropOptionalPlaceholders(
   args: Record<string, unknown>,
   inputSchema: z.ZodRawShape,
@@ -601,6 +727,7 @@ function dropOptionalPlaceholders(
   return Object.fromEntries(Object.entries(args).filter(([key, value]) => {
     const field = inputSchema[key];
     if (!field || (value !== null && !isPlaceholderToolString(value))) return true;
+    if (typeof value === 'string' && literalRuntimeStringFields.has(field)) return true;
     return !z.safeParse(field, undefined).success;
   }));
 }
@@ -641,9 +768,11 @@ function normalizeRuntimeToolArgValue(value: unknown, inputSchema?: z.ZodRawShap
   }
 
   return Object.fromEntries(
-    Object.entries(value).map(([key, nested]) => [key,
-      typeof nested === 'string' && requiresStringInput(inputSchema?.[key])
-        ? nested : normalizeRuntimeToolArgValue(nested)]),
+    Object.entries(value).map(([key, nested]) => {
+      const field = inputSchema?.[key];
+      const literal = typeof nested === 'string' && requiresStringInput(field);
+      return [key, literal ? nested : normalizeRuntimeToolArgValue(nested)];
+    }),
   );
 }
 

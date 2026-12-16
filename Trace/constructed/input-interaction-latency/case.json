@@ -50,7 +50,7 @@
     "generator_version": 1,
     "seed": "input-interaction-latency-v1",
     "output": "Trace/.generated/constructed/input-interaction-latency/trace.pftrace",
-    "runtime_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d"
+    "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
   },
   "coverage": {
     "skills": [
@@ -109,10 +109,12 @@
         "source_file": "backend/skills/atomic/battery_doze_state_timeline.skill.yaml",
         "parameters": {},
         "required_steps": [
+          "doze_state_summary",
           "deep_idle_intervals",
           "light_idle_intervals"
         ],
         "required_sql_steps": [
+          "doze_state_summary",
           "deep_idle_intervals",
           "light_idle_intervals"
         ],
@@ -122,7 +124,8 @@
         "semantic_step": "deep_idle_intervals",
         "required_columns": [
           "ts",
-          "dur_sec"
+          "dur_sec",
+          "deep_idle_state"
         ],
         "required_marker": "SmartPerfetto::CASE::input-interaction-latency"
       },

@@ -146,6 +146,7 @@ export interface AgentDrivenReportData {
       contradictingEvidence: any[];
     }>;
     conclusion: string;
+    conclusionEvidence?: import('../types/analysisDelivery').AnalysisConclusionEvidence;
     sceneTimeline?: import('../types/sceneTimeline').SceneTimelineView;
     sceneReport?: import('../agent/core/orchestratorTypes').AnalysisResult['sceneReport'];
     turnIntent?: import('../agent/core/orchestratorTypes').AnalysisResult['turnIntent'];
@@ -170,6 +171,7 @@ export interface AgentDrivenReportData {
     terminationMessage?: string;
     analysisReceipt?: AnalysisReceipt;
     uiActionProposals?: UiActionProposalV1[];
+    runSupplements?: import('../types/runSupplementContract').RunSupplementRecord[];
   };
   hypotheses: Array<{
     id: string;
@@ -2043,6 +2045,14 @@ ${REPORT_DOCUMENT_NO_SCRIPT}
     return this.markdownToHtml(answer);
   }
 
+  private renderConclusionBody(body: string, language: OutputLanguage,
+    measurements?: import('../types/analysisDelivery').AnalysisConclusionEvidence): string {
+    const summary = measurements ? `
+      <div class="answer-box">${this.formatAnswer(measurements.markdown)}</div>
+      <h3>${localize(language, '模型分析', 'Model analysis')}</h3>` : '';
+    return `${summary}<div class="answer-box">${this.formatAnswer(body)}</div>`;
+  }
+
   /**
    * Format cell value for display
    */
@@ -3702,6 +3712,7 @@ ${REPORT_DOCUMENT_NO_SCRIPT}
     const { traceId, query, result, hypotheses, dialogue, conversationTimeline, timestamp, queryHistory, conclusionHistory } = data;
     const outputLanguage = data.outputLanguage ?? this.getOutputLanguage();
     const evidencePresentation = this.projectReportEvidence(result);
+    const investigationLines = investigationStatusLines(evidencePresentation?.deliveryAssurance ?? undefined, outputLanguage);
     const htmlLang = outputLanguage === 'en' ? 'en' : 'zh-CN';
     const locale = this.getReportLocale(outputLanguage);
     const dataEnvelopes = this.prepareAgentDrivenEnvelopes(data.dataEnvelopes || []);
@@ -4191,10 +4202,12 @@ ${REPORT_DOCUMENT_NO_SCRIPT}
     </div>
 
     ${this.renderAnalysisReceiptSection(result.analysisReceipt, outputLanguage)}
+    ${this.renderRunSupplementProvenance(result.runSupplements, outputLanguage)}
     ${renderSceneTimelineHtml({timeline: result.sceneTimeline, reference: result.sceneReport, outputLanguage, backendBaseUrl: data.backendBaseUrl})}
-    <div class="section">
+    ${investigationLines.length || evidencePresentation?.investigationAssessment?.requirements.length ||
+      evidencePresentation?.investigationAssessment?.evidenceRecords?.length ? `<div class="section">
       <h2 class="section-title">${localize(outputLanguage, '系统调查范围与证据', 'System investigation scope and evidence')}</h2>
-      ${investigationStatusLines(evidencePresentation?.deliveryAssurance ?? undefined, outputLanguage).map(line => `<p>${this.escapeHtml(line)}</p>`).join('')}
+      ${investigationLines.map(line => `<p>${this.escapeHtml(line)}</p>`).join('')}
       ${evidencePresentation?.investigationAssessment?.requirements.length ? `
       <details><summary>${localize(outputLanguage, '查看全部调查维度与证据引用', 'All investigation dimensions and evidence references')}</summary>
         <table><thead><tr>
@@ -4231,7 +4244,7 @@ ${REPORT_DOCUMENT_NO_SCRIPT}
             ${this.escapeHtml(row.captureId)} [${row.rowIndex}] / ${this.escapeHtml(row.artifactId ?? row.evidenceRefId ?? '')}</td>
         </tr>`).join('')}</tbody></table>
       </details>` : ''}
-    </div>
+    </div>` : ''}
     ${this.renderUiActionProposalsSection(result.uiActionProposals, outputLanguage)}
 
     <div class="section">
@@ -4280,17 +4293,13 @@ ${REPORT_DOCUMENT_NO_SCRIPT}
     <div class="section">
       <h2 class="section-title">${localize(outputLanguage, '分析结论', 'Analysis Conclusion')}</h2>
       ${(conclusionHistory && conclusionHistory.length > 1)
-        ? conclusionHistory.map(ch => `
+        ? conclusionHistory.map((ch, index) => `
       <div style="margin-bottom: 16px;">
         <div style="font-size: 13px; font-weight: 600; color: #374151; margin-bottom: 6px; padding: 4px 8px; background: #f3f4f6; border-radius: 4px; display: inline-block;">${localize(outputLanguage, `第 ${ch.turn} 轮 · 置信度 ${(ch.confidence * 100).toFixed(0)}%`, `Turn ${ch.turn} · Confidence ${(ch.confidence * 100).toFixed(0)}%`)}</div>
-        <div class="answer-box">
-          ${this.formatAnswer(ch.conclusion)}
-        </div>
+        ${this.renderConclusionBody(ch.conclusion, outputLanguage,
+          index === conclusionHistory.length - 1 && ch.conclusion === result.conclusion ? result.conclusionEvidence : undefined)}
       </div>`).join('')
-        : `
-      <div class="answer-box">
-        ${this.formatAnswer(result.conclusion)}
-      </div>`}
+        : this.renderConclusionBody(result.conclusion, outputLanguage, result.conclusionEvidence)}
     </div>
 
     ${evidencePresentation ? this.renderConclusionClaimSourcesSection({claims: evidencePresentation.claims}, dataEnvelopes,
@@ -4414,6 +4423,18 @@ ${REPORT_DOCUMENT_NO_SCRIPT}
 ${REPORT_DOCUMENT_NO_SCRIPT}
 </body>
 </html>`;
+  }
+
+  /** Provenance only: how many supplements entered the run, never their text. */
+  private renderRunSupplementProvenance(
+    supplements: AgentDrivenReportData['result']['runSupplements'],
+    outputLanguage: OutputLanguage,
+  ): string {
+    const count = supplements?.length ?? 0;
+    if (count === 0) return '';
+    return `<div class="section"><p>${this.escapeHtml(localize(outputLanguage,
+      `本次分析在运行过程中收到 ${count} 条用户补充说明，均已进入 Agent 上下文。`,
+      `${count} user supplement(s) entered the agent's context while this analysis was running.`))}</p></div>`;
   }
 
   private renderAnalysisReceiptSection(
@@ -5308,9 +5329,14 @@ ${REPORT_DOCUMENT_NO_SCRIPT}
     const supportSummary = Array.from(supportCounts.entries())
       .map(([key, count]) => `${key}: ${count}`)
       .join(' · ');
+    // A new answer carries no declared claims: only its identity resolution is
+    // shown, with no claim-verification line. Stored claim records still render.
+    const claimRecords = Boolean(verification) || Boolean(claimSupport?.length);
     // The same claim-count line the CLI prints, then the raw per-status distribution as provenance.
-    const statusLine = claimVerificationStatusLine(summarizeClaimVerification(verification), outputLanguage) ??
-      localize(outputLanguage, '断言核验: 未核验', 'Claim verification: not checked');
+    const statusLine = claimRecords
+      ? claimVerificationStatusLine(summarizeClaimVerification(verification), outputLanguage) ??
+        localize(outputLanguage, '断言核验: 未核验', 'Claim verification: not checked')
+      : undefined;
     const supportById = this.uniqueReportClaimEntries(claimSupport ?? [], claim => claim.claimId);
     const issueRows = (verification?.issues || []).map(issue => `
       <tr>
@@ -5353,8 +5379,9 @@ ${REPORT_DOCUMENT_NO_SCRIPT}
 
     return `
     <div class="section">
-      <h2 class="section-title">${localize(outputLanguage, '断言验证结果', 'Claim Verification')}</h2>
-      <div class="claim-source-note">${this.escapeHtml(statusLine)}</div>
+      <h2 class="section-title">${claimRecords ? localize(outputLanguage, '断言验证结果', 'Claim Verification')
+        : localize(outputLanguage, '身份解析', 'Identity Resolution')}</h2>
+      ${statusLine ? `<div class="claim-source-note">${this.escapeHtml(statusLine)}</div>` : ''}
       ${supportSummary ? `<div class="claim-source-note">${this.escapeHtml(localize(outputLanguage,
         `服务器核验状态分布：${supportSummary}`, `Server verification status distribution: ${supportSummary}`))}</div>` : ''}
       ${claimDetails ? `<div class="claim-source-note">${localize(outputLanguage,

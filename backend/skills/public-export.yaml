@@ -10,18 +10,18 @@ excluded_runtime_paths:
 fixture_manifest_source: backend/skills/public-fixtures.yaml
 official_perfetto:
   repository: https://github.com/google/perfetto
-  tag: v59.1
-  commit: 1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d
+  tag: v59.2
+  commit: 66737606c948d6c46aa14f72d62254b7b98e1c63
   rpc_api_version: 14
   stdlib_tree: 5a9a1eb9ef4de45444fa2445820405456215c01e
   official_skill_reference: ai/skills/perfetto/SKILL-template.md
   official_skill_role: gap_check_only
 runtime_perfetto:
   repository: https://github.com/google/perfetto
-  reported_version: v59.1
-  revision: 1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d
+  reported_version: v59.2
+  revision: 29152f8a351a694abdb6c67cda65084d319b808a
   rpc_api_version: 14
-  stdlib_tree: 5a9a1eb9ef4de45444fa2445820405456215c01e
+  stdlib_tree: 6efbf40e33f16491d1a03dd5fb62feb6f106adc3
 sql_fragments:
   backend/skills/fragments/scene_response_marker_facts.sql:
     disposition: exported
@@ -50,6 +50,9 @@ sql_fragments:
   backend/skills/fragments/scene_screen_facts.sql:
     disposition: exported
     destination: references/generated/runtime/fragments/scene_screen_facts.sql
+  backend/skills/fragments/scrolling_frame_system_spans.sql:
+    disposition: exported
+    destination: references/generated/runtime/fragments/scrolling_frame_system_spans.sql
   backend/skills/fragments/system_thread_state_spans.sql:
     disposition: exported
     destination: references/generated/runtime/fragments/system_thread_state_spans.sql
@@ -92,9 +95,18 @@ sql_fragments:
   backend/skills/fragments/effective_target_processes.sql:
     disposition: exported
     destination: references/generated/runtime/fragments/effective_target_processes.sql
+  backend/skills/fragments/binder_pool_activity.sql:
+    disposition: exported
+    destination: references/generated/runtime/fragments/binder_pool_activity.sql
+  backend/skills/fragments/system_target_threads.sql:
+    disposition: exported
+    destination: references/generated/runtime/fragments/system_target_threads.sql
   backend/skills/fragments/buffer_tx_frame_production.sql:
     disposition: exported
     destination: references/generated/runtime/fragments/buffer_tx_frame_production.sql
+  backend/skills/fragments/camera_frame_observations.sql:
+    disposition: exported
+    destination: references/generated/runtime/fragments/camera_frame_observations.sql
   backend/skills/fragments/flutter_process_identity.sql:
     disposition: exported
     destination: references/generated/runtime/fragments/flutter_process_identity.sql
@@ -179,6 +191,9 @@ sql_fragments:
   backend/skills/fragments/thread_states_quadrant.sql:
     disposition: exported
     destination: references/generated/runtime/fragments/thread_states_quadrant.sql
+  backend/skills/fragments/scoped_panel_counter.sql:
+    disposition: exported
+    destination: references/generated/runtime/fragments/scoped_panel_counter.sql
   backend/skills/fragments/vsync_config.sql:
     disposition: exported
     destination: references/generated/runtime/fragments/vsync_config.sql
@@ -203,6 +218,9 @@ sql_fragments:
   backend/skills/fragments/cpu_cluster_load.sql:
     disposition: exported
     destination: references/generated/runtime/fragments/cpu_cluster_load.sql
+  backend/skills/fragments/linux_perf_counter_deltas.sql:
+    disposition: exported
+    destination: references/generated/runtime/fragments/linux_perf_counter_deltas.sql
 vendor_overrides:
   backend/skills/vendors/honor/startup.override.yaml:
     disposition: exported
@@ -252,6 +270,11 @@ skills:
     workflow: cpu-scheduling
     disposition: exported
     destination: references/generated/skills/thread_preemption_handoffs_in_range.md
+  runnable_cpu_occupancy_in_range:
+    source: backend/skills/atomic/runnable_cpu_occupancy_in_range.skill.yaml
+    workflow: cpu-scheduling
+    disposition: exported
+    destination: references/generated/skills/runnable_cpu_occupancy_in_range.md
   thread_cpu_placement_timeline:
     source: backend/skills/atomic/thread_cpu_placement_timeline.skill.yaml
     workflow: cpu-scheduling
@@ -357,6 +380,11 @@ skills:
     workflow: anr-blocking
     disposition: exported
     destination: references/generated/skills/binder_in_range.md
+  binder_pool_saturation_in_range:
+    source: backend/skills/atomic/binder_pool_saturation_in_range.skill.yaml
+    workflow: anr-blocking
+    disposition: exported
+    destination: references/generated/skills/binder_pool_saturation_in_range.md
   binder_root_cause:
     source: backend/skills/atomic/binder_root_cause.skill.yaml
     workflow: anr-blocking
@@ -1357,6 +1385,11 @@ skills:
     workflow: rendering-pipeline
     disposition: exported
     destination: references/generated/skills/pipeline_android_view_software.md
+  pipeline_aosp_standard:
+    source: backend/skills/pipelines/aosp_standard.skill.yaml
+    workflow: rendering-pipeline
+    disposition: exported
+    destination: references/generated/skills/pipeline_aosp_standard.md
   pipeline_android_view_standard_blast:
     source: backend/skills/pipelines/android_view_standard_blast.skill.yaml
     workflow: rendering-pipeline
@@ -1392,6 +1425,11 @@ skills:
     workflow: rendering-pipeline
     disposition: exported
     destination: references/generated/skills/pipeline_compose_standard.md
+  pipeline_flutter_surfaceview:
+    source: backend/skills/pipelines/flutter_surfaceview.skill.yaml
+    workflow: rendering-pipeline
+    disposition: exported
+    destination: references/generated/skills/pipeline_flutter_surfaceview.md
   pipeline_flutter_surfaceview_impeller:
     source: backend/skills/pipelines/flutter_surfaceview_impeller.skill.yaml
     workflow: rendering-pipeline
@@ -1452,6 +1490,11 @@ skills:
     workflow: rendering-pipeline
     disposition: exported
     destination: references/generated/skills/pipeline_surface_control_api.md
+  pipeline_surfaceview:
+    source: backend/skills/pipelines/surfaceview.skill.yaml
+    workflow: rendering-pipeline
+    disposition: exported
+    destination: references/generated/skills/pipeline_surfaceview.md
   pipeline_surfaceview_blast:
     source: backend/skills/pipelines/surfaceview_blast.skill.yaml
     workflow: rendering-pipeline
@@ -1467,6 +1510,11 @@ skills:
     workflow: rendering-pipeline
     disposition: exported
     destination: references/generated/skills/pipeline_variable_refresh_rate.md
+  pipeline_video_playback:
+    source: backend/skills/pipelines/video_playback.skill.yaml
+    workflow: rendering-pipeline
+    disposition: exported
+    destination: references/generated/skills/pipeline_video_playback.md
   pipeline_video_overlay_hwc:
     source: backend/skills/pipelines/video_overlay_hwc.skill.yaml
     workflow: rendering-pipeline
@@ -1498,6 +1546,9 @@ skills:
     disposition: exported
     destination: references/generated/skills/pipeline_webview_textureview_custom.md
 strategies:
+  backend/strategies/perfetto-chat.template.md:
+    disposition: product-only
+    reason: SmartPerfetto Pi host instructions for its Viewer focus and restricted chat tools
   backend/strategies/scene-reconstruction.strategy.md:
     disposition: product-only
     reason: SmartPerfetto issued scene-run proposal and verification lifecycle
@@ -1525,9 +1576,15 @@ strategies:
   backend/strategies/prompt-scene-reconstruction-query-en.template.md:
     disposition: product-only
     reason: SmartPerfetto scene button task input
+  backend/strategies/prompt-scene-evidence-bounded.template.md:
+    disposition: product-only
+    reason: SmartPerfetto product-run entry evidence for a bounded question
   backend/strategies/prompt-scene-evidence.template.md:
     disposition: product-only
     reason: SmartPerfetto product-owned scene entry evidence prompt segment
+  backend/strategies/prompt-selected-evidence.template.md:
+    disposition: product-only
+    reason: SmartPerfetto product-owned selected interval capture and metric prompt segment
   backend/strategies/prompt-analysis-correction-en.template.md:
     disposition: product-only
     reason: SmartPerfetto structured candidate recovery protocol
@@ -1540,30 +1597,51 @@ strategies:
   backend/strategies/prompt-analysis-turn-intent-source-need.template.md:
     disposition: product-only
     reason: SmartPerfetto intent classification of the source depth a codebase-aware run needs
-  backend/strategies/prompt-conclusion-contract-schema.template.md:
+  backend/strategies/prompt-lookup-sql-schema-tool-description.template.md:
     disposition: product-only
-    reason: SmartPerfetto conclusion declarations and captured evidence identifiers
+    reason: SmartPerfetto SQL schema discovery tool response and pagination contract
   backend/strategies/prompt-conversation-evidence-context.template.md:
     disposition: product-only
     reason: SmartPerfetto conversation artifact retention and authorization
+  backend/strategies/prompt-run-supplement-intent.template.md:
+    disposition: product-only
+    reason: SmartPerfetto in-run supplement classification protocol
+  backend/strategies/prompt-run-supplement-message-en.template.md:
+    disposition: product-only
+    reason: SmartPerfetto in-run supplement user-input framing
+  backend/strategies/prompt-run-supplement-message-zh.template.md:
+    disposition: product-only
+    reason: SmartPerfetto in-run supplement user-input framing
+  backend/strategies/prompt-run-supplement-closeout-en.template.md:
+    disposition: product-only
+    reason: SmartPerfetto in-run supplement closeout delivery section
+  backend/strategies/prompt-run-supplement-closeout-zh.template.md:
+    disposition: product-only
+    reason: SmartPerfetto in-run supplement closeout delivery section
   backend/strategies/prompt-conversation-supplement-en.template.md:
     disposition: product-only
     reason: SmartPerfetto next-turn supplemental input and authorization
   backend/strategies/prompt-conversation-supplement-zh.template.md:
     disposition: product-only
     reason: SmartPerfetto next-turn supplemental input and authorization
-  backend/strategies/prompt-final-semantic-assessment.template.md:
-    disposition: product-only
-    reason: SmartPerfetto finalization semantic assessment protocol
   backend/strategies/prompt-turn-policy.template.md:
     disposition: product-only
     reason: SmartPerfetto resolved turn policy and source authorization
+  backend/strategies/prompt-answer-guidance.template.md:
+    disposition: product-only
+    reason: SmartPerfetto runtime answer writing guidance for plain assistant answers
+  backend/strategies/prompt-scrolling-delivery.template.md:
+    disposition: product-only
+    reason: SmartPerfetto split presentation of measured scrolling results and model explanations
   backend/strategies/source-anchor-normalization.yaml:
     disposition: product-only
     reason: SmartPerfetto trace-anchor normalization and ranking for its source locate tool
   backend/strategies/source-depth-policy.yaml:
     disposition: product-only
     reason: SmartPerfetto per-run source tool budgets by requested depth
+  backend/strategies/stdlib-column-semantics.yaml:
+    disposition: product-only
+    reason: SmartPerfetto execute_sql stdlibColumnDocs overlay of stdlib column units and meanings
   backend/strategies/anr.strategy.md:
     workflow: anr-blocking
     disposition: exported
@@ -1659,6 +1737,10 @@ strategies:
     workflow: rendering-pipeline
     disposition: exported
     destination: references/generated/knowledge/knowledge-rendering-pipeline.template.md
+  backend/strategies/knowledge-rendering-outputs.template.md:
+    workflow: rendering-pipeline
+    disposition: exported
+    destination: references/generated/knowledge/knowledge-rendering-outputs.template.md
   backend/strategies/knowledge-startup-root-causes.template.md:
     workflow: startup
     disposition: exported
@@ -1739,18 +1821,15 @@ strategies:
   backend/strategies/prompt-investigation-findings.template.md:
     disposition: product-only
     reason: SmartPerfetto typed-turn finding presentation and runtime strategy discovery
+  backend/strategies/prompt-investigation-acquisition.template.md:
+    disposition: product-only
+    reason: SmartPerfetto run-start investigation requirement acquisition status
   backend/strategies/prompt-reasoning-nudge-en.template.md:
     disposition: product-only
     reason: SmartPerfetto MCP data-tool result reasoning reminder (English)
   backend/strategies/prompt-reasoning-nudge-zh.template.md:
     disposition: product-only
     reason: SmartPerfetto MCP data-tool result reasoning reminder (Chinese)
-  backend/strategies/prompt-draft-declaration-diagnostics-tool-description.template.md:
-    disposition: product-only
-    reason: SmartPerfetto draft diagnostic MCP tool over authorized product evidence captures
-  backend/strategies/prompt-draft-declaration-diagnostics-feedback.template.md:
-    disposition: product-only
-    reason: SmartPerfetto draft diagnostic result guidance over authorized product evidence captures
   backend/strategies/prompt-invoke-skill-tool-description.template.md:
     disposition: product-only
     reason: SmartPerfetto MCP artifact projection and exact process handoff guidance
@@ -1796,12 +1875,6 @@ strategies:
   backend/strategies/prompt-final-report-correction-system-zh.template.md:
     disposition: product-only
     reason: SmartPerfetto final-report runtime orchestration
-  backend/strategies/prompt-native-declaration-completion-en.template.md:
-    disposition: product-only
-    reason: SmartPerfetto native conclusion declaration delivery orchestration
-  backend/strategies/prompt-native-declaration-completion-zh.template.md:
-    disposition: product-only
-    reason: SmartPerfetto native conclusion declaration delivery orchestration
   backend/strategies/prompt-native-output-completion-en.template.md:
     disposition: product-only
     reason: SmartPerfetto native output-limit delivery recovery orchestration
@@ -1823,12 +1896,6 @@ strategies:
   backend/strategies/prompt-find-codebase-files-tool-description.template.md:
     disposition: product-only
     reason: SmartPerfetto on-demand codebase file-find MCP tool contract
-  backend/strategies/prompt-relation-proposal-recovery-en.template.md:
-    disposition: product-only
-    reason: SmartPerfetto native evidence relation candidate recovery protocol
-  backend/strategies/prompt-relation-proposal-recovery-zh.template.md:
-    disposition: product-only
-    reason: SmartPerfetto native evidence relation candidate recovery protocol
   backend/strategies/prompt-final-report-missing-sections-en.template.md:
     disposition: product-only
     reason: SmartPerfetto runtime, session, case, language, or codebase orchestration
@@ -1910,6 +1977,9 @@ strategies:
   backend/strategies/prompt-runtime-sql-pitfalls-zh.template.md:
     disposition: product-only
     reason: SmartPerfetto runtime memory and SQL retry orchestration
+  backend/strategies/prompt-sql-related-columns-hint.template.md:
+    disposition: product-only
+    reason: SmartPerfetto failed-query schemaDiagnostic recovery hint
   backend/strategies/prompt-sql-evidence-guidance.template.md:
     disposition: product-only
     reason: SmartPerfetto Skill and MCP evidence acquisition contract
@@ -2039,46 +2109,4 @@ strategies:
     workflow: trace-overview
     disposition: exported
     destination: references/generated/strategies/knowledge-perfetto-sql.template.md
-pipeline_docs:
-  docs/rendering_pipelines/S01_rendering_types_overview.md:
-    disposition: exported
-    destination: references/generated/pipelines/docs/S01_rendering_types_overview.md
-  docs/rendering_pipelines/S02_aosp_standard_type.md:
-    disposition: exported
-    destination: references/generated/pipelines/docs/S02_aosp_standard_type.md
-  docs/rendering_pipelines/S03_surfaceview_type.md:
-    disposition: exported
-    destination: references/generated/pipelines/docs/S03_surfaceview_type.md
-  docs/rendering_pipelines/S04_textureview_type.md:
-    disposition: exported
-    destination: references/generated/pipelines/docs/S04_textureview_type.md
-  docs/rendering_pipelines/S05_mixed_rendering_type.md:
-    disposition: exported
-    destination: references/generated/pipelines/docs/S05_mixed_rendering_type.md
-  docs/rendering_pipelines/S06_multi_window_type.md:
-    disposition: exported
-    destination: references/generated/pipelines/docs/S06_multi_window_type.md
-  docs/rendering_pipelines/S07_software_offscreen_type.md:
-    disposition: exported
-    destination: references/generated/pipelines/docs/S07_software_offscreen_type.md
-  docs/rendering_pipelines/S08_native_graphics_type.md:
-    disposition: exported
-    destination: references/generated/pipelines/docs/S08_native_graphics_type.md
-  docs/rendering_pipelines/S09_webview_type.md:
-    disposition: exported
-    destination: references/generated/pipelines/docs/S09_webview_type.md
-  docs/rendering_pipelines/S10_flutter_type.md:
-    disposition: exported
-    destination: references/generated/pipelines/docs/S10_flutter_type.md
-  docs/rendering_pipelines/S11_camera_type.md:
-    disposition: exported
-    destination: references/generated/pipelines/docs/S11_camera_type.md
-  docs/rendering_pipelines/S12_video_overlay_hwc_type.md:
-    disposition: exported
-    destination: references/generated/pipelines/docs/S12_video_overlay_hwc_type.md
-  docs/rendering_pipelines/S13_game_type.md:
-    disposition: exported
-    destination: references/generated/pipelines/docs/S13_game_type.md
-  docs/rendering_pipelines/S14_react_native_type.md:
-    disposition: exported
-    destination: references/generated/pipelines/docs/S14_react_native_type.md
+pipeline_docs: {}

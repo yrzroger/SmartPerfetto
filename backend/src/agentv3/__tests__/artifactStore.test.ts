@@ -6,9 +6,11 @@ import {describe, expect, it} from '@jest/globals';
 import {createRuntimePerformanceRecorder} from '../../agentRuntime/runtimePerformance';
 import {createRuntimePerformanceScope} from '../../agentRuntime/runtimePerformanceContext';
 import {buildTraceProcessorQueryProvenance} from '../../services/traceProcessorConnectionModel';
-import {sanitizeQueryReview} from '../../types/queryReviewContract';
+import {sanitizeQueryReview, SQL_EXECUTION_CONTEXTS} from '../../types/queryReviewContract';
 import {ArtifactStore, EVIDENCE_RETENTION_CELLS_ENV, RETAINED_EVIDENCE_CAPTURE_CEILING} from '../artifactStore';
+import {MODEL_ROW_PAGE_MAX_BYTES} from '../../agentRuntime/runtimeLimits';
 import {captureEvidenceTable} from '../../services/evidence/evidenceCapture';
+import {attachInvestigationEvidence} from '../../services/evidence/investigationEvidenceLedger';
 import {MAX_EVIDENCE_READ_REFERENCES} from '../../services/evidence/evidenceReadView';
 import type {EvidenceScopeProvenanceV1} from '../../types/identityContract';
 
@@ -27,12 +29,26 @@ describe('ArtifactStore evidence retention', () => {
   const readView = (store: ArtifactStore) => store.createEvidenceReadView({
     ownerKey: 'owner', allowedTraces: [{traceId: 'trace', traceSide: 'current'}]});
 
+  it('reports evidence availability from the backing capture rather than an empty page or restored flags', () => {
+    const store = new ArtifactStore();
+    const id = storeCaptured(store, 1, 2);
+    const available = {captureRows: 'available', columnUnits: 'unknown', registeredMetricBinding: 'absent'};
+    expect(store.fetch(id, 'rows', 20, 5)).toMatchObject({rows: [], totalRows: 2, hasMore: false, modelEvidence: available});
+    const snapshot = JSON.parse(JSON.stringify(store.serialize()));
+    snapshot[0].modelEvidence = {captureRows: 'available', columnUnits: 'available', registeredMetricBinding: 'present'};
+    const restored = ArtifactStore.fromSnapshot(snapshot);
+    expect(restored.fetch(id, 'summary')).toMatchObject({modelEvidence: {
+      captureRows: 'unavailable', columnUnits: 'unknown', registeredMetricBinding: 'unknown'}});
+    expect(JSON.stringify(store.serialize())).not.toContain('modelEvidence');
+    expect(JSON.stringify(restored.serialize())).not.toContain('modelEvidence');
+  });
+
   it('answers a citation to the first evidence of a long run', async () => {
     // A real run produced 55 artifacts against a 50-entry payload cache; its
     // conclusion cited art-2 and art-4, which the cache had already dropped, so
     // the verifier reported those claims as unsupported. Witness retention is a
     // separate budget from the payload cache and must survive that eviction.
-    const store = new ArtifactStore();
+    const store = new ArtifactStore(50);
     const first = storeCaptured(store, 1);
     for (let index = 2; index <= 80; index += 1) storeCaptured(store, index);
 
@@ -40,6 +56,23 @@ describe('ArtifactStore evidence retention', () => {
     const [resolved] = await readView(store).resolveReferences([
       {key: 'k', reference: {artifactId: first}, requiredColumns: []}]);
     expect(resolved).toMatchObject({status: 'resolved'});
+  });
+
+  it('keeps early payloads readable across a long multi-step investigation with the default capacity', () => {
+    const store = new ArtifactStore();
+    const first = storeCaptured(store, 1, 3);
+    for (let index = 2; index <= 180; index += 1) storeCaptured(store, index);
+    expect(store.fetch(first, 'summary')).toMatchObject({id: first, rowCount: 3});
+    expect(store.fetch(first, 'rows', 1, 1)).toMatchObject({rows: [{rowIndex: 1, values: [1]}], totalRows: 3, hasMore: true});
+    expect(store.size).toBe(180);
+  });
+
+  it('still bounds payload retention at the configured capacity independently of witnesses', () => {
+    const store = new ArtifactStore(3);
+    const first = storeCaptured(store, 1);
+    for (let index = 2; index <= 4; index += 1) storeCaptured(store, index);
+    expect(store.size).toBe(3);
+    expect(store.fetch(first, 'summary')).toBeUndefined();
   });
 
   it('retains at least what one conclusion may cite', () => {
@@ -139,6 +172,8 @@ describe('ArtifactStore evidence retention', () => {
       }), {evidenceRefId: 'second'});
 
       expect(store.fetch(first, 'summary')).not.toHaveProperty('columnUnits');
+      expect(store.fetch(first, 'summary')).toMatchObject({modelEvidence: {
+        captureRows: 'unavailable', columnUnits: 'unknown', registeredMetricBinding: 'unknown'}});
       expect(store.fetch(second, 'summary')).toMatchObject({columnUnits: {busy_pct: '%'}});
     } finally {
       delete process.env[EVIDENCE_RETENTION_CELLS_ENV];
@@ -147,6 +182,124 @@ describe('ArtifactStore evidence retention', () => {
 });
 
 describe('ArtifactStore', () => {
+  it.each([0, 3])('keeps private binding and empty/partial capture facts identical across artifact surfaces: rows=%s', rowCount => {
+    const store = new ArtifactStore();
+    const data = {columns: ['start', 'end', 'duration', 'status'],
+      rows: Array.from({length: rowCount}, (_, index) => [index, index + 1, 1, 'partial'])};
+    const witness = captureEvidenceTable(data, {duration: {unit: 'ns',
+      origin: {kind: 'skill_literal', definitionFingerprint: 'private-definition'}}});
+    attachInvestigationEvidence(witness, {skillId: 'custom_producer', stepId: 'root', traceId: 'trace',
+      definitionFingerprint: 'private-definition', selectedSqlHash: 'private-sql',
+      declaration: {window: {start: 'start', end: 'end'}, metrics: [{domain: 'fixture', metric_id: 'custom.metric',
+        value: 'duration', unit: 'ns', status: 'status'}]}});
+    // The public skill label cannot confer or erase the witness's actual binding.
+    const id = store.store({skillId: 'execute_sql', data, executionStatus: rowCount ? 'observed' : 'empty',
+      traceProvenance: {traceId: 'trace', traceSide: 'current'} as never});
+    store.registerEvidenceCapture(id, witness, {evidenceRefId: 'evidence-custom'});
+    const expected = {captureRows: rowCount ? 'available' : 'empty', columnUnits: 'available', registeredMetricBinding: 'present'};
+    for (const result of [store.generateSummary(id), store.generateCompactSummary(id),
+      store.fetch(id, 'summary'), store.fetch(id, 'rows', 100, 1), store.fetch(id, 'full')]) {
+      expect(result).toMatchObject({modelEvidence: expected});
+      expect(JSON.stringify(result)).not.toMatch(/private-definition|private-sql|proofEligible|verified/);
+    }
+    expect(store.fetch(id, 'rows', 100, 1)).toMatchObject({rows: [], totalRows: rowCount});
+    const otherStore = ArtifactStore.fromSnapshot(JSON.parse(JSON.stringify(store.serialize())));
+    expect(otherStore.fetch(id, 'rows')).toMatchObject({modelEvidence: {
+      captureRows: 'unavailable', columnUnits: 'unknown', registeredMetricBinding: 'unknown'}});
+  });
+
+  it('does not treat a capped full fetch as a complete or empty capture', () => {
+    const store = new ArtifactStore();
+    const data = {columns: ['value'], rows: Array.from({length: ArtifactStore.MAX_FULL_ROWS + 1}, (_, i) => [i])};
+    const id = store.store({skillId: 'raw', data});
+    store.registerEvidenceCapture(id, captureEvidenceTable(data), {evidenceRefId: 'large'});
+    expect(store.fetch(id, 'full')).toMatchObject({truncated: true, totalRows: data.rows.length,
+      modelEvidence: {captureRows: 'available', columnUnits: 'unknown', registeredMetricBinding: 'absent'}});
+    expect(store.fetch(id, 'full').data.rows).toHaveLength(ArtifactStore.MAX_FULL_ROWS);
+  });
+
+  it('bounds rows and full fetches by serialized bytes and pages on with nextOffset', () => {
+    const store = new ArtifactStore();
+    // ~10 KiB per row: a 50-row page of such per-frame rows is what filled a 200k context.
+    const wide = 'x'.repeat(10 * 1024);
+    const rows = Array.from({length: 50}, (_, i) => [i, wide]);
+    const id = store.store({skillId: 'wide', data: {columns: ['frame', 'detail'], rows}});
+
+    const first = store.fetch(id, 'rows', 0, 50);
+    expect(Buffer.byteLength(JSON.stringify(first.rows))).toBeLessThanOrEqual(MODEL_ROW_PAGE_MAX_BYTES + 1024);
+    expect(first).toMatchObject({totalRows: 50, offset: 0, limit: 50, hasMore: true});
+    expect(first.returnedRows).toBe(first.rows.length);
+    expect(first.returnedRows).toBeLessThan(50);
+    expect(first.nextOffset).toBe(first.returnedRows);
+
+    // Following nextOffset visits every row exactly once.
+    const seen: number[] = [];
+    let page = first;
+    while (true) {
+      seen.push(...page.rows.map((row: {rowIndex: number}) => row.rowIndex));
+      if (!page.hasMore) break;
+      page = store.fetch(id, 'rows', page.nextOffset, 50);
+    }
+    expect(seen).toEqual(rows.map((_, i) => i));
+    expect(page).not.toHaveProperty('nextOffset');
+
+    const full = store.fetch(id, 'full');
+    expect(full).toMatchObject({truncated: true, totalRows: 50, returnedRows: full.data.rows.length});
+    expect(full.data.rows.length).toBeLessThan(50);
+  });
+
+  it('keeps one oversized row per page and leaves small pages untouched', () => {
+    const store = new ArtifactStore();
+    const huge = 'y'.repeat(MODEL_ROW_PAGE_MAX_BYTES * 2);
+    const id = store.store({skillId: 'huge', data: {columns: ['detail'], rows: [[huge], [huge]]}});
+    expect(store.fetch(id, 'rows', 0, 2)).toMatchObject({returnedRows: 1, hasMore: true, nextOffset: 1});
+
+    const small = store.store({skillId: 'small', data: {columns: ['v'], rows: [[1], [2], [3]]}});
+    const page = store.fetch(small, 'rows', 0, 2);
+    expect(page).toMatchObject({returnedRows: 2, hasMore: true, nextOffset: 2});
+    expect(store.fetch(small, 'full')).not.toHaveProperty('truncated');
+  });
+
+  it('formats large issued ns values exactly once on the visible sample and requested page', () => {
+    const store = new ArtifactStore();
+    const origin = {kind: 'skill_literal' as const, definitionFingerprint: 'thermal-window-v1', skillId: 'thermal'};
+    const columns = ['start_ts', 'end_ts', 'dur_ns', 'unknown_ts', 'unfinished'];
+    const rows = [[394346114098058, 394356114098058, 10_000_000_000, 394346114098058, -1],
+      [394356114098058, 394366114098058, 10_000_000_000, 394356114098058, null]];
+    const id = store.store({skillId: 'thermal', data: {columns, rows}});
+    store.registerEvidenceCapture(id, captureEvidenceTable({columns, rows}, {
+      start_ts: {origin, unit: 'ns'}, end_ts: {origin, unit: 'ns'}, dur_ns: {origin, unit: 'ns'}, unfinished: {origin, unit: 'ns'},
+    }), {evidenceRefId: 'thermal-window'});
+    const expected = {start_ts: '394346.114098058', end_ts: '394356.114098058', dur_ns: '10'};
+    expect(store.generateSummary(id)?.sampleTimeSeconds).toEqual(expected);
+    expect(store.generateCompactSummary(id)?.previewTimeSeconds).toEqual(expected);
+    const page = store.fetch(id, 'rows', 1, 1);
+    expect(page.rowTimeSeconds).toEqual([{rowIndex: 1, seconds: {
+      start_ts: '394356.114098058', end_ts: '394366.114098058', dur_ns: '10'}}]);
+    expect(Number(page.rowTimeSeconds[0].seconds.end_ts) - Number(page.rowTimeSeconds[0].seconds.start_ts)).toBe(10);
+    expect(page.rows[0].values).toEqual(rows[1]);
+    expect(store.fetch(id, 'full').rowTimeSeconds[0].seconds).toEqual(expected);
+    expect(store.fetch(id, 'rows', 10, 1)).not.toHaveProperty('rowTimeSeconds');
+    const snapshot = JSON.parse(JSON.stringify(store.serialize()));
+    expect(JSON.stringify(snapshot)).not.toMatch(/TimeSeconds/);
+    expect(ArtifactStore.fromSnapshot(snapshot).generateSummary(id)).not.toHaveProperty('sampleTimeSeconds');
+    expect(rows[0][0]).toBe(394346114098058);
+  });
+
+  it('does not format unknown units, unsafe integers or changed cells as authoritative times', () => {
+    const store = new ArtifactStore();
+    const data = {columns: ['ts', 'value'], rows: [[Number.MAX_SAFE_INTEGER + 1, 0.5]]};
+    const id = store.store({skillId: 'fixture', data});
+    const origin = {kind: 'skill_literal' as const, definitionFingerprint: 'fixture'};
+    store.registerEvidenceCapture(id, captureEvidenceTable(data, {ts: {origin, unit: 'ns'}, value: {origin, unit: 'ns'}}),
+      {evidenceRefId: 'unsafe'});
+    expect(store.fetch(id, 'rows')).not.toHaveProperty('rowTimeSeconds');
+    const other = store.store({skillId: 'fixture', data: {columns: ['ts'], rows: [[1]]}});
+    store.registerEvidenceCapture(other, captureEvidenceTable({columns: ['ts'], rows: [[2]]}, {ts: {origin, unit: 'ns'}}),
+      {evidenceRefId: 'changed'});
+    expect(store.generateSummary(other)).not.toHaveProperty('sampleTimeSeconds');
+  });
+
   it('projects live producer units on every fetch surface without persisting them', () => {
     const store = new ArtifactStore();
     const origin = {kind: 'skill_literal' as const, definitionFingerprint: 'artifact-v1', skillId: 'fixture'};
@@ -159,11 +312,13 @@ describe('ArtifactStore', () => {
 
     for (const projection of [store.generateSummary(id), store.generateCompactSummary(id),
       store.fetch(id, 'summary'), store.fetch(id, 'rows'), store.fetch(id, 'full')]) {
-      expect(projection).toMatchObject({columnUnits: {ttid_ms: 'ms', busy_pct: '%'}});
+      expect(projection).toMatchObject({columnUnits: {ttid_ms: 'ms', busy_pct: '%'}, modelEvidence: {
+        captureRows: 'available', columnUnits: 'available', registeredMetricBinding: 'absent'}});
       expect(projection.columnUnits).not.toHaveProperty('ambiguous_pct');
     }
     const snapshot = JSON.parse(JSON.stringify(store.serialize()));
     expect(JSON.stringify(snapshot)).not.toContain('columnUnits');
+    expect(JSON.stringify(snapshot)).not.toContain('modelEvidence');
     const restored = ArtifactStore.fromSnapshot(snapshot);
     for (const projection of [restored.generateSummary(id), restored.generateCompactSummary(id),
       restored.fetch(id, 'summary'), restored.fetch(id, 'rows'), restored.fetch(id, 'full')]) {
@@ -409,7 +564,7 @@ describe('ArtifactStore', () => {
     );
   });
 
-  it('projects a bounded query review ref while preserving full review data', () => {
+  it.each([...SQL_EXECUTION_CONTEXTS, undefined])('projects a bounded query review ref with context %s while preserving full data', executionContext => {
     const store = new ArtifactStore();
     const queryReview = sanitizeQueryReview({
       schemaVersion: 1,
@@ -447,6 +602,7 @@ describe('ArtifactStore', () => {
       )),
       observedExecution: {
         executed: true,
+        ...(executionContext === undefined ? {} : {executionContext}),
         executableSql: `SELECT ${'column, '.repeat(300)} 1`,
         durationMs: 42,
         rowCount: 147,
@@ -478,6 +634,8 @@ describe('ArtifactStore', () => {
       expect(projected).not.toHaveProperty('filters');
       expect(projected).not.toHaveProperty('outputShape');
       expect(projected).not.toHaveProperty('guardrails');
+      if (executionContext === undefined) expect(projected?.observedExecution).not.toHaveProperty('executionContext');
+      else expect(projected?.observedExecution.executionContext).toBe(executionContext);
       expect(Buffer.byteLength(JSON.stringify(projected))).toBeLessThan(1_500);
     }
     expect(compact.queryReview?.limitations).toHaveLength(2);
@@ -487,6 +645,8 @@ describe('ArtifactStore', () => {
     expect(full.queryReview.guardrails).toHaveLength(16);
     expect(full.queryReview.limitations).toHaveLength(12);
     expect(full.queryReview.observedExecution.executableSql).toContain('SELECT');
+    if (executionContext === undefined) expect(full.queryReview.observedExecution).not.toHaveProperty('executionContext');
+    else expect(full.queryReview.observedExecution.executionContext).toBe(executionContext);
   });
 });
 

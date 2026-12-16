@@ -3,6 +3,7 @@
 
 import type {ConclusionContractClaimReference} from '../../agent/core/conclusionContract';
 import type {DataEnvelope} from '../../types/dataContract';
+import {EVIDENCE_READ_MAX_ELAPSED_MS} from '../../agentRuntime/runtimeLimits';
 import {isPlainJsonObject} from '../../utils/isPlainJsonObject';
 import {wholeResultRowPredicate} from './scopedRowIdentity';
 import {buildInvestigationEvidenceSnapshot, type InvestigationEvidenceSnapshot,
@@ -53,6 +54,8 @@ export interface EvidenceLocatorDetail {
 const MAX_LOCATOR_DETAIL_COLUMNS = 32;
 export interface EvidenceReadView {
   investigationEvidence?(): InvestigationEvidenceSnapshot;
+  /** Product-only catalog of this run's retained Skill results. Row reads still use resolveReferences. */
+  currentSkillResults?(skillId: string, stepIds: readonly string[]): readonly CapturedEvidenceRecord[];
   resolveReferences(requests: readonly EvidenceReadRequest[], signal?: AbortSignal): Promise<readonly EvidenceReadResolution[]>;
 }
 export interface EvidenceReadBudget {maxReferences: number; maxScannedRows: number; maxCells: number; maxElapsedMs: number; maxBytes: number}
@@ -224,9 +227,18 @@ export function createEvidenceReadView(records: () => readonly EvidenceReadRecor
   if (!options.ownerKey.trim()) throw new Error('Evidence read view requires a runtime owner');
   const allowed = new Set(options.allowedTraces.map(trace => `${trace.traceSide}:${trace.traceId}`));
   const budget: EvidenceReadBudget = {maxReferences: MAX_EVIDENCE_READ_REFERENCES, maxScannedRows: 100_000, maxCells: 16_384,
-    maxElapsedMs: 1500, maxBytes: 1_048_576, ...options.budget};
+    maxElapsedMs: EVIDENCE_READ_MAX_ELAPSED_MS, maxBytes: 1_048_576, ...options.budget};
   if (Object.values(budget).some(value => !Number.isSafeInteger(value) || value < 0)) throw new Error('Invalid evidence read budget');
   return Object.freeze({investigationEvidence: () => buildInvestigationEvidenceSnapshot(records(), options, observations()),
+    currentSkillResults(skillId: string, stepIds: readonly string[]) {
+      if (!options.currentRunId) return [];
+      return records().filter(({record}) => record.originRunId === options.currentRunId &&
+        record.meta.type === 'skill_result' && record.meta.skillId === skillId &&
+        typeof record.meta.stepId === 'string' && stepIds.includes(record.meta.stepId) &&
+        allowed.has(`${record.meta.traceSide}:${record.meta.traceId}`) &&
+        record.meta.executionStatus === 'observed' && record.totalRowCount > 0 &&
+        immutableReadRecord(record)).map(({record}) => record);
+    },
     async resolveReferences(requests: readonly EvidenceReadRequest[], signal?: AbortSignal) {
     const deadline = Date.now() + budget.maxElapsedMs;
     let scanned = 0;

@@ -2,12 +2,12 @@
 // Copyright (C) 2024-2026 Gracker (Chris)
 // This file is part of SmartPerfetto. See LICENSE for details.
 
-import {describe, expect, it, jest} from '@jest/globals';
+import {afterEach, describe, expect, it, jest} from '@jest/globals';
 
 import type {AnalysisReceiptV2} from '../../../types/dataContract';
 import type {RunManifestV1} from '../../../types/selfEvolution';
 import {getProviderService} from '../../providerManager';
-import {resolveProviderRuntimeSnapshot} from '../../providerManager/providerSnapshot';
+import {legacyProviderRuntimeSnapshot, resolveProviderRuntimeSnapshot} from '../../providerManager/providerSnapshot';
 import type {ExternalIssueSourceRun} from '../sourceRunResolver';
 import {resolveExternalIssueSourceRun} from '../sourceRunResolver';
 import {detectExternalIssueOpportunity} from '../opportunityDetector';
@@ -16,7 +16,8 @@ import {buildExternalIssueDraft} from '../draftBuilder';
 import {buildDeterministicExternalIssueReview} from '../deterministicFallback';
 import {resolveExternalIssueProviderPin} from '../providerPin';
 import {buildExternalIssueTriagePrompt} from '../triagePrompt';
-import {runExternalIssueTriage} from '../triageRunner';
+import {__testing, runExternalIssueTriage} from '../triageRunner';
+import * as oneShotModelCall from '../../oneShotModelCall';
 import {NO_PRIVATE_CONTEXT} from '../../security/analysisPrivateContext';
 
 function manifest(
@@ -188,6 +189,13 @@ describe('external issue reporting services', () => {
     workspaceId: 'default-workspace',
     userId: 'dev-user-123',
   };
+  // Runs recorded on the OpenAI engine are reviewed on it only behind the hidden legacy opt-in.
+  const previousLegacyRuntime = process.env.SMARTPERFETTO_LEGACY_AGENT_RUNTIME;
+  const onLegacyOpenAI = () => { process.env.SMARTPERFETTO_LEGACY_AGENT_RUNTIME = 'openai-agents-sdk'; };
+  afterEach(() => {
+    if (previousLegacyRuntime === undefined) delete process.env.SMARTPERFETTO_LEGACY_AGENT_RUNTIME;
+    else process.env.SMARTPERFETTO_LEGACY_AGENT_RUNTIME = previousLegacyRuntime;
+  });
 
   it('detects persisted evidence and execution gaps without reading live session state', () => {
     const opportunity = detectExternalIssueOpportunity(source());
@@ -458,10 +466,10 @@ describe('external issue reporting services', () => {
   });
 
   it('repairs a structurally invalid Agent review once before falling back', async () => {
+    onLegacyOpenAI();
     const exactHash = resolveProviderRuntimeSnapshot(
       getProviderService(),
       null,
-      'openai-agents-sdk',
       providerScope,
     ).snapshotHash;
     const run = source({
@@ -500,12 +508,12 @@ describe('external issue reporting services', () => {
   });
 
   it('stops repair when the sealed Provider snapshot changes between attempts', async () => {
+    onLegacyOpenAI();
     const previousLightModel = process.env.OPENAI_LIGHT_MODEL;
     try {
       const exactHash = resolveProviderRuntimeSnapshot(
         getProviderService(),
         null,
-        'openai-agents-sdk',
         providerScope,
       ).snapshotHash;
       const run = source({manifest: manifest({providerSnapshotHash: exactHash})});
@@ -534,6 +542,7 @@ describe('external issue reporting services', () => {
   });
 
   it('uses bounded non-thinking JSON output for official DeepSeek reviews', async () => {
+    onLegacyOpenAI();
     const previousEnv = {
       OPENAI_API_KEY: process.env.OPENAI_API_KEY,
       OPENAI_BASE_URL: process.env.OPENAI_BASE_URL,
@@ -549,7 +558,6 @@ describe('external issue reporting services', () => {
       const exactHash = resolveProviderRuntimeSnapshot(
         getProviderService(),
         null,
-        'openai-agents-sdk',
         providerScope,
       ).snapshotHash;
       const run = source({
@@ -597,6 +605,7 @@ describe('external issue reporting services', () => {
   });
 
   it('retries a compatible endpoint without response_format when JSON mode is unsupported', async () => {
+    onLegacyOpenAI();
     const previousEnv = {
       OPENAI_API_KEY: process.env.OPENAI_API_KEY,
       OPENAI_BASE_URL: process.env.OPENAI_BASE_URL,
@@ -612,7 +621,6 @@ describe('external issue reporting services', () => {
       const exactHash = resolveProviderRuntimeSnapshot(
         getProviderService(),
         null,
-        'openai-agents-sdk',
         providerScope,
       ).snapshotHash;
       const run = source({manifest: manifest({providerSnapshotHash: exactHash})});
@@ -658,7 +666,6 @@ describe('external issue reporting services', () => {
     const exactHash = resolveProviderRuntimeSnapshot(
       getProviderService(),
       null,
-      'pi-agent-core',
       providerScope,
     ).snapshotHash;
     const run = source({
@@ -690,6 +697,78 @@ describe('external issue reporting services', () => {
 
     expect(result.ok).toBe(true);
     expect(runtimes).toEqual(['pi-agent-core']);
+  });
+
+  describe('Pi review through the isolated one-shot call', () => {
+    function piRun() {
+      const exactHash = resolveProviderRuntimeSnapshot(getProviderService(), null, providerScope).snapshotHash;
+      const run = source({manifest: manifest({runtime: 'pi-agent-core', providerSnapshotHash: exactHash})});
+      const opportunity = detectExternalIssueOpportunity(run);
+      return {run, opportunity, signalId: opportunity.signals.find(item => item.kind === 'skill_error')!.signalId};
+    }
+    const piProvider = {kind: 'resolved', runtime: 'pi-agent-core', pi: {env: {}}} as const;
+
+    afterEach(() => {jest.restoreAllMocks();});
+
+    it('answers on any Pi surface through the pinned provider, without a JSON mode or a light tier', async () => {
+      const {run, opportunity, signalId} = piRun();
+      const resolve = jest.spyOn(oneShotModelCall, 'resolveOneShotProvider').mockReturnValue(piProvider);
+      const oneShot = jest.spyOn(oneShotModelCall, 'runIsolatedPiOneShot').mockResolvedValue({
+        ok: true, text: `Review:\n${JSON.stringify(validAgentRaw(signalId))}`, model: 'claude-sonnet-on-bedrock',
+      });
+
+      const result = await runExternalIssueTriage({opportunity, manifest: run.manifest, providerScope});
+
+      expect(result).toEqual(expect.objectContaining({ok: true, model: 'claude-sonnet-on-bedrock'}));
+      expect(resolve).toHaveBeenCalledWith(expect.objectContaining({providerId: null, providerScope}));
+      expect(oneShot).toHaveBeenCalledTimes(1);
+      expect(oneShot.mock.calls[0][0]).toEqual(expect.objectContaining({pi: piProvider.pi, timeoutMs: __testing.DEFAULT_TIMEOUT_MS}));
+      expect(oneShot.mock.calls[0][0]).not.toHaveProperty('tier');
+    });
+
+    it('retries an unparseable Pi reply through the validation retry', async () => {
+      const {run, opportunity, signalId} = piRun();
+      jest.spyOn(oneShotModelCall, 'resolveOneShotProvider').mockReturnValue(piProvider);
+      const oneShot = jest.spyOn(oneShotModelCall, 'runIsolatedPiOneShot')
+        .mockResolvedValueOnce({ok: true, text: 'no json here', model: 'm'})
+        .mockResolvedValueOnce({ok: true, text: JSON.stringify(validAgentRaw(signalId)), model: 'm'});
+
+      await expect(runExternalIssueTriage({opportunity, manifest: run.manifest, providerScope}))
+        .resolves.toEqual(expect.objectContaining({ok: true}));
+      expect(oneShot).toHaveBeenCalledTimes(2);
+      expect(oneShot.mock.calls[1][0].prompt).toContain('review must contain one valid JSON object');
+    });
+
+    it('reports missing Pi credentials as unavailable, not as an invalid review', async () => {
+      const {run, opportunity} = piRun();
+      jest.spyOn(oneShotModelCall, 'resolveOneShotProvider').mockReturnValue(piProvider);
+      jest.spyOn(oneShotModelCall, 'runIsolatedPiOneShot').mockResolvedValue({ok: false, reason: 'credentials_missing'});
+
+      await expect(runExternalIssueTriage({opportunity, manifest: run.manifest, providerScope}))
+        .resolves.toEqual({ok: false, reason: 'provider_credentials_unavailable'});
+    });
+
+    it('keeps other Pi call failures as an invalid review', async () => {
+      const {run, opportunity} = piRun();
+      jest.spyOn(oneShotModelCall, 'resolveOneShotProvider').mockReturnValue(piProvider);
+      jest.spyOn(oneShotModelCall, 'runIsolatedPiOneShot').mockResolvedValue({ok: false, reason: 'timed_out', model: 'm'});
+
+      await expect(runExternalIssueTriage({opportunity, manifest: run.manifest, providerScope}))
+        .resolves.toEqual({ok: false, reason: 'agent_invalid'});
+    });
+
+    it.each([
+      ['moved off Pi', {kind: 'resolved', runtime: 'openai-agents-sdk'}],
+      ['no longer resolvable', {kind: 'unavailable'}],
+    ] as const)('reports a provider %s as a changed snapshot and makes no call', async (_name, provider) => {
+      const {run, opportunity} = piRun();
+      jest.spyOn(oneShotModelCall, 'resolveOneShotProvider').mockReturnValue(provider as any);
+      const oneShot = jest.spyOn(oneShotModelCall, 'runIsolatedPiOneShot');
+
+      await expect(runExternalIssueTriage({opportunity, manifest: run.manifest, providerScope}))
+        .resolves.toEqual({ok: false, reason: 'provider_snapshot_changed'});
+      expect(oneShot).not.toHaveBeenCalled();
+    });
   });
 
   it('sanitizes Agent prose without mutating structural identifiers', () => {
@@ -765,24 +844,18 @@ describe('external issue reporting services', () => {
   });
 
   it('pins Agent review to the exact persisted Provider snapshot', () => {
+    onLegacyOpenAI();
     const exactHash = resolveProviderRuntimeSnapshot(
       getProviderService(),
       null,
-      'openai-agents-sdk',
       providerScope,
     ).snapshotHash;
-    const piExactHash = resolveProviderRuntimeSnapshot(
-      getProviderService(),
-      null,
-      'pi-agent-core',
-      providerScope,
-    ).snapshotHash;
-    const openCodeExactHash = resolveProviderRuntimeSnapshot(
+    const openCodeRecordedHash = legacyProviderRuntimeSnapshot(
       getProviderService(),
       null,
       'opencode',
       providerScope,
-    ).snapshotHash;
+    )!.snapshotHash;
 
     expect(resolveExternalIssueProviderPin(
       manifest({providerSnapshotHash: undefined}),
@@ -792,28 +865,18 @@ describe('external issue reporting services', () => {
       manifest({providerSnapshotHash: 'different-provider-hash'}),
       providerScope,
     )).toEqual({ok: false, reason: 'provider_snapshot_changed'});
-    expect(resolveExternalIssueProviderPin(
-      manifest({
-        runtime: 'pi-agent-core',
-        providerSnapshotHash: piExactHash,
-      }),
-      providerScope,
-    )).toEqual(expect.objectContaining({
-      ok: true,
-      providerId: null,
-      runtime: 'pi-agent-core',
-    }));
+    // A run recorded on the retired OpenCode engine whose env names no endpoint Pi can call is not rebound.
     expect(resolveExternalIssueProviderPin(
       manifest({
         runtime: 'opencode',
-        providerSnapshotHash: openCodeExactHash,
+        providerSnapshotHash: openCodeRecordedHash,
       }),
       providerScope,
-    )).toEqual(expect.objectContaining({
-      ok: true,
-      providerId: null,
-      runtime: 'opencode',
-    }));
+    )).toEqual({ok: false, reason: 'provider_snapshot_changed'});
+    expect(resolveExternalIssueProviderPin(
+      manifest({runtime: 'qoder-agent-sdk', providerSnapshotHash: exactHash}),
+      providerScope,
+    )).toEqual({ok: false, reason: 'runtime_not_supported'});
     expect(resolveExternalIssueProviderPin(
       manifest({
         providerId: 'missing-provider-for-external-issue-test',
@@ -829,6 +892,23 @@ describe('external issue reporting services', () => {
       providerId: null,
       runtime: 'openai-agents-sdk',
     }));
+  });
+
+  it('rebinds a run recorded on the retired OpenAI engine to Pi when its endpoint and model are unchanged', () => {
+    const keys = ['OPENAI_API_KEY', 'OPENAI_BASE_URL', 'OPENAI_MODEL', 'OPENAI_AGENTS_PROTOCOL'] as const;
+    const previous = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+    Object.assign(process.env, {OPENAI_API_KEY: 'sk-review', OPENAI_BASE_URL: 'https://gateway.example/v1',
+      OPENAI_MODEL: 'review-model', OPENAI_AGENTS_PROTOCOL: 'chat_completions'});
+    try {
+      const recordedHash = legacyProviderRuntimeSnapshot(getProviderService(), null, 'openai-agents-sdk', providerScope)!.snapshotHash;
+      expect(resolveExternalIssueProviderPin(manifest({providerSnapshotHash: recordedHash}), providerScope))
+        .toEqual(expect.objectContaining({ok: true, providerId: null, runtime: 'pi-agent-core'}));
+    } finally {
+      for (const key of keys) {
+        if (previous[key] === undefined) delete process.env[key];
+        else process.env[key] = previous[key];
+      }
+    }
   });
 
   it('resolves the exact durable run and fails closed for private or mismatched artifacts', () => {

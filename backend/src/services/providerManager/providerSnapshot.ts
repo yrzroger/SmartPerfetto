@@ -3,21 +3,35 @@
 // This file is part of SmartPerfetto. See LICENSE for details.
 
 import crypto from 'crypto';
+import {effectiveAgentRuntimeKind} from '../../agentRuntime/legacyRuntimeFallback';
 import {piRuntimeFingerprintInput} from '../../agentRuntime/engines/pi/piAgentCoreConfig';
+import {
+  isRecordedProductionRuntimeKind,
+  type RecordedProductionRuntimeKind,
+  type RecordedRuntimeKind,
+} from '../../agentRuntime/runtimeKinds';
+import {runtimeEnvFor} from './piProviderCatalog';
+import {storedProviderRecord} from './retiredRuntime';
 import {redactUrlForDiagnostics} from '../../agentRuntime/envCredentialSources';
 import { mergeIsolatedProviderEnv } from './envIsolation';
 import { providerNotFound } from './providerRequestError';
+import {parseOpenAIAnalysisReasoningEffort} from './modelExecutionProfile';
 import type { ProviderService } from './providerService';
 import type { AgentRuntimeKind, ProviderConfig, ProviderScope, ProviderTuning } from './types';
 
 type JsonPrimitive = string | number | boolean | null;
 type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue };
 
-export interface ProviderRuntimeSnapshot {
+/**
+ * A provider pin. A current pin names the engine that runs it; a legacy
+ * snapshot recomputed for a recovered pin names the runtime that recorded it,
+ * which may be a removed engine (`RecordedProductionRuntimeKind`).
+ */
+export interface ProviderRuntimeSnapshot<K extends RecordedProductionRuntimeKind = AgentRuntimeKind> {
   version: 1;
   providerId: string | null;
   providerType: ProviderConfig['type'] | 'env';
-  runtimeKind: AgentRuntimeKind;
+  runtimeKind: K;
   resolvedModels: {
     primary?: string;
     light?: string;
@@ -34,8 +48,8 @@ export interface ProviderRuntimeSnapshot {
   secretVersion: string;
 }
 
-export interface ProviderRuntimeSnapshotResolution {
-  snapshot: ProviderRuntimeSnapshot;
+export interface ProviderRuntimeSnapshotResolution<K extends RecordedProductionRuntimeKind = AgentRuntimeKind> {
+  snapshot: ProviderRuntimeSnapshot<K>;
   snapshotHash: string;
 }
 
@@ -55,9 +69,14 @@ const OPENAI_SENSITIVE_CONNECTION_FIELDS: Array<keyof ProviderConfig['connection
 ];
 
 const PI_AGENT_CORE_SENSITIVE_CONNECTION_FIELDS: Array<keyof ProviderConfig['connection']> = [
+  // A catalog-backed provider passes its own key through the Pi key env.
+  'apiKey',
   'piAgentCoreModelJson',
 ];
 
+// The OPENCODE_* and QODER_* lists below are frozen: those engines are
+// removed, and the lists exist only so `legacyRuntimeSnapshotOf` recomputes
+// the exact hash they recorded. Never edit them.
 const OPENCODE_SENSITIVE_CONNECTION_FIELDS: Array<keyof ProviderConfig['connection']> = [
   'apiKey',
   'openaiApiKey',
@@ -132,6 +151,7 @@ const OPENAI_RUNTIME_ENV_KEYS = [
   'OPENAI_LIGHT_MODEL',
   'OPENAI_BASE_URL',
   'OPENAI_AGENTS_PROTOCOL',
+  'OPENAI_ANALYSIS_REASONING_EFFORT',
   'OPENAI_MAX_TURNS',
   'OPENAI_FULL_PER_TURN_MS',
   'OPENAI_QUICK_PER_TURN_MS',
@@ -233,8 +253,11 @@ function pickEnv(env: Record<string, string | undefined>, keys: string[]): Recor
 
 function publicRuntimeEnvironment(
   env: Record<string, string | undefined>,
-  runtimeKind: AgentRuntimeKind,
+  runtimeKind: RecordedProductionRuntimeKind,
 ): Record<string, string> {
+  if (runtimeKind === 'openai-agents-sdk') {
+    parseOpenAIAnalysisReasoningEffort(env.OPENAI_ANALYSIS_REASONING_EFFORT);
+  }
   const picked = pickEnv(env, runtimeEnvironmentKeys(runtimeKind));
   if (runtimeKind !== 'qoder-agent-sdk' || !picked.QODER_BYOK_BASE_URL) return picked;
 
@@ -252,20 +275,7 @@ function publicRuntimeEnvironment(
   return picked;
 }
 
-function parseRuntimeEnv(value: string | undefined): AgentRuntimeKind | undefined {
-  switch (value) {
-    case 'claude-agent-sdk':
-    case 'openai-agents-sdk':
-    case 'pi-agent-core':
-    case 'opencode':
-    case 'qoder-agent-sdk':
-      return value;
-    default:
-      return undefined;
-  }
-}
-
-function runtimeEnvironmentKeys(runtimeKind: AgentRuntimeKind): string[] {
+function runtimeEnvironmentKeys(runtimeKind: RecordedProductionRuntimeKind): string[] {
   switch (runtimeKind) {
     case 'openai-agents-sdk':
       return OPENAI_RUNTIME_ENV_KEYS;
@@ -281,7 +291,7 @@ function runtimeEnvironmentKeys(runtimeKind: AgentRuntimeKind): string[] {
   }
 }
 
-function runtimeSecretEnvKeys(runtimeKind: AgentRuntimeKind): string[] {
+function runtimeSecretEnvKeys(runtimeKind: RecordedProductionRuntimeKind): string[] {
   switch (runtimeKind) {
     case 'openai-agents-sdk':
       return OPENAI_SECRET_ENV_KEYS;
@@ -298,7 +308,7 @@ function runtimeSecretEnvKeys(runtimeKind: AgentRuntimeKind): string[] {
 }
 
 function runtimeSensitiveConnectionFields(
-  runtimeKind: AgentRuntimeKind,
+  runtimeKind: RecordedProductionRuntimeKind,
 ): Array<keyof ProviderConfig['connection']> {
   switch (runtimeKind) {
     case 'openai-agents-sdk':
@@ -317,7 +327,7 @@ function runtimeSensitiveConnectionFields(
 
 function pickResolvedTimeouts(
   tuning: ProviderTuning | undefined,
-  runtimeKind: AgentRuntimeKind,
+  runtimeKind: RecordedProductionRuntimeKind,
 ): ProviderRuntimeSnapshot['resolvedTimeouts'] {
   const resolved: ProviderRuntimeSnapshot['resolvedTimeouts'] = {};
   const keys = runtimeKind === 'qoder-agent-sdk'
@@ -330,7 +340,7 @@ function pickResolvedTimeouts(
   return resolved;
 }
 
-function inferBaseUrl(runtimeKind: AgentRuntimeKind, env: Record<string, string>): string | undefined {
+function inferBaseUrl(runtimeKind: RecordedProductionRuntimeKind, env: Record<string, string>): string | undefined {
   if (runtimeKind === 'qoder-agent-sdk') return env.QODER_BYOK_BASE_URL;
   if (runtimeKind === 'openai-agents-sdk' || runtimeKind === 'opencode') {
     return env.OPENAI_BASE_URL;
@@ -339,11 +349,13 @@ function inferBaseUrl(runtimeKind: AgentRuntimeKind, env: Record<string, string>
   return env.ANTHROPIC_BASE_URL || env.ANTHROPIC_BEDROCK_BASE_URL;
 }
 
-function envRuntimeSnapshot(runtimeOverride?: AgentRuntimeKind): ProviderRuntimeSnapshot {
-  const runtimeKind = runtimeOverride
-    ?? parseRuntimeEnv(process.env.SMARTPERFETTO_AGENT_RUNTIME)
-    ?? 'claude-agent-sdk';
-  const env = process.env;
+/**
+ * The env/default snapshot under `runtimeKind`: the effective runtime for a
+ * current pin (Pi sees the model the env-only setup maps to), or a recorded
+ * retired runtime when a recovered pin's legacy hash is recomputed.
+ */
+function envRuntimeSnapshot<K extends RecordedProductionRuntimeKind>(runtimeKind: K): ProviderRuntimeSnapshot<K> {
+  const env = runtimeEnvFor(process.env, null, runtimeKind);
   const timeoutPrefix = runtimeKind === 'qoder-agent-sdk'
     ? 'QODER'
     : runtimeKind === 'openai-agents-sdk' || runtimeKind === 'opencode'
@@ -402,7 +414,7 @@ function envRuntimeSnapshot(runtimeOverride?: AgentRuntimeKind): ProviderRuntime
 
 function providerSecretVersion(
   provider: ProviderConfig,
-  runtimeKind: AgentRuntimeKind,
+  runtimeKind: RecordedProductionRuntimeKind,
   env: Record<string, string | undefined>,
 ): string {
   const entries: Array<[string, string | undefined]> = [
@@ -417,13 +429,12 @@ function providerSecretVersion(
   return hashSecretEntries(entries);
 }
 
-function providerRuntimeSnapshot(
+function providerRuntimeSnapshot<K extends RecordedProductionRuntimeKind>(
   providerService: ProviderService,
   provider: ProviderConfig,
-  providerScope?: ProviderScope,
-): ProviderRuntimeSnapshot {
-  const runtimeKind = providerService.resolveAgentRuntime(provider);
-  const providerEnv = providerService.getEnvForProvider(provider.id, providerScope) ?? null;
+  runtimeKind: K,
+): ProviderRuntimeSnapshot<K> {
+  const providerEnv = providerService.getEnvForProviderUnderRuntime(provider, runtimeKind);
   const env = mergeIsolatedProviderEnv(process.env, providerEnv);
   const nonSecretEnv = publicRuntimeEnvironment(env, runtimeKind);
   const primaryModel = runtimeKind === 'qoder-agent-sdk'
@@ -452,25 +463,68 @@ function providerRuntimeSnapshot(
   };
 }
 
-export function hashProviderRuntimeSnapshot(snapshot: ProviderRuntimeSnapshot): string {
+function currentProviderRuntimeSnapshot(providerService: ProviderService, provider: ProviderConfig): ProviderRuntimeSnapshot {
+  return providerRuntimeSnapshot(providerService, provider, providerService.resolveAgentRuntime(provider));
+}
+
+export function hashProviderRuntimeSnapshot(snapshot: ProviderRuntimeSnapshot<RecordedProductionRuntimeKind>): string {
   return sha256Hex(canonicalJson(snapshot));
 }
 
+/**
+ * The current pin of a provider (or of env/default for null). It resolves
+ * through the effective runtime like a new run; a session's recorded runtime
+ * label is provenance and never changes the pin.
+ */
 export function resolveProviderRuntimeSnapshot(
   providerService: ProviderService,
   providerId: string | null,
-  runtimeOverride?: AgentRuntimeKind,
   providerScope?: ProviderScope,
 ): ProviderRuntimeSnapshotResolution {
   const snapshot = typeof providerId === 'string'
-    ? (() => {
-        const provider = providerService.getRawProvider(providerId, providerScope);
-        if (!provider) throw providerNotFound(providerId);
-        return providerRuntimeSnapshot(providerService, provider, providerScope);
-      })()
-    : envRuntimeSnapshot(runtimeOverride);
+    ? currentProviderRuntimeSnapshot(providerService, requireProvider(providerService, providerId, providerScope))
+    : envRuntimeSnapshot(effectiveAgentRuntimeKind());
   return {
     snapshot,
     snapshotHash: hashProviderRuntimeSnapshot(snapshot),
   };
+}
+
+function requireProvider(providerService: ProviderService, providerId: string, providerScope?: ProviderScope): ProviderConfig {
+  const provider = providerService.getRawProvider(providerId, providerScope);
+  if (!provider) throw providerNotFound(providerId);
+  return provider;
+}
+
+/**
+ * @internal Test seam by provider id; production reads the record once and calls `legacyRuntimeSnapshotOf`.
+ *
+ * The snapshot hash the current record (or env, for null) had under the
+ * recorded retired runtime, as that runtime computed it: the input of the
+ * continuity check for a pin recorded before Pi became the only runtime.
+ * The OpenCode and Qoder engines are removed; their part of this computation
+ * stays frozen for one release. Undefined for an experimental label, which
+ * never recorded a provider pin of its own.
+ */
+export function legacyProviderRuntimeSnapshot(
+  providerService: ProviderService,
+  providerId: string | null,
+  recordedKind: RecordedRuntimeKind,
+  providerScope?: ProviderScope,
+): ProviderRuntimeSnapshotResolution<RecordedProductionRuntimeKind> | undefined {
+  return legacyRuntimeSnapshotOf(providerService,
+    typeof providerId === 'string' ? requireProvider(providerService, providerId, providerScope) : undefined, recordedKind);
+}
+
+/** As `legacyProviderRuntimeSnapshot`, for a record the caller already read (undefined: env/default). */
+export function legacyRuntimeSnapshotOf(
+  providerService: ProviderService,
+  provider: ProviderConfig | undefined,
+  recordedKind: RecordedRuntimeKind,
+): ProviderRuntimeSnapshotResolution<RecordedProductionRuntimeKind> | undefined {
+  if (!isRecordedProductionRuntimeKind(recordedKind)) return undefined;
+  const snapshot = provider
+    ? providerRuntimeSnapshot(providerService, storedProviderRecord(provider), recordedKind)
+    : envRuntimeSnapshot(recordedKind);
+  return {snapshot, snapshotHash: hashProviderRuntimeSnapshot(snapshot)};
 }

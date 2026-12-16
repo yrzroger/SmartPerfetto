@@ -24,6 +24,7 @@ import type {RunManifestAttributionSink} from '../../types/selfEvolution';
 import type {AnalysisTurnIntent} from '../../agentRuntime/analysisTurnIntent';
 import type {
   AnalysisCompletion,
+  AnalysisConclusionEvidence,
   AnalysisDeliveryAssurance,
   AnalysisOutputOrigin,
   AnalysisRuntimeAppendix,
@@ -50,6 +51,8 @@ export interface IOrchestrator {
   reset(): void;
   /** Best-effort, idempotent cancellation for a specific in-flight session. */
   abortSession?(sessionId: string, referenceTraceId?: string): void | Promise<void>;
+  /** End acquisition for this exact live run and summarize its returned evidence. */
+  requestSummary?(sessionId: string, runId: string): boolean;
   /** Clean up all session-scoped state for a specific session (agentv3: artifacts, notes, plans). */
   cleanupSession?(sessionId: string): void;
   /** Historical focus-store hook. Guard with: typeof orchestrator.getFocusStore === 'function'. */
@@ -78,10 +81,13 @@ export interface IOrchestrator {
 
 export type AnalysisTerminationReason =
   | 'max_turns'
+  /** The context window filled before a finished answer; distinct from the turn cap. */
+  | 'max_context_tokens'
   | 'max_budget_usd'
   | 'max_structured_output_retries'
   | 'execution_error'
   | 'timeout'
+  | 'user_requested'
   | 'quality_gate_failed'
   | 'plan_incomplete'
   /** A delivered answer whose review stop did not settle in time; stored unverified. */
@@ -93,6 +99,7 @@ export interface AnalysisResult {
   findings: Finding[];
   hypotheses: Hypothesis[];
   conclusion: string;
+  conclusionEvidence?: AnalysisConclusionEvidence;
   /** Server-owned metadata. Deserializing these fields does not attest a new turn. */
   turnIntent?: AnalysisTurnIntent;
   completion?: AnalysisCompletion;
@@ -126,6 +133,8 @@ export interface AnalysisResult {
   quickRun?: QuickRunReceipt;
   analysisReceipt?: AnalysisReceipt;
   uiActionProposals?: UiActionProposalV1[];
+  /** Supplements that entered the agent's context; private runs carry no text. Never in `conclusion`. */
+  runSupplements?: import('../../types/runSupplementContract').RunSupplementRecord[];
 }
 
 export type AgentRuntimeAnalysisResult = AnalysisResult;
@@ -137,6 +146,8 @@ export type AgentRuntimeAnalysisResult = AnalysisResult;
 export interface AnalysisOptions {
   /** Internal, run-scoped attribution sink. Never sourced from request JSON. */
   runManifestAttributionSink?: RunManifestAttributionSink;
+  /** Issued by the dispatch service for one run; a sidecar, never a request field. */
+  runSupplementChannel?: import('../../agentRuntime/runSupplementChannel').RunSupplementChannel;
   /** Request/session-pinned presentation language. */
   outputLanguage?: import('../../agentv3/outputLanguage').OutputLanguage;
   traceProcessorService?: any;

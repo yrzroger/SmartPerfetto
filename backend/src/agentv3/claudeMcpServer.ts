@@ -2,9 +2,9 @@
 // Copyright (C) 2024-2026 Gracker (Chris)
 // This file is part of SmartPerfetto. See LICENSE for details.
 
-import type {RunAuthorizationCheck} from '../agentRuntime/runAuthorizationFence';
+import {isIssuedRunAuthorizationCheck, type RunAuthorizationCheck} from '../agentRuntime/runAuthorizationFence';
+import {OriginalTraceEvidenceRefusal, OriginalTraceEvidenceQueryUnknownError} from '../services/originalTraceEvidence';
 import {createRuntimeToolResult, runtimeToolReceiptMetadata} from '../agentRuntime/runtimeToolResult';
-import {diagnoseConclusionDraft, draftDiagnosticOwnerKey, DRAFT_DECLARATION_MAX_BYTES} from '../services/draftDeclarationDiagnostics';
 import {assertSceneRuntimeCapability} from '../agent/scene/sceneRuntimeBinding';
 import {sceneRunState, type SceneRunContext} from '../agent/scene/sceneRunContext';
 import {projectSceneRunCandidate} from '../agent/scene/sceneTimelineProjection';
@@ -15,7 +15,15 @@ import type {RuntimeToolObserver} from '../agentRuntime/runtimeToolObserver';
 import type {AnalysisHistoryReader} from '../agentRuntime/analysisHistory';
 import {renderRequiredLocalizedStrategyTemplate} from './localizedStrategyTemplate';
 import {findArtifactSqlReference} from './artifactSqlReference';
-import { tool as sdkTool } from '@anthropic-ai/claude-agent-sdk';
+import {
+  defineRuntimeTool,
+  preserveRuntimeLiteralStrings,
+  type RuntimeToolAnnotations,
+  type RuntimeToolDefinition,
+  type RuntimeToolExtra,
+  type RuntimeToolInput,
+  type RuntimeToolResult,
+} from '../agentRuntime/runtimeToolSpec';
 import { z } from 'zod';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -29,9 +37,18 @@ import {
 import {awaitTraceVendorHint} from '../services/traceVendor/traceVendorResolver';
 import {selectVendorOverride} from '../services/skillEngine/vendorOverrideSelection';
 import { skillRegistry } from '../services/skillEngine/skillLoader';
+import {investigationProducerCatalog} from '../services/skillEngine/investigationProducerCatalog';
 import { getWorkspaceSkillRegistry } from '../services/skillPacks/workspaceSkillRegistryProvider';
 import type {RunManifestAttributionSink} from '../types/selfEvolution';
 import {canonicalContentHash} from '../services/selfEvolution/canonicalJson';
+import {recordMemoryExposure, sqlMemoryReference} from '../services/selfEvolution/memoryExposure';
+import {patternMemoryContentHash, projectMemoryContentHash} from '../services/selfEvolution/memoryIdentity';
+import {isMemoryAvailable, isMemoryReferenceValid, MAX_MEMORY_SOURCE_RUN_IDS, memoryAvailabilityCheck,
+  parseMemoryAuthorityStamp, withMemoryMutation} from '../services/memory/memoryGovernance';
+import {parseStoredJson, StoreUnreadableError} from '../utils/storedData';
+import {withFilesystemRegistryLockAsync} from '../services/filesystemRegistryLock';
+import {randomUUID} from 'node:crypto';
+import {memoryEvaluationNow, isMemoryEvaluationReadOnly} from '../services/selfEvolution/memoryEvaluationContext';
 import {
   currentRunManifestAttributionSink,
   resolveRunManifestAttributionSink,
@@ -42,7 +59,7 @@ import {
   type ReadonlyStrategyRegistrySnapshot,
 } from '../services/selfEvolution/effectiveRuntimeRegistryContext';
 import {
-  commitEvaluationExposureSince,
+  bindEvaluationToolText,
   currentEvaluationInjectionContract,
   discardPendingEvaluationExposures,
   evaluationExposureCursor,
@@ -96,15 +113,18 @@ import { isEvidenceCapableToolName, isInformationalToolName } from './types';
 import type { SqlSchemaEntry, SqlSchemaIndex, AnalysisNote, AnalysisPlanV3, PlanAspectWaiver, PlanPhase, PlanRevision, Hypothesis, HypothesisResolutionRecord, ToolCallRecord, UncertaintyFlag } from './types';
 import type { SceneType } from './sceneClassifier';
 import { summarizeSqlResult, type SqlSummary } from './sqlSummarizer';
-import { matchPatterns, matchNegativePatterns, extractTraceFeatures } from './analysisPatternMemory';
+import { matchPatterns, matchNegativePatterns, extractTraceFeatures, patternMemoryReference } from './analysisPatternMemory';
 import { loadSkillNotes } from './selfImprove/skillNotesInjector';
 import {
   getPerfettoStdlibModules,
   getPerfettoStdlibPath,
 } from '../services/perfettoStdlibScanner';
 import {
+  documentedAndroidEventSqlRows,
   listPerfettoSqlModuleDocs,
   searchPerfettoSqlDocs,
+  searchAllPerfettoSqlDocs,
+  findPerfettoSqlDocDefinitions,
   type PerfettoSqlDocEntry,
 } from '../services/perfettoSqlDocs';
 import {
@@ -114,15 +134,18 @@ import {
   type TraceProcessorTraceSide,
 } from '../services/traceProcessorConnectionModel';
 import {sqlUsesProcessNameFilter} from '../services/processIdentity/identityGate';
-import {focusAppSelectorCandidates, packageProvenance, type FocusAppTarget} from '../agentRuntime/focusAppTarget';
+import {focusAppSelectorCandidates, isAmbiguousFocusTarget, packageProvenance, type FocusAppTarget} from '../agentRuntime/focusAppTarget';
 import {hasProcessIdentitySelector} from '../services/processIdentity/types';
 import type {EffectiveProcessScope} from '../services/processIdentity/effectiveProcessScope';
 import {exactProcessScopeSupportCatalog} from '../services/skillEngine/processScopeSql';
 import {captureEvidenceTable, captureRawSqlEvidence, evidenceTableFor, nativeProducerFields,
-  projectEvidenceColumnUnitsForModel,
   type CapturedFieldSemantics, type DeclaredFieldSemantics, type EvidenceScalar, type EvidenceTableWitness} from '../services/evidence/evidenceCapture';
+import {projectModelEvidenceMetadata} from '../services/evidence/modelEvidenceMetadata';
 import {scopeMetadata, identityForScopeEvidence} from '../types/identityContract';
 import { injectStdlibIncludes } from './sqlIncludeInjector';
+import { StdlibColumnDocMemory } from './sqlStdlibColumnDocs';
+import { skillResultNoteTargets, tableColumns, type SkillResultNoteMemory } from './skillResultSemanticNotes';
+import { withFactRules, type SkillResultFacts } from '../services/evidence/investigationFacts';
 import {
   buildSqlSchemaDiagnostic,
   SqlFailureRepeatMemory,
@@ -133,10 +156,9 @@ import {
   getRegisteredScenes,
   getStrategyDetailByRef,
   getStrategyDetails,
-  loadPromptSegment,
   loadPromptTemplate,
   renderTemplate,
-  stripPromptComments,
+  requirePromptSegment,
 } from './strategyLoader';
 import { buildActivePhaseReminder } from './activePhaseReminder';
 import { summarizeToolCallInput } from './toolCallSummary';
@@ -146,16 +168,19 @@ import {
 } from './planToolCallRecorder';
 import {hasValidPlanSkipDisposition, resolvePlanPhaseForCall} from './planPhaseSemantics';
 import {getAnalysisPlanCompletionStatus} from './planCompletionStatus';
-import { formatToolCallNarration, type ToolNarrationOptions } from './toolNarration';
+import { formatToolCallNarration, formatToolResultNarration, type ToolNarrationOptions } from './toolNarration';
 import { planPhaseUpdatedContent } from './planPhaseEvents';
 import { ArtifactStore, type CompactArtifactSummary } from './artifactStore';
+import {MODEL_ROW_PAGE_MAX_BYTES, serializedByteLength} from '../agentRuntime/runtimeLimits';
 import {
   evidenceHash,
   evidencePart,
   evidenceTracePart,
   executePreparedSkillRun,
+  isInvocableSkill,
   normalizeSkillRunParams,
   prepareSkillRun,
+  skillRunParameterContract,
   stableSkillEvidenceRefId,
   undeclaredSkillRunParams,
   type EvidenceProducerContext,
@@ -171,7 +196,7 @@ import {
 
 import { buildSqlQueryReview } from '../services/queryReview/queryReviewBuilder';
 import { buildSkillQueryReview } from '../services/queryReview/skillQueryReviewBuilder';
-import { compactQueryReviewForToolResponse, type QueryReviewV1 } from '../types/queryReviewContract';
+import {compactQueryReviewForToolResponse, SQL_EXECUTION_CONTEXTS, type QueryReviewV1, type SqlExecutionContext} from '../types/queryReviewContract';
 import { RagStore, getDefaultRagStore } from '../services/ragStore';
 import {ragChunkAudience} from '../services/rag/ragChunkAudience';
 import {
@@ -187,6 +212,7 @@ import {ProjectMemory} from './projectMemory';
 import {CaseLibrary} from '../services/caseLibrary';
 import { createCaseRetriever } from '../services/caseEvolution/caseRecommendationRetriever';
 import { recallCasesByTags } from '../services/caseEvolution/caseTagRecall';
+import {createCaseToolInjection} from '../services/caseEvolution/caseInjection';
 import { CURATED_CASE_STATUSES } from '../types/caseKnowledge';
 import {DEFAULT_DEV_USER_ID, DEFAULT_TENANT_ID, DEFAULT_WORKSPACE_ID} from '../utils/localDevIdentity';
 import { openEnterpriseDb } from '../services/enterpriseDb';
@@ -203,38 +229,39 @@ class IndexGenerationRefused extends Error {
   }
 }
 
-const tool: typeof sdkTool = ((
+/**
+ * Every tool body of a run: evaluation telemetry, exposure commit/discard and
+ * index refusals around the handler. The annotations argument has never been
+ * forwarded, so no runtime receives these tools' annotations; forwarding them
+ * changes what each model host is told and is a separate change.
+ */
+function tool<Shape extends z.ZodRawShape>(
   name: string,
   description: string,
-  schema: unknown,
-  handler: (...args: unknown[]) => unknown,
-) => sdkTool(
-  name,
-  description,
-  schema as never,
-  async (...args: unknown[]) => {
+  schema: Shape,
+  handler: (args: RuntimeToolInput<Shape>, extra: unknown) => Promise<RuntimeToolResult>,
+  _extras?: {annotations?: RuntimeToolAnnotations},
+): RuntimeToolDefinition {
+  return defineRuntimeTool(name, description, schema, async (args, extra) => {
     if (currentEvaluationTelemetryActive()) recordEvaluationToolCall();
     const cursor = currentEvaluationInjectionContract()
       ? evaluationExposureCursor()
       : undefined;
     try {
-      let result: unknown;
+      let result: RuntimeToolResult;
       try {
-        result = await handler(...args);
+        result = await handler(args, extra);
       } catch (error) {
         if (!(error instanceof IndexGenerationRefused)) throw error;
         result = createRuntimeToolResult(error.refusal.payload, {isError: error.refusal.isError});
       }
-      if (cursor !== undefined) {
-        commitEvaluationExposureSince(cursor, 'sdk_handoff_observed');
-      }
-      return result as never;
+      return result;
     } catch (error) {
       if (cursor !== undefined) discardPendingEvaluationExposures(cursor);
       throw error;
     }
-  },
-)) as unknown as typeof sdkTool;
+  });
+}
 import {
   createTraceSimilarityService,
   type TraceSimilaritySnapshotRepository,
@@ -345,7 +372,6 @@ import {
   readAnalysisContextRegistrations,
   type AnalysisContextRegistrations,
 } from '../services/resolvedAnalysisContext';
-import type { RuntimeToolExtra } from '../agentRuntime/runtimeToolSpec';
 import {isPlaceholderToolString} from '../agentRuntime/toolArgPlaceholders';
 import {
   rethrowIfTraceProcessorQueryCancelled,
@@ -377,12 +403,6 @@ function sourceToolError(error: unknown): Error {
   return new Error(isClosedCode(code) ? code : 'source_tool_failed');
 }
 
-
-export function requireToolDescription(templateName: string, loaded?: string): string {
-  const content = loaded === undefined ? loadPromptSegment(templateName) : stripPromptComments(loaded);
-  if (!content) throw new Error(`Required tool description template is missing or empty: ${templateName}`);
-  return content;
-}
 
 /**
  * Process-wide RagStore singleton, lazily initialized on first MCP tool
@@ -661,7 +681,6 @@ type NormalizedPlanPhaseToolInput = Omit<PlanPhase, 'status'> & {
   status?: PlanPhase['status'];
 };
 
-const PLAN_STRING_ARRAY_OR_STRING_SCHEMA = z.array(z.union([z.string(), z.number()]));
 const PLAN_SKILL_SCOPED_EXPECTED_CALL_TOOL_NAMES = ['invoke_skill', 'compare_skill'] as const;
 const PLAN_EXPECTED_CALL_ARG_SCHEMA = z.union([
   z.string(),
@@ -678,7 +697,8 @@ const PLAN_PHASE_ARG_SCHEMA = z.object({
   id: z.union([z.string(), z.number()]),
   name: z.union([z.string(), z.number()]),
   goal: z.union([z.string(), z.number()]),
-  expectedTools: PLAN_STRING_ARRAY_OR_STRING_SCHEMA.optional(),
+  expectedTools: z.array(z.union([PLAN_EXPECTED_CALL_ARG_SCHEMA, z.number()])).optional()
+    .describe('Tool names; structured objects are accepted and normalized to expectedCalls. Prefer expectedCalls for skillId-scoped requirements.'),
   expectedCalls: PLAN_EXPECTED_CALLS_ARG_SCHEMA.optional(),
   status: z.string().optional(),
 }).strict();
@@ -891,7 +911,15 @@ function parseExpectedCallsInput(input: unknown): unknown[] | null {
 }
 
 function readExpectedCallsInput(input: PlanPhaseToolInput): unknown {
-  return collectMeaningfulAliasedValues(input, EXPECTED_CALLS_FIELD_ALIASES)[0];
+  const calls = collectMeaningfulAliasedValues(input, EXPECTED_CALLS_FIELD_ALIASES)[0];
+  const toolCalls = readExpectedToolCalls(input);
+  return toolCalls.length > 0 ? [...(parseExpectedCallsInput(calls) ?? []), ...toolCalls] : calls;
+}
+
+/** Keep every structured obligation, including malformed ones for validation. */
+function readExpectedToolCalls(input: PlanPhaseToolInput): unknown[] {
+  const tools = parseToolArrayInput<unknown>(readAliasedField(input, ['expectedTools', 'expected_tools'])) ?? [];
+  return tools.filter(value => value !== null && typeof value === 'object');
 }
 
 function collectExpectedCallShapeErrors(input: PlanPhaseToolInput, phaseIndex: number): string[] {
@@ -950,7 +978,10 @@ function collectExpectedCallShapeErrors(input: PlanPhaseToolInput, phaseIndex: n
 }
 
 function collectPlanExpectedCallShapeErrors(inputs: PlanPhaseToolInput[]): string[] {
-  return inputs.flatMap((input, index) => collectExpectedCallShapeErrors(input, index));
+  return inputs.flatMap((input, index) => [
+    ...collectExpectedCallShapeErrors(input, index),
+    ...collectExpectedCallShapeErrors({...input, expectedCalls: readExpectedToolCalls(input), expected_calls: undefined}, index),
+  ]);
 }
 
 function normalizeExpectedCallsInput(input: unknown): PlanPhase['expectedCalls'] | undefined {
@@ -1099,6 +1130,8 @@ interface SqlErrorFixPair {
   timestamp: number;
   /** See AnalysisPatternEntry.learningAdmission. */
   learningAdmission?: LearningAdmission;
+  sourceRunIds?: readonly string[];
+  memoryAuthority?: import('../services/memory/memoryGovernance').MemoryAuthority;
 }
 
 /**
@@ -1108,6 +1141,28 @@ interface SqlErrorFixPair {
  */
 /** TTL for error-fix pairs: 30 days. Older pairs may reference outdated schemas. */
 const ERROR_FIX_PAIR_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+function parseSqlFixStore(data: string): unknown[] {
+  try {
+    const value = parseStoredJson<unknown>(data, 'SQL repair memory');
+    if (Array.isArray(value)) return value;
+  } catch { /* Preserve the whole unreadable store; never replace it with an empty one. */ }
+  throw new StoreUnreadableError('SQL repair memory');
+}
+
+/** A malformed row is quarantined in place; its original lineage is never truncated or repaired by a read. */
+function admittedSqlFixPair(value: unknown): SqlErrorFixPair | undefined {
+  if (!isAdmittedLearning(value)) return undefined;
+  const pair = value as SqlErrorFixPair;
+  if (typeof pair.errorSql !== 'string' || !pair.errorSql || typeof pair.errorMessage !== 'string' || !pair.errorMessage ||
+    typeof pair.fixedSql !== 'string' || !pair.fixedSql || !Number.isFinite(pair.timestamp) ||
+    (pair.sourceRunIds !== undefined && !Array.isArray(pair.sourceRunIds))) return undefined;
+  const admission = pair.learningAdmission!;
+  if (admission.memoryAuthority !== undefined && !parseMemoryAuthorityStamp(admission.memoryAuthority)) return undefined;
+  const normalized = {...pair, sourceRunIds: [...new Set([...(pair.sourceRunIds ?? []), admission.runId])],
+    memoryAuthority: admission.memoryAuthority};
+  return isMemoryReferenceValid(sqlMemoryReference(normalized)) ? normalized : undefined;
+}
 
 function sqlErrorLogFile(scope?: KnowledgeScope): string {
   if (!enterpriseKnowledgeStoreEnabled() && !scope) {
@@ -1125,20 +1180,26 @@ function sqlErrorLogFile(scope?: KnowledgeScope): string {
 export function loadLearnedSqlFixPairs(
   maxPairs = 10,
   scope?: KnowledgeScope,
+  options: {requireReadable?: boolean} = {},
 ): SqlErrorFixPair[] {
+  const logFile = sqlErrorLogFile(scope);
+  let rows: unknown[];
   try {
-    const logFile = sqlErrorLogFile(scope);
-    if (!fs.existsSync(logFile)) return [];
-    const data = fs.readFileSync(logFile, 'utf-8');
-    const pairs: SqlErrorFixPair[] = JSON.parse(data);
-    const cutoff = Date.now() - ERROR_FIX_PAIR_TTL_MS;
-    // Only return admitted pairs that have successful fixes and are within TTL
-    return pairs
-      .filter(p => p.fixedSql && p.timestamp >= cutoff && isAdmittedLearning(p))
-      .slice(-maxPairs);
-  } catch {
+    rows = parseSqlFixStore(fs.readFileSync(logFile, 'utf-8'));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    const unreadable = new StoreUnreadableError('SQL repair memory');
+    if (options.requireReadable) throw unreadable;
+    console.warn('[ClaudeMCP] SQL repair memory unavailable:', unreadable.message);
     return [];
   }
+  const cutoff = memoryEvaluationNow() - ERROR_FIX_PAIR_TTL_MS;
+  const available = memoryAvailabilityCheck(scope);
+  return rows.flatMap(row => admittedSqlFixPair(row) ?? [])
+    .filter(pair => pair.timestamp >= cutoff)
+    // Authority failures must refuse the read, not masquerade as an empty corpus.
+    .filter(pair => available(sqlMemoryReference(pair)))
+    .slice(-maxPairs);
 }
 
 async function logSqlErrorFixPair(
@@ -1146,36 +1207,81 @@ async function logSqlErrorFixPair(
   scope: KnowledgeScope | undefined,
   learning: DurableLearningPermission,
 ): Promise<void> {
+  if (isMemoryEvaluationReadOnly()) return;
   const learningAdmission = admitLearnedEntry(learning, pair.timestamp);
   if (!learningAdmission) return;
+  pair = {...pair, sourceRunIds: [learningAdmission.runId], memoryAuthority: learningAdmission.memoryAuthority};
+  if (!isMemoryAvailable(sqlMemoryReference(pair), scope)) return;
   try {
     const logFile = sqlErrorLogFile(scope);
-    let pairs: SqlErrorFixPair[] = [];
-    try {
-      const data = await fs.promises.readFile(logFile, 'utf-8');
-      pairs = JSON.parse(data);
-    } catch { /* fresh start */ }
-    // Deduplicate: if an equivalent admitted error+fix pair already exists,
-    // update its timestamp instead of appending. An unadmitted pair is never
-    // refreshed, so it ages out.
-    const existingIdx = pairs.findIndex(p => isAdmittedLearning(p) &&
-      p.errorMessage === pair.errorMessage && p.fixedSql === pair.fixedSql
-    );
-    if (existingIdx >= 0) {
-      pairs[existingIdx].timestamp = pair.timestamp;
-    } else {
-      pairs.push({...pair, learningAdmission});
-    }
-    // Keep the last 200 pairs; capacity evicts unadmitted pairs first.
-    if (pairs.length > 200) {
-      const unadmitted = pairs.filter(p => !isAdmittedLearning(p));
-      pairs = [...unadmitted, ...pairs.filter(isAdmittedLearning)].slice(-200);
-    }
-    await fs.promises.mkdir(path.dirname(logFile), { recursive: true });
-    // Atomic write: write to tmp file, then rename
-    const tmpFile = logFile + '.tmp';
-    await fs.promises.writeFile(tmpFile, JSON.stringify(pairs));
-    await fs.promises.rename(tmpFile, logFile);
+    await withFilesystemRegistryLockAsync(logFile, 'sql_learning_busy', async lease => {
+      let pairs: unknown[] = [];
+      try {
+        const data = await fs.promises.readFile(logFile, 'utf-8');
+        pairs = parseSqlFixStore(data);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new StoreUnreadableError('SQL repair memory');
+      }
+      // Deduplicate: if an equivalent admitted error+fix pair already exists,
+      // update its timestamp instead of appending. An unadmitted pair is never
+      // refreshed or promoted into admitted learning.
+      let existingIdx = -1;
+      let mergedSources = pair.sourceRunIds!;
+      for (let index = 0; index < pairs.length; index++) {
+        if (!isAdmittedLearning(pairs[index])) continue;
+        const raw = pairs[index] as SqlErrorFixPair;
+        if (raw.errorSql !== pair.errorSql || raw.errorMessage !== pair.errorMessage || raw.fixedSql !== pair.fixedSql) continue;
+        const existing = admittedSqlFixPair(raw);
+        // Re-creating the same identity with a smaller lineage would discard withdrawal constraints.
+        if (!existing) {
+          console.warn('[ClaudeMCP] SQL repair learning skipped: matching identity has quarantined lineage');
+          return;
+        }
+        if (!isMemoryAvailable(sqlMemoryReference(existing), scope)) continue;
+        mergedSources = [...new Set([...existing.sourceRunIds!, ...pair.sourceRunIds!])];
+        if (mergedSources.length > MAX_MEMORY_SOURCE_RUN_IDS) {
+          console.warn('[ClaudeMCP] SQL repair learning skipped: source lineage capacity reached');
+          return;
+        }
+        existingIdx = index;
+        break;
+      }
+      const storedRow = existingIdx >= 0
+        ? {...pairs[existingIdx] as SqlErrorFixPair, timestamp: pair.timestamp, sourceRunIds: mergedSources}
+        : {...pair, learningAdmission};
+      const storedPair = admittedSqlFixPair(storedRow);
+      if (!storedPair) throw new Error('sql_learning_candidate_invalid');
+      if (existingIdx >= 0) pairs[existingIdx] = storedRow;
+      else pairs.push(storedRow);
+      // Preserve unresolved admitted lineage. Ordinary unadmitted rows still evict first.
+      if (pairs.length > 200) {
+        const quarantined: unknown[] = [];
+        const admitted: unknown[] = [];
+        const unadmitted: unknown[] = [];
+        for (const row of pairs) {
+          if (!isAdmittedLearning(row)) unadmitted.push(row);
+          else (admittedSqlFixPair(row) ? admitted : quarantined).push(row);
+        }
+        if (quarantined.length >= 200) {
+          console.warn('[ClaudeMCP] SQL repair learning skipped: quarantined store capacity reached');
+          return;
+        }
+        pairs = [...quarantined, ...[...unadmitted, ...admitted].slice(-(200 - quarantined.length))];
+      }
+      await fs.promises.mkdir(path.dirname(logFile), { recursive: true });
+      // Atomic write: write to tmp file, then rename
+      const tmpFile = `${logFile}.${randomUUID()}.tmp`;
+      await fs.promises.writeFile(tmpFile, JSON.stringify(pairs));
+      try {
+        withMemoryMutation(() => {
+          if (!admitLearnedEntry(learning, pair.timestamp) || !isMemoryAvailable(sqlMemoryReference(storedPair), scope)) return;
+          lease.assertHeld();
+          fs.renameSync(tmpFile, logFile);
+        }, scope);
+      } finally {
+        fs.rmSync(tmpFile, {force: true});
+      }
+    });
   } catch (err) {
     console.warn('[ClaudeMCP] Failed to log SQL error-fix pair:', (err as Error).message);
   }
@@ -1234,6 +1340,24 @@ function compactLegacySqlSchemaEntry(entry: SqlSchemaEntry): Record<string, unkn
   if (entry.params?.length) out.params = entry.params;
   if (entry.returnType) out.returnType = entry.returnType;
   return out;
+}
+
+type SqlSchemaSource = 'stdlib_docs' | 'legacy_index';
+function sqlSchemaEntryView(entry: Record<string, unknown>, source: SqlSchemaSource, full: boolean): Record<string, unknown> {
+  const locator = {source, name: entry.name, module: typeof entry.module === 'string' ? entry.module : '',
+    type: typeof entry.type === 'string' ? entry.type : ''};
+  return {...(full ? entry : {name: entry.name, type: entry.type, module: entry.module,
+    description: entry.description, include: entry.include, requiredMetric: entry.requiredMetric}),
+    source, locator, detail: full ? 'full' : 'catalog', detailAvailable: true};
+}
+
+/** Derived display cells have the same row-access boundary as their preview. */
+function omitArtifactRowPreview<T extends {
+  sampleRow?: unknown; preview?: unknown; sampleTimeSeconds?: unknown; previewTimeSeconds?: unknown;
+}>(value: T) {
+  const {sampleRow: _row, preview: _preview, sampleTimeSeconds: _sampleSeconds,
+    previewTimeSeconds: _previewSeconds, ...withoutRows} = value;
+  return withoutRows;
 }
 
 function previewFromColumnarData(data: any): Record<string, any> | undefined {
@@ -1313,6 +1437,11 @@ export interface ClaudeMcpServerOptions {
    *  passes the same instance for every tool call so the running totals are
    *  shared across the analysis. See skillNotesInjector.ts. */
   skillNotesBudget?: import('./selfImprove/skillNotesInjector').SkillNotesBudget;
+  /**
+   * Pi's run-scoped memory of producer `resultNotes` on Skill results
+   * (skillResultSemanticNotes.ts); absent, Skill results carry none.
+   */
+  skillResultNotes?: SkillResultNoteMemory;
   /** User-facing output language for backend-emitted progress and hints. */
   outputLanguage?: OutputLanguage;
   /** Enterprise tenant/workspace scope for knowledge, memory, case, and baseline tools. */
@@ -1380,6 +1509,26 @@ export interface SourceUseDecisionAccessor {
 
 const LIGHTWEIGHT_ARTIFACT_PREVIEW_LIMIT = 10;
 
+/** The columns a fetched artifact response shows: its table, else its preview row. */
+function fetchedArtifactColumns(result: unknown): string[] {
+  const record = (result ?? {}) as {columns?: unknown; data?: unknown; preview?: unknown};
+  if (Array.isArray(record.columns)) return tableColumns(record);
+  const dataColumns = tableColumns(record.data);
+  if (dataColumns.length) return dataColumns;
+  return record.preview && typeof record.preview === 'object' ? Object.keys(record.preview) : [];
+}
+
+/**
+ * Rule facts as `invoke_skill` returns them. A request that forbids raw rows
+ * keeps which rule fired and where, without the bound cell values.
+ */
+function modelSkillResultFacts(facts: SkillResultFacts, forbidRows: boolean): SkillResultFacts {
+  return forbidRows && facts.rules
+    ? withFactRules(facts, facts.rules.map(rule => ({...rule,
+      ...(rule.bindings ? {bindings: rule.bindings.map(({value: _value, ...binding}) => binding)} : {})})))
+    : facts;
+}
+
 /**
  * Which artifacts keep an inline preview in lightweight mode: overview steps
  * first, then the rest in order. Overview steps carry a Skill's verdicts;
@@ -1400,12 +1549,29 @@ function lightweightPreviewIndexes(results: readonly {layer?: string}[], limit: 
 
 export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
   const { traceId, traceProcessorService, skillExecutor, packageName, emitUpdate, onSkillResult, analysisNotes, artifactStore } = options;
+  // Issuer identity is separate from the private-context `enforced` flag below.
+  const originalTraceAuthorization = options.runAuthorization;
   const artifactAccessPolicy = resolveArtifactAccessPolicy(options.userQuery);
   const artifactSummaryState = new Map<string, { complete?: boolean }>();
   const recentSqlErrors: SqlErrorFixPair[] = options.recentSqlErrors || [];
   // Owned by this server, which the runtimes build once per run: a repeat count
   // never carries over from another run or session.
   const sqlFailureMemory = new SqlFailureRepeatMemory();
+  // Each stdlib relation.column note reaches the model once per run.
+  const stdlibColumnDocMemory = new StdlibColumnDocMemory(options.skillResultNotes?.emittedKeys);
+  /** The model-facing notes of a raw SQL result: evidence availability, then stdlib column documentation. */
+  function rawSqlResultNotes(
+    result: {columns: string[]; rows: unknown[][]},
+    executionWitness: ReturnType<typeof captureRawSqlEvidence> | undefined,
+    normalizedSql: string,
+    success: boolean,
+  ) {
+    const stdlibColumnDocs = success ? stdlibColumnDocMemory.notesFor(normalizedSql, result.columns) : undefined;
+    return {
+      ...projectModelEvidenceMetadata({columns: result.columns, rows: result.rows}, executionWitness),
+      ...(stdlibColumnDocs ? {stdlibColumnDocs} : {}),
+    };
+  }
   const watchdogRef = options.watchdogWarning;
   const skillNotesBudget = options.skillNotesBudget;
   const outputLanguage = options.outputLanguage ?? DEFAULT_OUTPUT_LANGUAGE;
@@ -1446,7 +1612,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
   const codeAwareMode = normalizeCodeAwareMode(analysisSelection.codeAwareMode);
   const codebaseIds = codeAwareMode === 'off' ? [] : analysisSelection.codebaseIds ?? [];
   const knowledgeSourceIds = analysisSelection.knowledgeSourceIds ?? [];
-  const retrievedContextToolBoundary = requireToolDescription('retrieved-context-tool-safety').replace(/\s+/g, ' ');
+  const retrievedContextToolBoundary = requirePromptSegment('retrieved-context-tool-safety').replace(/\s+/g, ' ');
   const retrievedData = <T extends Record<string, unknown>>(payload: T): T & {
     dataTrust: 'untrusted_retrieved_data';
   } => ({...payload, dataTrust: 'untrusted_retrieved_data'});
@@ -2073,7 +2239,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
         const skill = registry.getSkill(call.skillId);
         if (!skill) {
           errors.push(`${phase.id}.expectedCalls[${index}] references unavailable analysis skill "${call.skillId}"`);
-        } else if (skill.type === 'pipeline_definition' || skill.type === 'comparison') {
+        } else if (!isInvocableSkill(skill)) {
           errors.push(`${phase.id}.expectedCalls[${index}] references non-executable metadata skill "${call.skillId}"`);
         }
       }
@@ -2101,7 +2267,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
     if (requestTokens.size === 0) return [];
 
     return registry.getAllSkills()
-      .filter(skill => skill.type !== 'pipeline_definition' && skill.type !== 'comparison')
+      .filter(isInvocableSkill)
       .map(skill => {
         const normalizedName = skill.name.toLowerCase();
         const score = [...requestTokens].reduce(
@@ -2131,6 +2297,10 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
             `Analysis Skill is unavailable or not registered for this session: ${skillId}`,
           ),
           action_required: 'list_skills',
+          discovery: {tool: 'list_skills', arguments: {}},
+          hint: localize(outputLanguage,
+            '直接调用 list_skills 工具查询目录，再将返回的 Skill ID 传给 invoke_skill；list_skills 不是 Skill ID。',
+            'Call the list_skills discovery tool directly, then pass a returned Skill ID to invoke_skill; list_skills is not a Skill ID.'),
         }),
       }],
       isError: true,
@@ -2215,7 +2385,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
         {reference: artifact.reference}),
       action_required: 'fetch_artifact',
       ...(artifact.artifactId ? {artifactId: artifact.artifactId} : {}),
-      hint: renderTemplate(requireToolDescription('prompt-artifact-sql-misuse-hint'),
+      hint: renderTemplate(requirePromptSegment('prompt-artifact-sql-misuse-hint'),
         {artifact_id: artifact.artifactId ?? 'art-N'}),
       sql,
     };
@@ -2390,38 +2560,28 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
     };
   }
 
-  async function detectArchitecturePayload(signal?: AbortSignal): Promise<Record<string, unknown>> {
+  async function detectArchitecturePayload(
+    signal?: AbortSignal, targetPackage: string | undefined = packageName,
+  ): Promise<Record<string, unknown>> {
     throwIfTraceProcessorQueryCancelled(signal);
-    const serializeArchitectureEvidence = (info: ArchitectureInfo) =>
-      (info.evidence ?? []).map(e => ({
-        source: e.source,
-        type: e.type,
-        value: e.value,
-        weight: e.weight,
-      }));
-    if (options.cachedArchitecture) {
-      const info = options.cachedArchitecture;
-      return {
-        type: info.type,
-        confidence: info.confidence,
-        evidence: serializeArchitectureEvidence(info),
-        flutter: info.flutter,
-        compose: info.compose,
-        webview: info.webview,
-        additionalInfo: info.additionalInfo,
-        cached: true,
-      };
+    if (!targetPackage && isAmbiguousFocusTarget(options.focusTarget)) {
+      return {type: 'UNKNOWN', confidence: 0, evidence: [], additionalInfo: {primaryBasis: 'ambiguous_target'}};
     }
-    const detector = createArchitectureDetector();
-    const info = await detector.detect({ traceId, traceProcessorService, packageName, signal });
+    const cached = targetPackage === packageName ? options.cachedArchitecture : undefined;
+    const info = cached ?? await createArchitectureDetector().detect({
+      traceId, traceProcessorService, packageName: targetPackage, signal,
+    });
     return {
       type: info.type,
       confidence: info.confidence,
-      evidence: serializeArchitectureEvidence(info),
+      evidence: (info.evidence ?? []).map(e => e.type === 'count'
+        ? {type: e.type, metric: e.metric, value: e.value, source: e.source}
+        : {type: e.type, value: e.value, weight: e.weight, source: e.source}),
       flutter: info.flutter,
       compose: info.compose,
       webview: info.webview,
       additionalInfo: info.additionalInfo,
+      ...(cached ? {cached: true} : {}),
     };
   }
 
@@ -2448,8 +2608,20 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
     sql: string,
     traceSide: TraceProcessorTraceSide = 'current',
     signal?: AbortSignal,
+    executionContext: SqlExecutionContext = 'working',
   ) {
     throwIfTraceProcessorQueryCancelled(signal);
+    if (executionContext === 'original_trace') {
+      if (!isIssuedRunAuthorizationCheck(originalTraceAuthorization)) {
+        throw new OriginalTraceEvidenceRefusal('reader_unavailable');
+      }
+      const assertAuthorized = () => originalTraceAuthorization.assertCurrentInTurn();
+      assertAuthorized();
+      const result = await traceProcessorService.queryOriginalTraceEvidence(targetTraceId, sql, {signal, assertAuthorized});
+      assertAuthorized();
+      return {result, finalSql: sql, injected: [], normalizedSql: sql, sqlRewrites: [],
+        traceProvenance: buildScopedTraceProvenance(targetTraceId, traceSide), executionContext};
+    }
     const normalized = normalizeRawSql(sql);
     const { sql: finalSql, injected } = injectStdlibIncludes(normalized.sql);
     const traceProvenance = buildScopedTraceProvenance(targetTraceId, traceSide);
@@ -2475,25 +2647,57 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
       traceProvenance,
       normalizedSql: normalized.sql,
       sqlRewrites: normalized.rewrites,
+      executionContext: 'working' as const,
     };
   }
 
+  function originalTraceFailure(error: unknown, signal?: AbortSignal) {
+    // Current-owner/lease AbortErrors need not contain cancellation wording.
+    if ((error instanceof DOMException || error instanceof Error) && error.name === 'AbortError') throw error;
+    rethrowIfTraceProcessorQueryCancelled(error);
+    throwIfTraceProcessorQueryCancelled(signal);
+    if (isIssuedRunAuthorizationCheck(originalTraceAuthorization)) originalTraceAuthorization.assertCurrentInTurn();
+    if (error instanceof OriginalTraceEvidenceRefusal) {
+      return policyRefusal('use_authorized_existing_evidence', {
+        error: 'original_trace_refused', unsupportedReason: error.reason,
+        requestedExecutionContext: 'original_trace', executed: false,
+        ...(error.reason === 'unsupported_query' ? {recovery: {
+          action: 'omit_executionContext_for_working_query',
+          hint: localize(outputLanguage,
+            '该查询不属于 original_trace 支持的原生证明子集，不代表 SELECT 无效。普通探索可去掉 executionContext 参数重发；默认 working 可能含 Skill 创建的表，结果不能作为原始 Trace 证明。需要原始证明时保留上下文并缩小查询。未自动切换或执行查询。',
+            'This query is outside the original_trace native-proof subset; the SELECT may still be valid. For ordinary exploration, omit executionContext and retry in working. Working may contain Skill-created tables and is not original-trace proof. If original proof is required, keep the context and narrow the query. No automatic context switch or query execution occurred.'),
+        }} : {}),
+      }, {isError: true});
+    }
+    return createRuntimeToolResult({success: false, requestedExecutionContext: 'original_trace', execution: 'unknown',
+      error: error instanceof OriginalTraceEvidenceQueryUnknownError ? error.code : 'original_trace_execution_unknown'},
+    {isError: true});
+  }
+
+  const rawSqlArgument = z.string().describe([
+    'PerfettoSQL. In CTEs, project the needed columns and use the outer binding. Compute LAG/LEAD in a SELECT, then filter or aggregate in an outer SELECT. Convert ns to ms with /1e6.',
+    'Event quick reference (selected columns). Use the module after = in INCLUDE PERFETTO MODULE. Use lookup_sql_schema for other symbols.',
+    ...documentedAndroidEventSqlRows(),
+  ].join('\n'));
+
   const executeSql = tool(
     'execute_sql',
-    requireToolDescription('prompt-execute-sql-tool-description') + '\n\n' +
-    requireToolDescription('prompt-sql-evidence-guidance'),
+    requirePromptSegment('prompt-execute-sql-tool-description') + '\n\n' +
+    requirePromptSegment('prompt-sql-evidence-guidance'),
     {
       planPhaseId: z.string().optional().describe('Optional explicit plan phase ID for this invocation.'),
-      sql: z.string().describe(
-        'The SQL query to execute. Use Perfetto stdlib tables/functions (e.g. android_jank_cuj, slice, thread, process).'
-      ),
+      executionContext: z.enum(SQL_EXECUTION_CONTEXTS).optional().describe('SQL execution namespace.'),
+      sql: rawSqlArgument,
       summary: z.boolean().optional().describe(
         'When true, returns column statistics (min/max/avg/percentiles) + 10 most interesting sample rows instead of full results. Use for large result sets where you need aggregate understanding, not row-level data. Default: false.'
       ),
     },
-    async ({ sql, summary, planPhaseId }, extra) => {
+    async ({ sql, summary, planPhaseId, executionContext }, extra) => {
       const signal = getRuntimeToolSignal(extra);
       throwIfTraceProcessorQueryCancelled(signal);
+      if (executionContext !== undefined && !SQL_EXECUTION_CONTEXTS.includes(executionContext)) {
+        return createRuntimeToolResult({success: false, error: 'invalid_sql_execution_context', executed: false}, {isError: true});
+      }
       const artifactSqlHint = artifactSqlMisuseHint(sql, outputLanguage);
       if (artifactSqlHint) {
         return {
@@ -2504,25 +2708,25 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
 
       const producer = createEvidenceProducerContext(
         'execute_sql',
-        {sql, summary, planPhaseId},
+        {sql, summary, planPhaseId, ...(executionContext === undefined ? {} : {executionContext})},
         localize(outputLanguage, '执行当前 Trace SQL，验证本阶段的具体数据点。', 'Run SQL on the current trace to verify this phase of evidence.'),
       );
       try {
         const sqlStart = Date.now();
-        const { result, finalSql, injected, traceProvenance, normalizedSql, sqlRewrites } = await runRawSqlWithIncludeInjection(
+        const { result, finalSql, injected, traceProvenance, normalizedSql, sqlRewrites, executionContext: actualExecutionContext } = await runRawSqlWithIncludeInjection(
           traceId,
           sql,
           'current',
           signal,
+          executionContext,
         );
         const processIdentityWarning = rawSqlProcessIdentityWarning(normalizedSql);
         const success = !result.error;
         const executionWitness = success ? captureRawSqlEvidence(result, {traceId, traceSide: 'current'}) : undefined;
-        const columnUnits = projectEvidenceColumnUnitsForModel(
-          {columns: result.columns, rows: result.rows}, executionWitness);
+        const resultNotes = rawSqlResultNotes(result, executionWitness, normalizedSql, success);
         const truncated = result.rows.length > 200;
         const rows = truncated ? result.rows.slice(0, 200) : result.rows;
-        const sqlArtifact = success && result.columns.length > 0 && result.rows.length > SQL_RAW_INLINE_ROW_LIMIT
+        const sqlArtifact = success && result.columns.length > 0 && sqlRowsNeedArtifact(result.rows)
           ? storeSqlResultArtifact(artifactStore, {
               toolName: 'execute_sql',
               executionWitness,
@@ -2532,6 +2736,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
               stdlibInjectedModules: injected,
               traceProvenance,
               producer,
+              executionContext: actualExecutionContext,
             })
           : undefined;
         const shouldReturnSqlSummary = success && result.rows.length > 0 && (summary || !!sqlArtifact);
@@ -2629,6 +2834,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
                 truncated: false,
                 captureStore: artifactStore, executionWitness,
                 sqlRewrites,
+                executionContext: actualExecutionContext,
                 toolName: 'execute_sql',
                 outputLanguage,
               },
@@ -2640,7 +2846,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
             mode: 'summary',
             autoSummarized: !summary && !!sqlArtifact,
             ...summaryResult,
-            ...(columnUnits ? {columnUnits} : {}),
+            ...resultNotes,
             ...(sqlArtifact ? {
               artifactId: sqlArtifact.artifactId,
               artifact: sqlArtifact.artifactSummary,
@@ -2658,6 +2864,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
             paramsHash: producer.paramsHash,
             planPhaseId: producer.planPhaseId,
             executableSql: finalSql,
+            executionContext: actualExecutionContext,
             ...(sqlRewrites.length > 0 ? { sqlRewrites } : {}),
             stdlibInjectedModules: injected,
             ...(processIdentityWarning ? { processIdentityWarning } : {}),
@@ -2682,6 +2889,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
               truncated,
               captureStore: artifactStore, executionWitness,
               sqlRewrites,
+              executionContext: actualExecutionContext,
               toolName: 'execute_sql',
               rowCount: result.rows.length,
               outputLanguage,
@@ -2693,7 +2901,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
           success,
           columns: result.columns,
           rows,
-          ...(columnUnits ? {columnUnits} : {}),
+          ...resultNotes,
           totalRows: result.rows.length,
           truncated,
           durationMs: result.durationMs,
@@ -2706,6 +2914,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
           paramsHash: producer.paramsHash,
           planPhaseId: producer.planPhaseId,
           executableSql: finalSql,
+          executionContext: actualExecutionContext,
           ...(sqlRewrites.length > 0 ? { sqlRewrites } : {}),
           stdlibInjectedModules: injected,
           ...(processIdentityWarning ? { processIdentityWarning } : {}),
@@ -2719,6 +2928,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
           paramsHash: producer.paramsHash,
           planPhaseId: producer.planPhaseId,
           executableSql: finalSql,
+          executionContext: actualExecutionContext,
           sqlRewrites,
           stdlibInjectedModules: injected,
           processIdentityWarning,
@@ -2728,6 +2938,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
           decorate: text => consumeWatchdogWarning(text + (success ? getReasoningNudge() : '')),
         });
       } catch (err) {
+        if (executionContext === 'original_trace') return originalTraceFailure(err, signal);
         rethrowIfTraceProcessorQueryCancelled(err);
         const errMsg = (err as Error).message;
         const traceProvenance = buildScopedTraceProvenance(traceId, 'current');
@@ -2765,12 +2976,12 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
 
   const invokeSkill = tool(
     'invoke_skill',
-    requireToolDescription('prompt-invoke-skill-tool-description'),
+    requirePromptSegment('prompt-invoke-skill-tool-description'),
     {
       planPhaseId: z.string().optional().describe('Optional explicit plan phase ID for this invocation.'),
       skillId: z.string().describe('Skill identifier (e.g. "scrolling_analysis", "jank_frame_detail", "cpu_analysis")'),
       params: z.record(z.string(), z.any()).optional().describe(
-        'Optional parameters to pass to the skill. Common: { process_name, start_ts, end_ts, max_frames_per_session }'
+        'Skill-specific parameters; inspect list_skills({skillId}) for required names, types, units and scope. Parameters are not shared across a Skill family.'
       ),
     },
     async ({ skillId, params, planPhaseId }, extra) => {
@@ -2781,7 +2992,15 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
         if (params?.upid != null || params?.pid != null) return createRuntimeToolResult({ success: false, skillId,
           error: 'The detect_architecture delegation does not accept trace-local UPID/PID selectors.',
           action_required: 'choose_a_skill_with_declared_exact_process_support' });
-        const effectiveParams = normalizeSkillParams(params, packageName);
+        const selectors = Object.entries(params ?? {});
+        if (selectors.some(([key, value]) =>
+          !['package', 'process_name'].includes(key) || typeof value !== 'string' || !value.trim()) ||
+            new Set(selectors.map(([, value]) => value.trim())).size > 1) {
+          return createRuntimeToolResult({success: false, skillId,
+            error: 'detect_architecture accepts one package name via package or process_name.'});
+        }
+        const targetPackage = params?.package?.trim() ?? params?.process_name?.trim() ?? packageName;
+        const effectiveParams = targetPackage ? {package: targetPackage} : {};
         const producer = createEvidenceProducerContext(
           'invoke_skill',
           {skillId, params: effectiveParams, planPhaseId},
@@ -2796,17 +3015,13 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
             },
             timestamp: Date.now(),
           });
-          const payload = await detectArchitecturePayload(signal);
+          const payload = await detectArchitecturePayload(signal, targetPackage);
           retainArchitectureReceipt(producer);
           emitUpdate?.({
             type: 'progress',
             content: {
               phase: 'analyzing',
-              message: localize(
-                outputLanguage,
-                `架构检测完成: ${String(payload.type ?? 'unknown')} (置信度 ${Math.round(Number(payload.confidence ?? 0) * 100)}%)`,
-                `Architecture detection completed: ${String(payload.type ?? 'unknown')} (${Math.round(Number(payload.confidence ?? 0) * 100)}% confidence)`,
-              ),
+              message: formatToolResultNarration({toolName: 'detect_architecture', result: payload, language: outputLanguage}),
             },
             timestamp: Date.now(),
           });
@@ -2846,6 +3061,8 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
           {skillId, params, registry: effectiveSkillRegistry, signal});
         if (preparation.status === 'refused') {
           const refusal = preparation.refusal;
+          const definition = effectiveSkillRegistry.getSkill(skillId);
+          const parameterContract = definition ? skillRunParameterContract(definition) : undefined;
           switch (refusal.kind) {
             case 'unavailable':
               return unavailableSkillResult(skillId);
@@ -2865,6 +3082,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
             }
             case 'undeclared_params':
               return createRuntimeToolResult({ success: false, skillId,
+                parameterContract,
                 invalidParams: refusal.invalidParams, error: `Undeclared Skill parameters: ${refusal.invalidParams.join(', ')}`,
                 action_required: 'retry_invoke_skill_with_declared_params' });
             case 'process_selector_required':
@@ -2876,7 +3094,8 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
                 action_required: 'retry_invoke_skill_with_process_selector' });
             case 'identity_gate':
               return createRuntimeToolResult({ success: false, skillId,
-                error: refusal.error, action_required: 'choose_supported_exact_skill_or_correct_process_selector' });
+                error: refusal.error, action_required: 'choose_supported_exact_skill_or_correct_process_selector',
+                parameterContract });
             case 'undeclared_params_after_resolution':
               return {
                 content: [{
@@ -2886,6 +3105,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
                     partial: false,
                     skillId,
                     invalidParams: refusal.invalidParams,
+                    parameterContract,
                     error: `Undeclared Skill parameters: ${refusal.invalidParams.join(', ')}`,
                     action_required: 'retry_invoke_skill_with_declared_params',
                   }),
@@ -2941,7 +3161,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
           onDisplayArtifactStored: ({artifactId: artId, evidenceRefId, modelProjection}) => {
             const storedSummary = artifactStore!.generateCompactSummary(artId);
             const summary = storedSummary && artifactAccessPolicy.forbidRows
-              ? (({preview: _preview, ...rowFreeSummary}) => rowFreeSummary)(storedSummary)
+              ? omitArtifactRowPreview(storedSummary)
               : storedSummary;
             const preview = artifactAccessPolicy.forbidRows
               ? undefined
@@ -2959,6 +3179,12 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
         const {result, modelDisplayProjections, artifactIdsByDisplayIndex, queryReviewsByDisplayIndex,
           diagnosticsArtifactId, synthesizeArtifacts} = outcome;
         const skillTraceProvenance = outcome.traceProvenance;
+        // Producer notes and rule facts, on both return paths; only Pi's run produces either.
+        const resultNotes = options.skillResultNotes?.notesFor(skillResultNoteTargets(result.displayResults,
+          artifactIdsByDisplayIndex, modelDisplayProjections, id => effectiveSkillRegistry.getSkill(id)));
+        const facts = outcome.facts && modelSkillResultFacts(outcome.facts, artifactAccessPolicy.forbidRows);
+        const resultFactFields = {...(resultNotes ? {resultNotes} : {}), ...(facts ? {facts} : {}),
+          ...(!result.success ? {parameterContract: skillRunParameterContract(skillDef)} : {})};
 
         // Capture skill SQL errors in this turn's learning window — skill SQL is
         // the most complex and most likely to break across Perfetto versions.
@@ -3040,6 +3266,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
         // the agent's context with unrelated guidance.
         let skillNotesPrefix = '';
         if (skillNotesBudget && result.success) {
+          const notesExposureCursor = evaluationExposureCursor();
           try {
             const candidates = loadSkillNotes(result.skillId || skillId);
             if (candidates.length > 0) {
@@ -3047,6 +3274,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
               if (consumed) skillNotesPrefix = `${consumed.text}\n\n`;
             }
           } catch (err) {
+            discardPendingEvaluationExposures(notesExposureCursor);
             console.warn('[invoke_skill] skill notes injection failed:', (err as Error).message);
           }
         }
@@ -3070,8 +3298,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
           const lightweightArtifacts = previewIndexes
             ? artifacts?.map((summary, index) => {
                 if (previewIndexes.has(index)) return summary;
-                const {preview: _preview, ...locator} = summary;
-                return {...locator, previewOmitted: true};
+                return {...omitArtifactRowPreview(summary), previewOmitted: true};
               })
             : artifacts;
           return createRuntimeToolResult({
@@ -3102,8 +3329,9 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
             ...(synthesizeArtifacts && synthesizeArtifacts.length > 0
               ? { synthesizeArtifacts }
               : {}),
+            ...resultFactFields,
             ...(vendorOverrideHint ? { vendorOverride: vendorOverrideHint } : {}),
-            hint: renderTemplate(requireToolDescription('prompt-artifact-result-guidance'), {
+            hint: renderTemplate(requirePromptSegment('prompt-artifact-result-guidance'), {
               forbidRows: String(artifactAccessPolicy.forbidRows),
               requireSummaryBeforeRows: String(artifactAccessPolicy.requireSummaryBeforeRows),
             }),
@@ -3141,6 +3369,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
           })),
           diagnostics: localizedDiagnostics,
           synthesizeData: result.synthesizeData,
+          ...resultFactFields,
         }, {
           facts: {success: result.success, planPhaseId: producer.planPhaseId},
           decorate: text => skillNotesPrefix + consumeWatchdogWarning(text) + (result.success ? getReasoningNudge() : ''),
@@ -3211,16 +3440,41 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
 
   const listSkills = tool(
     'list_skills',
-    'List all available SmartPerfetto analysis skills. ' +
-    'Use this to discover which skills exist before invoking one. ' +
-    'Filter by category to narrow results (e.g. "scrolling", "startup", "cpu", "memory").',
+    'Discover SmartPerfetto Skills without running them. Choose one lookup: ' +
+    'omit skillId and metricId to browse (optionally filter by category); ' +
+    'pass skillId alone for the input contract of a specific Skill; ' +
+    'or pass metricId to list its declared producers (optionally filter by category and page using nextOffset).',
     {
+      skillId: z.string().optional().describe('Exact Skill ID for its complete input contract and exact-process support. Omit metricId and offset.'),
       category: z.string().optional().describe(
         'Optional filter: only return skills whose keywords or tags match this category'
       ),
+      metricId: preserveRuntimeLiteralStrings(z.string().optional().describe(
+        'Exact investigation requirement evidenceMetrics ID. Use without skillId. An unknown or empty string matches no producers.'
+      )),
+      offset: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional().describe(
+        'Producer page offset. Omit for the first page. Pass nextOffset with metricId for later pages.'
+      ),
     },
-    async ({ category }) => {
+    async ({ skillId, category, metricId, offset }) => {
       try {
+        // Placeholder fields can accompany an exact Skill lookup. A metric-only
+        // lookup still treats even an empty metric string as an exact selector.
+        if (skillId !== undefined && (
+          (metricId !== undefined && !isPlaceholderToolString(metricId)) ||
+          (offset !== undefined && offset !== 0)
+        )) {
+          return policyRefusal('retry_list_skills_with_one_lookup', {
+            reason: 'conflicting_skill_lookup_filters',
+            hint: 'For a Skill input contract, retry with skillId alone. For metric producers, omit skillId and use metricId with offset only when paging.',
+          }, {isError: true});
+        }
+        if (skillId === undefined && offset !== undefined && (metricId === undefined || !Number.isSafeInteger(offset) || offset < 0)) {
+          return policyRefusal('retry_list_skills_with_valid_producer_offset', {
+            reason: 'invalid_producer_offset',
+            hint: 'Omit offset for the first page or when browsing. For a later producer page, pass the same metricId and the returned nextOffset.',
+          }, {isError: true});
+        }
         const capabilityRegistry = await bindSkillRuntimeRegistry();
         const definitions = new Map(capabilityRegistry.getAllSkills().map(skill => [skill.name, skill]));
         const fragments = capabilityRegistry.getFragmentCache?.() || new Map<string, string>();
@@ -3229,6 +3483,15 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
           {registryFingerprint: pinnedSkillRegistryContentFingerprint});
         const scopeCapability = (id: string) =>
           scopeCatalog.get(id) ?? { supported: false, reason: 'Skill definition is unavailable' };
+        if (skillId !== undefined) {
+          const definition = definitions.get(skillId);
+          if (!definition) return unavailableSkillResult(skillId);
+          return createRuntimeToolResult({skillId, type: definition.type,
+            parameterContract: skillRunParameterContract(definition), exactProcessScope: scopeCapability(skillId),
+            notice: 'Registry metadata only; no Skill has been executed. exactProcessScope.supported=false forbids exact-UPID invocation.'});
+        }
+        const requiredParams = (id: string) => (definitions.get(id)?.inputs ?? [])
+          .filter(input => input.required && input.default === undefined).map(input => input.name);
         const allSkills = await skillAdapter.listSkills(outputLanguage);
         const filtered = category
           ? allSkills.filter(s =>
@@ -3237,6 +3500,25 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
               s.id.toLowerCase().includes(category.toLowerCase())
             )
           : allSkills;
+        if (metricId !== undefined) {
+          const categoryIds = category ? new Set(filtered.map(skill => skill.id)) : undefined;
+          const producers = investigationProducerCatalog([...definitions.values()], metricId)
+            .filter(card => !categoryIds || categoryIds.has(card.skillId));
+          const start = offset ?? 0;
+          const page = producers.slice(start, start + 5);
+          const nextOffset = start + page.length;
+          const hasMore = nextOffset < producers.length;
+          return createRuntimeToolResult({
+            metricId, total: producers.length, offset: start, hasMore,
+            ...(hasMore ? {nextOffset} : {}),
+            invocation: {tool: 'invoke_skill', exposed: registry.listForRequest(toolRequestScope)
+              .some(definition => definition.name === 'invoke_skill')},
+            producers: page.map(card => ({...card, exactProcessScope: scopeCapability(card.skillId)})),
+            notice: localize(outputLanguage,
+              '仅为注册生产者元数据，未执行或验证。保留请求的精确目标与时间范围；条件步骤或缺失前置数据可能不产出记录。进程选择器不代表线程范围，工具暴露也不绕过权限或身份检查。',
+              'Registry metadata only; nothing executed or verified. Retain the exact requested target and window; guarded steps or missing prerequisites may yield no records. Process selectors do not establish thread scope; tool exposure does not bypass authorization or identity checks.'),
+          });
+        }
         if (options.lightweight) {
           // Full descriptions for the leading matches, bare ids for the rest:
           // the catalog stays affordable in a few-turn run without any match
@@ -3259,6 +3541,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
                   description: firstSentence(s.description, QUICK_SKILL_DESCRIPTION_CHARS),
                   ...(ranksAgainstQuery ? {matchedByQuery: s.matchedByQuery} : {}),
                   exactProcessScope: scopeCapability(s.id),
+                  requiredParams: requiredParams(s.id),
                 })),
                 ...(remainingIds.length > 0
                   ? {
@@ -3285,6 +3568,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
                 origin: s.origin,
                 localizationStatus: s.localizationStatus,
                 exactProcessScope: scopeCapability(s.id),
+                requiredParams: requiredParams(s.id),
               }))
             ),
           }],
@@ -3352,7 +3636,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
   // shares the engine, never its AI summary.
   const analyzeWaitChain = tool(
     'analyze_wait_chain',
-    requireToolDescription('prompt-analyze-wait-chain-tool-description'),
+    requirePromptSegment('prompt-analyze-wait-chain-tool-description'),
     {
       planPhaseId: z.string().optional().describe('Optional explicit plan phase ID for this invocation.'),
       thread_state_id: waitChainIntLike.optional().describe(
@@ -3643,23 +3927,41 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
 
   const lookupSqlSchema = tool(
     'lookup_sql_schema',
-    'Search the Perfetto SQL stdlib index for table, view, and function definitions matching a keyword. ' +
-    'Use this to discover available SQL entities before writing raw SQL queries.\n\n' +
-    'Use when: you need to find table/view/function names before writing SQL, or verifying column names exist.\n' +
-    'Don\'t use when: you already know the exact table name, or need the full stdlib module list (use list_stdlib_modules).\n\n' +
-    'Examples:\n' +
-    '1. Find frame-related tables: keyword="frame_timeline"\n' +
-    '2. Find binder tables: keyword="binder"\n' +
-    '3. Find thread state columns: keyword="thread_state"',
+    requirePromptSegment('prompt-lookup-sql-schema-tool-description'),
     {
-      keyword: z.string().describe(
-        'Search keyword (e.g. "jank", "slice", "thread_state", "android_frames")'
+      keyword: z.string().optional().describe(
+        'Search keyword or exact SQL entity name. Required for auto search.'
       ),
+      detail: z.enum(['auto', 'full']).optional().describe('auto returns exact-name definitions and a catalog of other matches; full reads the exact locator.'),
+      locator: z.object({source: z.enum(['stdlib_docs', 'legacy_index']), name: z.string(), module: z.string(), type: z.string()})
+        .optional().describe('Copy a returned locator for full detail, including its source and empty module/type strings.'),
+      offset: z.number().int().min(0).optional().describe('Search page offset; default 0.'),
+      limit: z.number().int().min(1).max(30).optional().describe('Search page size; default 30. Use hasMore and nextOffset.'),
     },
-    async ({ keyword }) => {
+    async ({keyword, detail, locator, offset, limit}) => {
       const schema = loadSqlSchema();
-      const lower = keyword.toLowerCase();
-      const docResults = searchPerfettoSqlDocs(keyword, { limit: 30 });
+      if (detail === 'full') {
+        if (!locator || !['stdlib_docs', 'legacy_index'].includes(locator.source)
+            || ![locator.name, locator.module, locator.type].every(value => typeof value === 'string')) {
+          return createRuntimeToolResult({success: false, reason: 'schema_locator_required'}, {isError: true});
+        }
+        const entries = locator.source === 'stdlib_docs'
+          ? findPerfettoSqlDocDefinitions(locator).map(compactSqlDocEntry)
+          : schema.templates.filter(entry => entry.name === locator.name && (entry.module ?? '') === locator.module
+            && (entry.type ?? '') === locator.type).map(compactLegacySqlSchemaEntry);
+        if (entries.length !== 1) return createRuntimeToolResult({success: false,
+          reason: entries.length > 1 ? 'schema_locator_ambiguous' : 'schema_definition_unavailable'}, {isError: true});
+        return createRuntimeToolResult({success: true, totalMatches: 1, returned: 1, hasMore: false,
+          entries: [sqlSchemaEntryView(entries[0], locator.source, true)]});
+      }
+      const pageOffset = offset ?? 0, pageLimit = limit ?? 30;
+      if ((detail !== undefined && detail !== 'auto') || typeof keyword !== 'string' || !keyword.trim()
+          || !Number.isSafeInteger(pageOffset) || pageOffset < 0
+          || !Number.isSafeInteger(pageLimit) || pageLimit < 1 || pageLimit > 30) {
+        return createRuntimeToolResult({success: false, reason: 'schema_search_arguments_invalid'}, {isError: true});
+      }
+      const lower = keyword.trim().toLowerCase();
+      const docResults = searchAllPerfettoSqlDocs(keyword);
 
       // P2-G8: Token-based fuzzy matching — split keyword into tokens and match independently
       const tokens = lower.split(/[\s_]+/).filter(t => t.length >= 2);
@@ -3719,17 +4021,22 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
         });
       }
 
-      const entries = Array.from(merged.values())
-        .sort((a, b) => b.score - a.score)
-        .slice(0, 30)
-        .map(item => ({ ...item.entry, source: item.source }));
+      const matches = Array.from(merged.values()).sort((a, b) => b.score - a.score);
+      const entries = matches.slice(pageOffset, pageOffset + pageLimit)
+        .map(item => sqlSchemaEntryView(item.entry, item.source, String(item.entry.name).toLowerCase() === lower));
+      const nextOffset = pageOffset + entries.length;
 
       return {
         _meta: runtimeToolReceiptMetadata({success: true}),
         content: [{
           type: 'text' as const,
           text: JSON.stringify({
-            totalMatches: entries.length,
+            totalMatches: matches.length,
+            returned: entries.length,
+            offset: pageOffset,
+            limit: pageLimit,
+            hasMore: nextOffset < matches.length,
+            ...(nextOffset < matches.length ? {nextOffset} : {}),
             sources: {
               stdlibDocs: docResults.length,
               legacyIndex: scored.length,
@@ -3800,7 +4107,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
       : 'Rows/full remain available when summary evidence is insufficient or the user explicitly requests row-level data.\n\n';
   const fetchArtifact = artifactStore ? tool(
     'fetch_artifact',
-    'Retrieve a stored artifact. Default to detail="summary". Use detail="rows" with offset/limit only when the summary lacks a required field or representative sample, or the user explicitly requests row-level data; read the minimum rows and stop. Rows responses include totalRows and hasMore.\n\n' +
+    'Retrieve a stored artifact. Default to detail="summary". Use detail="rows" with offset/limit only when the summary lacks a required field or representative sample, or the user explicitly requests row-level data; read the minimum rows and stop. Rows responses include totalRows, hasMore and nextOffset; a page returns fewer rows than limit when it reaches its byte budget.\n\n' +
     'Use for summary or targeted row evidence from invoke_skill. Do not copy artifact rows into execute_sql. Use invoke_skill or execute_sql for new data. Set purpose to one short sentence.\n\n' +
     artifactAccessDescription +
     'Examples:\n' +
@@ -3912,7 +4219,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
         return {
           content: [{ type: 'text' as const, text: JSON.stringify({
             success: false,
-            error: `Artifact ${artifactId} not found — it may have been evicted (LRU cap: 50) or lost after a backend restart. Use invoke_skill to re-execute the skill if you need this data again.`,
+            error: `Artifact ${artifactId} not found — it may have been evicted from the bounded session cache or lost after a backend restart. Use invoke_skill to re-execute the skill if you need this data again.`,
             sourceToolCallId: producer.sourceToolCallId,
             paramsHash: producer.paramsHash,
             planPhaseId: producer.planPhaseId,
@@ -3929,12 +4236,14 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
         ? buildActivePhaseReminder(analysisPlanRef?.current, options.sceneType, strategyRegistry)
         : '';
       const responseResult = result && effectiveDetail === 'summary' && artifactAccessPolicy.forbidRows
-        ? (({sampleRow: _sampleRow, preview: _preview, ...rowFreeResult}) => rowFreeResult)(result)
+        ? omitArtifactRowPreview(result)
         : result;
+      const resultNotes = options.skillResultNotes?.notesForArtifact(artifactId, fetchedArtifactColumns(result));
       const payload = {
         success: true,
         detail: effectiveDetail,
         ...responseResult,
+        ...(resultNotes ? {resultNotes} : {}),
         sourceToolCallId: result?.sourceToolCallId || producer.sourceToolCallId,
         fetchedByToolCallId: producer.sourceToolCallId,
         artifactPlanPhaseId: result?.planPhaseId,
@@ -3959,13 +4268,11 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
   // Enables Claude to discover available stdlib modules by namespace (e.g., "android.frames", "sched").
   const listStdlibModules = tool(
     'list_stdlib_modules',
-    'List available Perfetto SQL stdlib modules by namespace. Use this to discover what pre-built tables, views, and functions ' +
-    'are available before writing custom SQL. Modules can be loaded via INCLUDE PERFETTO MODULE <name> in SQL queries. ' +
-    'Core modules (android.frames.timeline, android.startup.startups, android.binder) are pre-loaded; ' +
-    'others load on-demand via skill prerequisites or INCLUDE PERFETTO MODULE in your SQL.',
+    'Summarize Perfetto stdlib namespaces in one unfiltered call. Query one known prefix when needed. ' +
+    'Use lookup_sql_schema for specific tables or columns. Avoid enumerating prefixes.',
     {
       namespace: z.string().optional().describe(
-        'Filter by namespace prefix (e.g., "android", "android.frames", "sched", "chrome", "wattson"). Omit to list all.'
+        'One known dot-delimited module prefix (e.g., "android.frames"). Omit for a summary of all namespaces.'
       ),
     },
     async ({ namespace }) => {
@@ -4011,7 +4318,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
               : undefined,
             hint: namespace
               ? 'Use lookup_sql_schema to find specific tables/views/functions within a module.'
-              : 'Call again with a namespace (e.g., "android.frames") to see full module list. ' +
+              : 'Use lookup_sql_schema for specific objects; request one relevant namespace only when its module list is needed. ' +
                 'Critical modules (android.frames.*, android.binder*, android.startup.*, sched.*) are pre-loaded.',
           }),
         }],
@@ -4067,6 +4374,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
         id,
         contentHash,
         placement: 'mcp:lookup_knowledge',
+        toolText: content,
       });
       if (!decision.allowed) {
         return policyRefusal('continue_without_filtered_knowledge', {
@@ -4118,7 +4426,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
 
   const searchKnowledge = tool(
     'search_knowledge',
-    `${requireToolDescription('prompt-search-knowledge-tool-description')} ${retrievedContextToolBoundary}`,
+    `${requirePromptSegment('prompt-search-knowledge-tool-description')} ${retrievedContextToolBoundary}`,
     {
       query: z.string().min(1).max(512).describe('Names, terms or a natural-language question; identifiers match exactly.'),
       knowledge_base_id: z.string().optional().describe('One selected knowledge base id; omit to search every selected one.'),
@@ -4185,7 +4493,9 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
           sectionId: hit.sectionId, chunkId: hit.chunkId, relativePath: hit.relativePath,
           lineRange: item.lineRange, excerptComplete: hit.snippetComplete,
         });
-        delivered.push({id, ...item});
+        const projection = {id, ...item};
+        bindEvaluationToolText(decision.pendingSequence, JSON.stringify(projection));
+        delivered.push(projection);
       }
       registerKnowledgeTextForEcho(options.sessionId, delivered.map(item => ({
         knowledgeBaseId: item.knowledgeBaseId, referenceId: item.id, title: item.title,
@@ -4205,7 +4515,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
 
   const readKnowledgeSection = tool(
     'read_knowledge_section',
-    `${requireToolDescription('prompt-read-knowledge-section-tool-description')} ${retrievedContextToolBoundary}`,
+    `${requirePromptSegment('prompt-read-knowledge-section-tool-description')} ${retrievedContextToolBoundary}`,
     {
       reference_id: z.string().min(1).max(64).describe('A `kref-` id returned by search_knowledge in this run.'),
       part: z.number().int().min(1).max(1000).optional().describe('1-based part of a long section (default 1).'),
@@ -4279,6 +4589,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
         part: partNumber, text});
       const decision = registerEvaluationInjection({
         category: 'knowledgeDocs', id: injectionId, contentHash, placement: 'mcp:read_knowledge_section',
+        toolText: [JSON.stringify(reference), text],
       });
       if (!decision.allowed) {
         return policyRefusal(KNOWLEDGE_REFUSAL_ACTIONS.evaluationFiltered,
@@ -4777,7 +5088,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
 
   const searchCodebase = tool(
     'search_codebase',
-    requireToolDescription('prompt-search-codebase-tool-description'),
+    requirePromptSegment('prompt-search-codebase-tool-description'),
     {
       query: z.string().min(1).max(512).describe('Literal source text, symbol, method, or class name.'),
       codebase_id: z.string().optional().describe('Whitelisted codebase id. Optional only when exactly one codebase is selected.'),
@@ -4890,7 +5201,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
   const LOCATE_DEADLINE_MS = 15_000;
   const locateTraceAnchorTool = tool(
     'locate_trace_anchor',
-    requireToolDescription('prompt-locate-trace-anchor-tool-description'),
+    requirePromptSegment('prompt-locate-trace-anchor-tool-description'),
     {
       anchor: z.string().min(1).max(512).describe('The name exactly as the trace shows it.'),
       anchor_kind: z.enum(TRACE_ANCHOR_KINDS).describe('What the anchor is in the trace: slice, marker, thread or native_frame.'),
@@ -4970,7 +5281,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
 
   const readCodebaseFile = tool(
     'read_codebase_file',
-    requireToolDescription('prompt-read-codebase-file-tool-description'),
+    requirePromptSegment('prompt-read-codebase-file-tool-description'),
     {
       codebase_id: z.string().optional().describe('Whitelisted codebase id. Optional only when exactly one codebase is selected.'),
       file_path: z.string().describe('Source file path relative to the registered root.'),
@@ -5069,7 +5380,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
 
   const findCodebaseFiles = tool(
     'find_codebase_files',
-    requireToolDescription('prompt-find-codebase-files-tool-description'),
+    requirePromptSegment('prompt-find-codebase-files-tool-description'),
     {
       pattern: z.string().min(1).max(256).describe('File name substring, path substring (with /), or glob (*, ?, whole-segment **).'),
       codebase_id: z.string().optional().describe('Whitelisted codebase id. Optional only when exactly one codebase is selected.'),
@@ -5491,7 +5802,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
 
   const proposePatch = tool(
     'propose_patch',
-    requireToolDescription('prompt-propose-patch-tool-description'),
+    requirePromptSegment('prompt-propose-patch-tool-description'),
     {
       context_chunk_ids: z.array(z.string()).min(1).describe('Chunk ids previously returned by a successful source lookup in this session.'),
       problem: z.string().describe('Performance problem the patch should address.'),
@@ -5584,7 +5895,9 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
         projectKey: project_key,
         scope,
         topK: top_k ?? 5,
-      }, knowledgeScope);
+      }, knowledgeScope).filter(hit => recordMemoryExposure(
+        {kind: 'project_memory', id: hit.entry.entryId, contentHash: projectMemoryContentHash(hit.entry)}, hit, 'mcp:recall_project_memory',
+        knowledgeScope, runManifestAttributionSink));
       return {
         content: [{
           type: 'text' as const,
@@ -5622,12 +5935,14 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
     async ({ tags, app_id, device_id, cuj, include_unpublished, top_k, scene, domain_pack, root_cause, evidence_signatures }) => {
       const library = options.caseLibrary ?? getCaseLibrary();
       const limit = top_k ?? 5;
+      const injection = createCaseToolInjection('mcp:recall_similar_case', runManifestAttributionSink);
 
       if (evidence_signatures && typeof evidence_signatures === 'object') {
         const retriever = createCaseRetriever({
           library,
           ragStore,
           scope: knowledgeScope,
+          allowsCase: injection.allows,
         });
         const effectiveScene = scene || options.sceneType || 'scrolling';
         const effectiveRootCause = root_cause || tags?.[0] || 'unknown';
@@ -5642,6 +5957,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
           topK: limit,
           includeStatuses: include_unpublished ? CURATED_CASE_STATUSES : ['published'],
         });
+        for (const hit of hits) injection.record(hit.caseId, hit);
         return {
           content: [{
             type: 'text' as const,
@@ -5658,7 +5974,9 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
         includeReviewed: include_unpublished,
         topK: limit,
         architectureType: options.cachedArchitecture?.type,
+        allowsCase: injection.allows,
       }, knowledgeScope);
+      for (const hit of hits) injection.record(hit.caseId, hit);
 
       return {
         content: [{
@@ -5708,12 +6026,14 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
       }
 
       try {
+        const injection = createCaseToolInjection('mcp:recall_similar_result', runManifestAttributionSink);
         const service = createTraceSimilarityService({
           snapshotRepository,
           ...(include_cases
             ? {
               caseLibrary: options.caseLibrary ?? getCaseLibrary(),
               ragStore,
+              allowsCase: injection.allows,
             }
             : {}),
         });
@@ -5738,6 +6058,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
             isError: true,
           };
         }
+        for (const hit of result.caseHints) injection.record(hit.sourceId, hit);
         return {
           content: [{
             type: 'text' as const,
@@ -5886,7 +6207,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
   // analysisPlanRef is declared above (P0-G10) and shared with planning tools
   const submitPlan = analysisPlanRef ? tool(
     'submit_plan',
-    requireToolDescription('prompt-submit-plan-tool-description'),
+    requirePromptSegment('prompt-submit-plan-tool-description'),
     {
       phases: PLAN_PHASES_ARG_SCHEMA.describe('Ordered list of analysis phases.'),
       successCriteria: z.string().describe('What constitutes a successful analysis (e.g. "Identify root cause of jank frames with evidence")'),
@@ -6095,12 +6416,30 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
           : createRuntimeToolResult({success: false, error: 'closed_phase_immutable', phaseId}, {isError: true});
       }
       const evidence = getPhaseToolEvidenceStatus(plan, phase);
-      if (nextStatus === 'completed' && !evidence.satisfied) return createRuntimeToolResult({
-        success: false, error: 'missing_phase_evidence', action_required: evidence.missingExpectedTools.length > 0
-          ? 'run_expected_tools_before_completing_phase' : 'run_expected_calls_before_completing_phase',
-        phaseId, missingExpectedCalls: evidence.missingExpectedCalls, missingExpectedTools: evidence.missingExpectedTools,
-        ...(evidence.missingExpectedTools.length ? {expectedTools: evidence.missingExpectedTools} : {}),
-      }, {isError: true});
+      if (nextStatus === 'completed' && !evidence.satisfied) {
+        const missingCalls = [...evidence.missingExpectedCalls,
+          ...evidence.missingExpectedTools.map(tool => ({tool}))];
+        // Observed calls are context, never substitutes for a declared call.
+        // Omit arguments and model-authored summaries from this repair hint.
+        const phaseCalls = plan.toolCallLog
+          .filter(call => call.matchedPhaseId === phaseId && isEvidenceCapableToolName(call.toolName));
+        const callHint = (call: ToolCallRecord) => ({tool: shortExpectedToolName(call.toolName),
+          ...(call.skillId ? {skillId: call.skillId} : {}), ...(call.toolCallId ? {toolCallId: call.toolCallId} : {})});
+        const successfulPhaseCalls = phaseCalls.filter(call => call.success === true).map(callHint);
+        const failedPhaseCalls = phaseCalls.filter(call => call.success === false && call.toolCallId).map(callHint);
+        return createRuntimeToolResult({
+          success: false, error: 'missing_phase_evidence', action_required: evidence.missingExpectedTools.length > 0
+            ? 'run_expected_tools_before_completing_phase' : 'run_expected_calls_before_completing_phase',
+          missingCalls,
+          successfulPhaseCalls,
+          failedPhaseCalls,
+          message: localize(outputLanguage,
+            '按 missingCalls 补齐。successfulPhaseCalls 不自动替代缺失项；若证据确实不可用，可用 failedPhaseCalls 中对应失败的 toolCallId 作 evidence_unavailable 跳过凭证，保留未解决义务。',
+            'Satisfy missingCalls. successfulPhaseCalls does not replace missing requirements. If evidence is unavailable, use the corresponding failedPhaseCalls toolCallId for an evidence_unavailable skip; unresolved obligations remain.'),
+          phaseId, missingExpectedCalls: evidence.missingExpectedCalls, missingExpectedTools: evidence.missingExpectedTools,
+          ...(evidence.missingExpectedTools.length ? {expectedTools: evidence.missingExpectedTools} : {}),
+        }, {isError: true});
+      }
       if (nextStatus === 'skipped' && !hasValidPlanSkipDisposition(plan, {...phase, skipDisposition})) {
         return createRuntimeToolResult({success: false, error: 'invalid_skip_disposition', phaseId}, {isError: true});
       }
@@ -6795,22 +7134,28 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
         };
       }
 
-      const positive = positiveMatches.map(m => ({
+      const positive = positiveMatches.flatMap(m => {
+        const value = {
         sceneType: m.sceneType,
         architectureType: m.architectureType,
         score: Math.round(m.score * 100),
         insights: m.keyInsights.slice(0, 3),
         matchCount: m.matchCount,
-      }));
+        };
+        return recordMemoryExposure({...patternMemoryReference(m), contentHash: patternMemoryContentHash(m)},
+        value, 'mcp:recall_patterns', knowledgeScope, runManifestAttributionSink) ? [value] : [];
+      });
 
-      const negative = negativeMatches.flatMap(m =>
-        m.failedApproaches.slice(0, 3).map(a => ({
+      const negative = negativeMatches.flatMap(m => {
+        const values = m.failedApproaches.slice(0, 3).map(a => ({
           type: a.type,
           approach: a.approach,
           reason: a.reason,
           workaround: a.workaround,
-        }))
-      );
+        }));
+        return recordMemoryExposure({...patternMemoryReference(m), contentHash: patternMemoryContentHash(m)},
+        values, 'mcp:recall_patterns', knowledgeScope, runManifestAttributionSink) ? values : [];
+      });
 
       return {
         content: [{ type: 'text' as const, text: JSON.stringify({
@@ -6831,21 +7176,25 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
 
   const executeSqlOn = referenceTraceId ? tool(
     'execute_sql_on',
-    requireToolDescription('prompt-execute-sql-on-tool-description') + '\n\n' +
-    requireToolDescription('prompt-sql-evidence-guidance'),
+    requirePromptSegment('prompt-execute-sql-on-tool-description') + '\n\n' +
+    requirePromptSegment('prompt-sql-evidence-guidance'),
     {
       planPhaseId: z.string().optional().describe('Optional explicit plan phase ID for this invocation.'),
+      executionContext: z.enum(SQL_EXECUTION_CONTEXTS).optional().describe('SQL execution namespace.'),
       trace: z.enum(['current', 'reference']).describe(
         'Which trace to query: "current" = primary trace loaded in Perfetto, "reference" = comparison trace.'
       ),
-      sql: z.string().describe('The SQL query to execute against the specified trace.'),
+      sql: rawSqlArgument,
       summary: z.boolean().optional().describe(
         'When true, returns column statistics + sample rows instead of full results. Default: false.'
       ),
     },
-    async ({ trace, sql, summary, planPhaseId }, extra) => {
+    async ({ trace, sql, summary, planPhaseId, executionContext }, extra) => {
       const signal = getRuntimeToolSignal(extra);
       throwIfTraceProcessorQueryCancelled(signal);
+      if (executionContext !== undefined && !SQL_EXECUTION_CONTEXTS.includes(executionContext)) {
+        return createRuntimeToolResult({success: false, error: 'invalid_sql_execution_context', executed: false}, {isError: true});
+      }
       const artifactSqlHint = artifactSqlMisuseHint(sql, outputLanguage);
       if (artifactSqlHint) {
         return {
@@ -6858,26 +7207,26 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
       const traceLabel = `[${traceLocationDisplayLabel(trace)}]`;
       const producer = createEvidenceProducerContext(
         'execute_sql_on',
-        {trace, sql, summary, planPhaseId},
+        {trace, sql, summary, planPhaseId, ...(executionContext === undefined ? {} : {executionContext})},
         comparisonSqlProducerReason(trace),
         trace,
       );
       try {
         const sqlStart = Date.now();
-        const { result, finalSql, injected, traceProvenance, normalizedSql, sqlRewrites } = await runRawSqlWithIncludeInjection(
+        const { result, finalSql, injected, traceProvenance, normalizedSql, sqlRewrites, executionContext: actualExecutionContext } = await runRawSqlWithIncludeInjection(
           targetTraceId,
           sql,
           trace,
           signal,
+          executionContext,
         );
         const processIdentityWarning = rawSqlProcessIdentityWarning(normalizedSql);
         const success = !result.error;
         const executionWitness = success ? captureRawSqlEvidence(result, {traceId: targetTraceId, traceSide: trace}) : undefined;
-        const columnUnits = projectEvidenceColumnUnitsForModel(
-          {columns: result.columns, rows: result.rows}, executionWitness);
+        const resultNotes = rawSqlResultNotes(result, executionWitness, normalizedSql, success);
         const truncated = result.rows.length > 200;
         const rows = truncated ? result.rows.slice(0, 200) : result.rows;
-        const sqlArtifact = success && result.columns.length > 0 && result.rows.length > SQL_RAW_INLINE_ROW_LIMIT
+        const sqlArtifact = success && result.columns.length > 0 && sqlRowsNeedArtifact(result.rows)
           ? storeSqlResultArtifact(artifactStore, {
               toolName: 'execute_sql_on',
               executionWitness,
@@ -6887,6 +7236,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
               stdlibInjectedModules: injected,
               traceProvenance,
               producer,
+              executionContext: actualExecutionContext,
             })
           : undefined;
         const shouldReturnSqlSummary = success && result.rows.length > 0 && (summary || !!sqlArtifact);
@@ -6910,6 +7260,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
                 truncated: false,
                 captureStore: artifactStore, executionWitness,
                 sqlRewrites,
+                executionContext: actualExecutionContext,
                 toolName: 'execute_sql_on',
                 outputLanguage,
               },
@@ -6925,7 +7276,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
             mode: 'summary',
             autoSummarized: !summary && !!sqlArtifact,
             summary: summaryResult,
-            ...(columnUnits ? {columnUnits} : {}),
+            ...resultNotes,
             totalRows: result.rows.length,
             ...(sqlArtifact ? {
               artifactId: sqlArtifact.artifactId,
@@ -6941,6 +7292,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
             paramsHash: producer.paramsHash,
             planPhaseId: producer.planPhaseId,
             executableSql: finalSql,
+            executionContext: actualExecutionContext,
             ...(sqlRewrites.length > 0 ? { sqlRewrites } : {}),
             stdlibInjectedModules: injected,
             ...(processIdentityWarning ? { processIdentityWarning } : {}),
@@ -6967,6 +7319,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
               truncated,
               captureStore: artifactStore, executionWitness,
               sqlRewrites,
+              executionContext: actualExecutionContext,
               toolName: 'execute_sql_on',
               rowCount: result.rows.length,
               outputLanguage,
@@ -6982,7 +7335,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
           traceProvenance,
           columns: result.columns,
           rows,
-          ...(columnUnits ? {columnUnits} : {}),
+          ...resultNotes,
           totalRows: result.rows.length,
           truncated,
           durationMs,
@@ -6992,6 +7345,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
           paramsHash: producer.paramsHash,
           planPhaseId: producer.planPhaseId,
           executableSql: finalSql,
+          executionContext: actualExecutionContext,
           ...(sqlRewrites.length > 0 ? { sqlRewrites } : {}),
           stdlibInjectedModules: injected,
           ...(processIdentityWarning ? { processIdentityWarning } : {}),
@@ -7006,6 +7360,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
           paramsHash: producer.paramsHash,
           planPhaseId: producer.planPhaseId,
           executableSql: finalSql,
+          executionContext: actualExecutionContext,
           sqlRewrites,
           stdlibInjectedModules: injected,
           processIdentityWarning,
@@ -7016,6 +7371,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
           decorate: text => consumeWatchdogWarning(success ? text + getReasoningNudge() : text),
         });
       } catch (e: any) {
+        if (executionContext === 'original_trace') return originalTraceFailure(e, signal);
         rethrowIfTraceProcessorQueryCancelled(e);
         const traceProvenance = buildScopedTraceProvenance(targetTraceId, trace);
         return {
@@ -7571,7 +7927,7 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
   });
   if (sceneContext) {
     const context = sceneContext;
-    const description = requireToolDescription('scene-tool-guidance');
+    const description = requirePromptSegment('scene-tool-guidance');
     registry.registerShared({
       name: 'propose_scene_timeline', description, exposure: 'internal',
       inputSchema: sceneTimelineProposalToolShape, evidenceEffect: 'read_existing',
@@ -7624,104 +7980,75 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
 
   // Budget mode does not change the authorized capability set.
   if (options.conversationTraceAttached !== false) {
-    registry.registerSdk(executeSql, 'execute_sql', 'public', {evidenceEffect: 'acquire'});
-    registry.registerSdk(invokeSkill, 'invoke_skill', 'public', {evidenceEffect: 'acquire'});
-    registry.registerSdk(detectArchitecture, 'detect_architecture', 'public', {evidenceEffect: 'acquire'});
-    registry.registerSdk(analyzeWaitChain, 'analyze_wait_chain', 'public', {evidenceEffect: 'acquire'});
+    registry.registerTool(executeSql, 'execute_sql', 'public', {evidenceEffect: 'acquire'});
+    registry.registerTool(invokeSkill, 'invoke_skill', 'public', {evidenceEffect: 'acquire'});
+    registry.registerTool(detectArchitecture, 'detect_architecture', 'public', {evidenceEffect: 'acquire'});
+    registry.registerTool(analyzeWaitChain, 'analyze_wait_chain', 'public', {evidenceEffect: 'acquire'});
   }
-  registry.registerSdk(listSkills, 'list_skills', 'public', {evidenceEffect: 'none'});
-  registry.registerSdk(lookupSqlSchema, 'lookup_sql_schema', 'public', {
+  registry.registerTool(listSkills, 'list_skills', 'public', {evidenceEffect: 'none'});
+  registry.registerTool(lookupSqlSchema, 'lookup_sql_schema', 'public', {
     evidenceEffect: 'none',
     concurrency: {mode: 'commutative_read'},
   });
-  registry.registerSdk(listStdlibModules, 'list_stdlib_modules', 'public', {
+  registry.registerTool(listStdlibModules, 'list_stdlib_modules', 'public', {
     evidenceEffect: 'none',
     concurrency: {mode: 'commutative_read'},
   });
-  registry.registerSdk(lookupKnowledge, 'lookup_knowledge', 'public', {evidenceEffect: 'none'});
+  registry.registerTool(lookupKnowledge, 'lookup_knowledge', 'public', {evidenceEffect: 'none'});
   // Background, not acquisition: an existing_only turn may consult them.
   if (documentCollectionIds.length > 0) {
-    registry.registerSdk(searchKnowledge, 'search_knowledge', 'public', {evidenceEffect: 'background'});
-    registry.registerSdk(readKnowledgeSection, 'read_knowledge_section', 'public', {evidenceEffect: 'background'});
+    registry.registerTool(searchKnowledge, 'search_knowledge', 'public', {evidenceEffect: 'background'});
+    registry.registerTool(readKnowledgeSection, 'read_knowledge_section', 'public', {evidenceEffect: 'background'});
   }
-  registry.registerSdk(listCodebases, 'list_codebases', 'requires_codebase_permission', {evidenceEffect: 'none'});
-  registry.registerSdk(searchCodebase, 'search_codebase', 'requires_codebase_permission', {evidenceEffect: 'acquire'});
-  registry.registerSdk(readCodebaseFile, 'read_codebase_file', 'requires_codebase_permission', {evidenceEffect: 'acquire'});
-  registry.registerSdk(findCodebaseFiles, 'find_codebase_files', 'requires_codebase_permission', {evidenceEffect: 'acquire'});
-  registry.registerSdk(locateTraceAnchorTool, 'locate_trace_anchor', 'requires_codebase_permission', {evidenceEffect: 'acquire'});
-  registry.registerSdk(queryPerfettoSource, 'query_perfetto_source', 'public', {evidenceEffect: 'acquire'});
-  registry.registerSdk(lookupAospSource, 'lookup_aosp_source', 'public', {evidenceEffect: 'acquire'});
-  registry.registerSdk(lookupOemSdk, 'lookup_oem_sdk', 'public', {evidenceEffect: 'acquire'});
+  registry.registerTool(listCodebases, 'list_codebases', 'requires_codebase_permission', {evidenceEffect: 'none'});
+  registry.registerTool(searchCodebase, 'search_codebase', 'requires_codebase_permission', {evidenceEffect: 'acquire'});
+  registry.registerTool(readCodebaseFile, 'read_codebase_file', 'requires_codebase_permission', {evidenceEffect: 'acquire'});
+  registry.registerTool(findCodebaseFiles, 'find_codebase_files', 'requires_codebase_permission', {evidenceEffect: 'acquire'});
+  registry.registerTool(locateTraceAnchorTool, 'locate_trace_anchor', 'requires_codebase_permission', {evidenceEffect: 'acquire'});
+  registry.registerTool(queryPerfettoSource, 'query_perfetto_source', 'public', {evidenceEffect: 'acquire'});
+  registry.registerTool(lookupAospSource, 'lookup_aosp_source', 'public', {evidenceEffect: 'acquire'});
+  registry.registerTool(lookupOemSdk, 'lookup_oem_sdk', 'public', {evidenceEffect: 'acquire'});
   // Graph and index tools only accelerate source access; offered only when a
   // selected codebase actually has the graph or an active index.
   if (anySelectedCodebaseHas('graph')) {
-    registry.registerSdk(queryCodeGraph, 'query_code_graph', 'requires_codebase_permission', {evidenceEffect: 'acquire'});
-    registry.registerSdk(inspectCodeSymbol, 'inspect_code_symbol', 'requires_codebase_permission', {evidenceEffect: 'acquire'});
+    registry.registerTool(queryCodeGraph, 'query_code_graph', 'requires_codebase_permission', {evidenceEffect: 'acquire'});
+    registry.registerTool(inspectCodeSymbol, 'inspect_code_symbol', 'requires_codebase_permission', {evidenceEffect: 'acquire'});
   }
   if (anySelectedCodebaseHas('index')) {
-    registry.registerSdk(lookupAppSource, 'lookup_app_source', 'requires_codebase_permission', {evidenceEffect: 'acquire'});
-    registry.registerSdk(lookupKernelSource, 'lookup_kernel_source', 'requires_codebase_permission', {evidenceEffect: 'acquire'});
-    registry.registerSdk(resolveSymbol, 'resolve_symbol', 'requires_codebase_permission', {evidenceEffect: 'acquire'});
+    registry.registerTool(lookupAppSource, 'lookup_app_source', 'requires_codebase_permission', {evidenceEffect: 'acquire'});
+    registry.registerTool(lookupKernelSource, 'lookup_kernel_source', 'requires_codebase_permission', {evidenceEffect: 'acquire'});
+    registry.registerTool(resolveSymbol, 'resolve_symbol', 'requires_codebase_permission', {evidenceEffect: 'acquire'});
     // A patch changes how code behaves, which only a mechanism-depth run reads for.
     if (sourceDepth === 'mechanism') {
-      registry.registerSdk(proposePatch, 'propose_patch', 'requires_codebase_permission', {evidenceEffect: 'acquire'});
+      registry.registerTool(proposePatch, 'propose_patch', 'requires_codebase_permission', {evidenceEffect: 'acquire'});
     }
   }
-  registry.registerSdk(lookupBaseline, 'lookup_baseline', 'public', {evidenceEffect: 'read_existing'});
-  registry.registerSdk(compareBaselines, 'compare_baselines', 'public', {evidenceEffect: 'read_existing'});
-  registry.registerSdk(recallProjectMemory, 'recall_project_memory', 'public', {evidenceEffect: 'read_existing'});
-  registry.registerSdk(recallSimilarCase, 'recall_similar_case', 'public', {evidenceEffect: 'acquire'});
-  registry.registerSdk(recallSimilarResult, 'recall_similar_result', 'public', {evidenceEffect: 'acquire'});
-  if (writeAnalysisNote) registry.registerSdk(writeAnalysisNote, 'write_analysis_note', 'internal', {evidenceEffect: 'none'});
-  if (fetchArtifact) registry.registerSdk(fetchArtifact, 'fetch_artifact', 'public', {evidenceEffect: 'read_existing'});
-  const checkConclusionDraft = tool(
-    'check_conclusion_draft', requireToolDescription('prompt-draft-declaration-diagnostics-tool-description'),
-    {body: z.string().max(DRAFT_DECLARATION_MAX_BYTES), declarationJson: z.string().max(DRAFT_DECLARATION_MAX_BYTES)},
-    async ({body, declarationJson}, extra) => {
-      const refusal = (reason: string) => createRuntimeToolResult({diagnosticOnly: true, coverageNotChecked: true,
-        finalCertification: false, state: 'unavailable', reason, success: false}, {isError: true});
-      if (options.conversationTraceAttached === false) return refusal('trace_not_attached');
-      if (artifactAccessPolicy.forbidRows || artifactAccessPolicy.requireSummaryBeforeRows ||
-          artifactAccessPolicy.forbidRowsWhenSummaryComplete) return refusal('artifact_row_access_restricted');
-      const runId = options.runId, sessionId = options.sessionId;
-      const readView = typeof artifactStore?.createEvidenceReadView === 'function' && runId && sessionId ? artifactStore.createEvidenceReadView({
-        currentRunId: runId, ownerKey: draftDiagnosticOwnerKey(runId, sessionId),
-        allowedTraces: [{traceId, traceSide: 'current'}, ...(options.referenceTraceId
-          ? [{traceId: options.referenceTraceId, traceSide: 'reference' as const}] : [])],
-      }) : undefined;
-      const diagnostic = await diagnoseConclusionDraft({body, declarationJson, runId, sessionId, readView,
-        signal: (extra as {signal?: AbortSignal} | undefined)?.signal,
-        assertCurrent: () => {
-          options.runAuthorization?.assertCurrentInTurn();
-          if (options.canInvokeTool?.() === false) throw new Error('draft_read_context_closed');
-        }});
-      return createRuntimeToolResult({...diagnostic, success: diagnostic.state === 'diagnosed',
-        ...(diagnostic.state !== 'unavailable' ? {
-          diagnosticGuidance: requireToolDescription('prompt-draft-declaration-diagnostics-feedback'),
-        } : {})},
-        {isError: diagnostic.state !== 'diagnosed'});
-    }, {annotations: {readOnlyHint: true}},
-  );
-  registry.registerSdk(checkConclusionDraft, 'check_conclusion_draft', 'internal', {evidenceEffect: 'read_existing'});
-  if (readSessionHistory) registry.registerSdk(readSessionHistory, 'read_session_history', 'public', {evidenceEffect: 'read_existing'});
-  if (submitPlan) registry.registerSdk(submitPlan, 'submit_plan', 'internal', {evidenceEffect: 'none'});
-  if (updatePlanPhase) registry.registerSdk(updatePlanPhase, 'update_plan_phase', 'internal', {evidenceEffect: 'none'});
-  if (revisePlan) registry.registerSdk(revisePlan, 'revise_plan', 'internal', {evidenceEffect: 'none'});
-  registry.registerSdk(lookupStrategyDetail, 'lookup_strategy_detail', 'internal', {evidenceEffect: 'none'});
-  if (submitHypothesis) registry.registerSdk(submitHypothesis, 'submit_hypothesis', 'internal', {evidenceEffect: 'none'});
-  if (resolveHypothesis) registry.registerSdk(resolveHypothesis, 'resolve_hypothesis', 'internal', {evidenceEffect: 'none'});
-  if (flagUncertainty) registry.registerSdk(flagUncertainty, 'flag_uncertainty', 'internal', {evidenceEffect: 'none'});
+  registry.registerTool(lookupBaseline, 'lookup_baseline', 'public', {evidenceEffect: 'read_existing'});
+  registry.registerTool(compareBaselines, 'compare_baselines', 'public', {evidenceEffect: 'read_existing'});
+  registry.registerTool(recallProjectMemory, 'recall_project_memory', 'public', {evidenceEffect: 'read_existing'});
+  registry.registerTool(recallSimilarCase, 'recall_similar_case', 'public', {evidenceEffect: 'acquire'});
+  registry.registerTool(recallSimilarResult, 'recall_similar_result', 'public', {evidenceEffect: 'acquire'});
+  if (writeAnalysisNote) registry.registerTool(writeAnalysisNote, 'write_analysis_note', 'internal', {evidenceEffect: 'none'});
+  if (fetchArtifact) registry.registerTool(fetchArtifact, 'fetch_artifact', 'public', {evidenceEffect: 'read_existing'});
+  if (readSessionHistory) registry.registerTool(readSessionHistory, 'read_session_history', 'public', {evidenceEffect: 'read_existing'});
+  if (submitPlan) registry.registerTool(submitPlan, 'submit_plan', 'internal', {evidenceEffect: 'none'});
+  if (updatePlanPhase) registry.registerTool(updatePlanPhase, 'update_plan_phase', 'internal', {evidenceEffect: 'none'});
+  if (revisePlan) registry.registerTool(revisePlan, 'revise_plan', 'internal', {evidenceEffect: 'none'});
+  registry.registerTool(lookupStrategyDetail, 'lookup_strategy_detail', 'internal', {evidenceEffect: 'none'});
+  if (submitHypothesis) registry.registerTool(submitHypothesis, 'submit_hypothesis', 'internal', {evidenceEffect: 'none'});
+  if (resolveHypothesis) registry.registerTool(resolveHypothesis, 'resolve_hypothesis', 'internal', {evidenceEffect: 'none'});
+  if (flagUncertainty) registry.registerTool(flagUncertainty, 'flag_uncertainty', 'internal', {evidenceEffect: 'none'});
   // recall_patterns stays 'internal' for one more commit. Plan 41 M1b
   // routes the recall path through openSupersedeStoreReadOnly so it no
   // longer mkdir's or migrates the supersede DB on first call. The
   // public-readonly exposure flip is gated on the M1b invariant test
   // soaking for one release cycle to catch any hidden writable code
   // path; that flip is the M1b commit 2 follow-up.
-  registry.registerSdk(recallPatterns, 'recall_patterns', 'internal', {evidenceEffect: 'read_existing'});
+  registry.registerTool(recallPatterns, 'recall_patterns', 'internal', {evidenceEffect: 'read_existing'});
   // Comparison mode tools — only when referenceTraceId is provided.
-  if (options.conversationTraceAttached !== false && compareSkill) registry.registerSdk(compareSkill, 'compare_skill', 'internal', {evidenceEffect: 'acquire'});
-  if (options.conversationTraceAttached !== false && executeSqlOn) registry.registerSdk(executeSqlOn, 'execute_sql_on', 'internal', {evidenceEffect: 'acquire'});
-  if (getComparisonContext) registry.registerSdk(getComparisonContext, 'get_comparison_context', 'internal', {evidenceEffect: 'read_existing'});
+  if (options.conversationTraceAttached !== false && compareSkill) registry.registerTool(compareSkill, 'compare_skill', 'internal', {evidenceEffect: 'acquire'});
+  if (options.conversationTraceAttached !== false && executeSqlOn) registry.registerTool(executeSqlOn, 'execute_sql_on', 'internal', {evidenceEffect: 'acquire'});
+  if (getComparisonContext) registry.registerTool(getComparisonContext, 'get_comparison_context', 'internal', {evidenceEffect: 'read_existing'});
 
   const allowedTools = registry.buildAllowedTools(toolRequestScope);
   const toolDefinitions = registry.listForRequest(toolRequestScope);
@@ -7747,8 +8074,8 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
       content: {
         phase: 'starting',
         message: localize(outputLanguage,
-          `本轮源码深度：${sourceDepth === 'mechanism' ? '机制分析' : '快速定位'}（${originZh}；检索 ${searchesLeft} 次、读取 ${readsLeft} 次）`,
-          `Source depth this run: ${sourceDepth === 'mechanism' ? 'mechanism' : 'locate'} (${originEn}; ${searchesLeft} searches, ${readsLeft} reads)`),
+          `本轮源码深度：${sourceDepth === 'mechanism' ? '机制分析' : '快速定位'}（${originZh}；最多可检索 ${searchesLeft} 次、读取 ${readsLeft} 次）`,
+          `Source depth this run: ${sourceDepth === 'mechanism' ? 'mechanism' : 'locate'} (${originEn}; budget: up to ${searchesLeft} searches and ${readsLeft} reads)`),
       },
       timestamp: Date.now(),
     });
@@ -7757,7 +8084,6 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
     toolDefinitions.map(definition => definition.name),
   );
   return {
-    server: registry.buildSdkServer({scope: toolRequestScope}),
     allowedTools,
     toolDefinitions,
     sourceUse,
@@ -7766,12 +8092,18 @@ export function createClaudeMcpServer(options: ClaudeMcpServerOptions) {
 }
 
 const SQL_RAW_INLINE_ROW_LIMIT = 50;
+
+/** Many rows, or a few too wide to inline, go to an artifact: a summary now, byte-bounded pages on request. */
+function sqlRowsNeedArtifact(rows: readonly unknown[]): boolean {
+  return rows.length > SQL_RAW_INLINE_ROW_LIMIT || serializedByteLength(rows) > MODEL_ROW_PAGE_MAX_BYTES;
+}
 const SQL_ARTIFACT_PAGE_SIZE = 50;
 
 function storeSqlResultArtifact(
   artifactStore: ArtifactStore | undefined,
   input: {
     toolName: 'execute_sql' | 'execute_sql_on';
+    executionContext: SqlExecutionContext;
     executionWitness?: EvidenceTableWitness;
     columns: string[];
     rows: any[][];
@@ -7802,6 +8134,13 @@ function storeSqlResultArtifact(
   });
   if (input.executionWitness) artifactStore.registerEvidenceCapture?.(artifactId, input.executionWitness,
     stableSqlEvidenceRefId(input.sql, input.columns, input.rows, input.traceProvenance, input.producer));
+  // Retain namespace metadata even for an in-process caller without an SSE emitter.
+  artifactStore.updateQueryReview(artifactId, buildSqlQueryReview({
+    producerKind: input.toolName, executionContext: input.executionContext,
+    executableSql: input.sql, outputColumns: input.columns, artifactId,
+    producer: input.producer, traceProvenance: input.traceProvenance,
+    rowCount: input.rows.length, truncated: false, stdlibInjectedModules: input.stdlibInjectedModules,
+  }));
   return {
     artifactId,
     artifactSummary: artifactStore.generateCompactSummary(artifactId),
@@ -8382,6 +8721,7 @@ function emitSqlDataEnvelope(
     durationMs?: number;
     truncated?: boolean;
     sqlRewrites?: string[];
+    executionContext?: SqlExecutionContext;
     toolName?: 'execute_sql' | 'execute_sql_on';
     rowCount?: number;
     outputLanguage?: OutputLanguage;
@@ -8391,6 +8731,7 @@ function emitSqlDataEnvelope(
   const toolName = options?.toolName ?? 'execute_sql';
   const queryReview = buildSqlQueryReview({
     producerKind: toolName,
+    executionContext: options?.executionContext,
     executableSql: sql,
     outputColumns: columns.map((col: string) => ({ name: col, type: inferSqlColumnType(col) })),
     traceProvenance,
@@ -8470,6 +8811,7 @@ function emitSqlSummaryDataEnvelope(
     durationMs?: number;
     truncated?: boolean;
     sqlRewrites?: string[];
+    executionContext?: SqlExecutionContext;
     toolName?: 'execute_sql' | 'execute_sql_on';
     outputLanguage?: OutputLanguage;
   },
@@ -8486,6 +8828,7 @@ function emitSqlSummaryDataEnvelope(
   const toolName = options?.toolName ?? 'execute_sql';
   const queryReview = buildSqlQueryReview({
     producerKind: toolName,
+    executionContext: options?.executionContext,
     executableSql: sql,
     outputColumns: summary.columns,
     traceProvenance,
@@ -8553,6 +8896,7 @@ function emitSqlSummaryDataEnvelope(
 }
 
 interface SqlFailureToolPayloadInput {
+  executionContext?: SqlExecutionContext;
   error: string;
   trace?: string;
   traceSide?: TraceProcessorTraceSide;
@@ -8586,6 +8930,7 @@ function buildSqlFailureToolPayload(input: SqlFailureToolPayloadInput): Record<s
   const queryReview = input.executableSql
     ? buildSqlQueryReview({
         producerKind: input.sourceToolCallId?.startsWith('execute_sql_on') ? 'execute_sql_on' : 'execute_sql',
+        executionContext: input.executionContext,
         executableSql: input.executableSql,
         outputColumns: [],
         traceProvenance: input.traceProvenance,
@@ -8640,6 +8985,7 @@ function buildSqlFailureToolPayload(input: SqlFailureToolPayloadInput): Record<s
     paramsHash: input.paramsHash,
     planPhaseId: input.planPhaseId,
     executableSql: input.executableSql,
+    ...(input.executionContext === undefined ? {} : {executionContext: input.executionContext}),
     ...(queryReview ? { queryReview: compactQueryReviewForToolResponse(queryReview) } : {}),
     ...(input.sqlRewrites && input.sqlRewrites.length > 0 ? { sqlRewrites: input.sqlRewrites } : {}),
     stdlibInjectedModules: input.stdlibInjectedModules || [],

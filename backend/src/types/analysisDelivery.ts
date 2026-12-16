@@ -4,7 +4,7 @@
 
 import {createHash} from 'node:crypto';
 import type {AnalysisTurnIntent} from '../agentRuntime/analysisTurnIntent';
-import type {AgentRuntimeKind} from '../agentRuntime/runtimeKinds';
+import type {RecordedProductionRuntimeKind} from '../agentRuntime/runtimeKinds';
 import type {ResolvedAnalysisInvestigationRequirements} from './analysisInvestigation';
 import type {FinalInvestigationAssessment} from './analysisInvestigationAssessment';
 import type {InvestigationEvidenceSnapshot} from '../services/evidence/investigationEvidenceLedger';
@@ -12,7 +12,7 @@ import type {InvestigationEvidenceSnapshot} from '../services/evidence/investiga
 export type AnalysisDeliveryEntry = 'runtime_draft' | 'new_finalization' | 'historical_restore';
 export type AnalysisAssuranceStatus =
   | 'not_applicable' | 'not_checked' | 'unavailable' | 'coverage_incomplete' | 'passed' | 'failed';
-export type AnalysisOutputOrigin = 'sdk_final' | 'assistant_stream' | 'evidence_rendered' | 'runtime_fallback';
+export type AnalysisOutputOrigin = 'sdk_final' | 'assistant_stream' | 'model_tool_arguments' | 'evidence_rendered' | 'runtime_fallback';
 export type AnalysisRecoveryKind = 'continue_output' | 'complete_report_content' | 'correct_evidence';
 
 /** The server binds a terminal receipt to the exact candidate it accepted. */
@@ -23,11 +23,17 @@ export interface AnalysisCandidateIdentity {
   conclusionFingerprint: string;
 }
 
+/** Why a native run did not complete; projections admit exactly these. */
+export const ANALYSIS_COMPLETION_REASONS = [
+  'output_limit', 'turn_limit', 'context_limit', 'timeout', 'budget_limit', 'provider_error', 'cancelled', 'user_requested',
+] as const;
+
 export interface AnalysisCompletion extends AnalysisCandidateIdentity {
   schemaVersion: 1;
-  runtimeKind: AgentRuntimeKind;
+  /** The engine that produced the run; a stored completion may name a removed engine. */
+  runtimeKind: RecordedProductionRuntimeKind;
   status: 'completed' | 'incomplete' | 'failed' | 'cancelled' | 'unknown';
-  reason?: 'output_limit' | 'turn_limit' | 'timeout' | 'budget_limit' | 'provider_error' | 'cancelled';
+  reason?: typeof ANALYSIS_COMPLETION_REASONS[number];
   sdkFinishReason?: string;
 }
 
@@ -40,25 +46,11 @@ export interface AnalysisRuntimeAppendix {
   reason?: AnalysisCompletion['reason'];
 }
 
-export type AnalysisReportRequirementCondition =
-  | {kind: 'semantic'; description: string}
-  | {kind: 'unresolved'; reason: 'legacy_trigger_patterns' | 'invalid_condition'};
-
-export interface AnalysisReportRequirement {
-  id: string;
-  label: string;
-  description?: string;
-  required: boolean;
-  /** Absent means unconditional for a scene-wide report. */
-  condition?: AnalysisReportRequirementCondition;
-}
-
-export type AnalysisMissingReportSection = Pick<AnalysisReportRequirement, 'id' | 'label' | 'description'>;
-
-export interface PinnedAnalysisReportRequirements {
-  sceneId: string;
-  registryFingerprint: string;
-  requirements: readonly AnalysisReportRequirement[];
+/** Product-authored measurements from the run's retained Skill captures. */
+export interface AnalysisConclusionEvidence {
+  schemaVersion: 'scrolling_conclusion@1';
+  markdown: string;
+  evidenceRefIds: string[];
 }
 
 export interface AnalysisReportBinding extends AnalysisCandidateIdentity {
@@ -87,48 +79,12 @@ export interface FinalReportAssessment {
   requirements: readonly AnalysisReportRequirementAssessment[];
 }
 
-export type EvidenceRenderedProof = {
-  kind: 'verified_facts';
-  candidate: AnalysisCandidateIdentity;
-  claimIds: readonly string[];
-  claimsFingerprint: string;
-  verificationFingerprint: string;
-  evidenceFingerprint: string;
-} | {
-  kind: 'acknowledgement';
-  candidate: AnalysisCandidateIdentity;
-  intentFingerprint: string;
-  evidence: 'not_applicable';
-};
-
-/** Issued with the actual verification result for the current evidence snapshot. */
-export interface AnalysisVerificationBinding {
-  candidate: AnalysisCandidateIdentity;
-  claimsFingerprint: string;
-  evidenceFingerprint: string;
-  verificationFingerprint: string;
-}
-
-export interface AnalysisSourceVerificationBinding extends AnalysisVerificationBinding {
-  conclusionContractFingerprint: string;
-  sourceUseFingerprint: string;
-  sourceScopeFingerprint?: string;
-}
-
 interface CurrentAnalysisDeliveryContext {
   /** Trusted inputs come from the server's current run, not parsed output. */
   acceptedCandidate?: AnalysisCandidateIdentity;
   completion?: AnalysisCompletion;
   outputOrigin?: AnalysisOutputOrigin;
   turnIntent?: AnalysisTurnIntent;
-  evidenceRenderedProof?: EvidenceRenderedProof;
-  evidenceFingerprint?: string;
-  claimVerificationBinding?: AnalysisVerificationBinding;
-  sourceVerificationBinding?: AnalysisSourceVerificationBinding;
-  sourceUseFingerprint?: string;
-  sourceScopeFingerprint?: string;
-  reportRequirements?: PinnedAnalysisReportRequirements;
-  reportAssessment?: FinalReportAssessment;
   investigationRequirements?: ResolvedAnalysisInvestigationRequirements;
   investigationEvidence?: InvestigationEvidenceSnapshot;
   investigationAssessment?: FinalInvestigationAssessment;
@@ -137,12 +93,7 @@ interface CurrentAnalysisDeliveryContext {
 export type AnalysisDeliveryContext =
   | {entry: 'historical_restore'}
   | (CurrentAnalysisDeliveryContext & {entry: 'runtime_draft'})
-  | (CurrentAnalysisDeliveryContext & {
-      entry: 'new_finalization';
-      acceptedCandidate: AnalysisCandidateIdentity;
-      /** Issued only from current source-free declarations and the actual run ledger. */
-      sourceApplicability?: 'not_applicable';
-    });
+  | (CurrentAnalysisDeliveryContext & {entry: 'new_finalization'; acceptedCandidate: AnalysisCandidateIdentity});
 
 export interface AnalysisDeliveryAssurance {
   schemaVersion: 1;
@@ -175,11 +126,4 @@ export function sameAnalysisCandidate(
     left.attemptId === right.attemptId &&
     left.conclusionFingerprint === right.conclusionFingerprint &&
     left.conclusionFingerprint === analysisDeliveryFingerprint(conclusion));
-}
-
-/** Legacy regex/recovery copies do not participate in the semantic contract. */
-export function reportRequirementsFingerprint(pin: PinnedAnalysisReportRequirements): string {
-  return analysisDeliveryFingerprint(pin.requirements.map(({id, label, description, required, condition}) => ({
-    id, label, ...(description ? {description} : {}), required, ...(condition ? {condition} : {}),
-  })));
 }

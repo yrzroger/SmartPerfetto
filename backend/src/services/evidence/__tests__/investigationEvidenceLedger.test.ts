@@ -5,17 +5,18 @@ import {ArtifactStore} from '../../../agentv3/artifactStore';
 import fs from 'fs';
 import path from 'path';
 import yaml from 'js-yaml';
+import {jest} from '@jest/globals';
+import * as capture from '../evidenceCapture';
 import {McpToolRegistry} from '../../../agentv3/mcpToolRegistry';
 import {SkillExecutor} from '../../skillEngine/skillExecutor';
 import {buildTraceProcessorQueryProvenance} from '../../traceProcessorConnectionModel';
 import {captureEvidenceTable, evidenceTableFor} from '../evidenceCapture';
 import {isIssuedInvestigationEvidenceSnapshot, investigationEvidenceFingerprint, compactInvestigationEvidence,
-  compactInvestigationEvidenceForSemantic, investigationEvidenceSemanticBudgets,
   investigationCaptureFields, validateInvestigationEvidenceDeclarations, LEDGER_PER_METRIC_BUDGET,
+  investigationMetricBindingForModel, attachInvestigationEvidence,
   type InvestigationEvidenceDeclaration, type InvestigationEvidenceSnapshot} from '../investigationEvidenceLedger';
 import type {RuntimeToolInvocationEvent} from '../../../agentRuntime/runtimeToolObserver';
 import {runWithinRuntimeToolInvocation} from '../../../agentRuntime/runtimeToolInvocationContext';
-import {FINAL_SEMANTIC_INPUT_BYTE_LIMIT} from '../../finalSemanticLimits';
 
 const declaration: InvestigationEvidenceDeclaration = {window: {start: 'start', end: 'end'},
   identity: {upid: 'upid', utid: 'utid'}, metrics: [{domain: 'cpu_frequency', metric_id: 'system.cpu.frequency.time_weighted',
@@ -61,6 +62,37 @@ async function fixture(rows: unknown[][] = [row], settings: {observe?: boolean; 
 }
 
 describe('trusted investigation evidence ledger', () => {
+  it('reads metric binding only from a live private producer binding, including empty and partial producers', async () => {
+    for (const rows of [[], [row], [[...row.slice(0, 5), 'partial', 50, 100]]]) {
+      const {display} = await executeFixture(rows);
+      const witness = evidenceTableFor(display)!;
+      expect(investigationMetricBindingForModel(witness)).toBe('present');
+      expect(investigationMetricBindingForModel(JSON.parse(JSON.stringify(witness)))).toBe('unknown');
+      expect(investigationMetricBindingForModel(captureEvidenceTable(display.data))).toBe('absent');
+    }
+    expect(investigationMetricBindingForModel()).toBe('unknown');
+    expect(investigationMetricBindingForModel(captureEvidenceTable(undefined, {}, 'unavailable'))).toBe('unknown');
+  });
+
+  it.each([false, true])('keeps scan-only bindings distinct from mixed metric bindings: metrics=%s', withMetrics => {
+    const witness = captureEvidenceTable({columns: ['start', 'end'], rows: [[0, 10]]});
+    attachInvestigationEvidence(witness, {skillId: 'fixture', stepId: 'root', traceId: 'trace',
+      definitionFingerprint: 'fixture-definition', selectedSqlHash: 'fixture-sql',
+      declaration: {...declaration, metrics: withMetrics ? declaration.metrics : [],
+        scan: {domain: 'fixture', resultStepId: 'result', totalRowsColumn: 'total',
+          outputTruncatedColumn: 'truncated', cursorClosedColumn: 'closed', parseFailuresColumn: 'failures'}}});
+    expect(investigationMetricBindingForModel(witness)).toBe(withMetrics ? 'present' : 'absent');
+  });
+
+  it('does not project a producer binding from a different raw capture trace', () => {
+    const witness = captureEvidenceTable({columns: ['start', 'end'], rows: [[0, 10]]});
+    attachInvestigationEvidence(witness, {declaration, skillId: 'fixture', stepId: 'root', traceId: 'trace',
+      definitionFingerprint: 'fixture-definition', selectedSqlHash: 'fixture-sql'});
+    const context = jest.spyOn(capture, 'capturedRawSqlContext').mockReturnValue({traceId: 'other-trace', traceSide: 'current'});
+    try {expect(investigationMetricBindingForModel(witness)).toBe('unknown');}
+    finally {context.mockRestore();}
+  });
+
   it('accepts a producer-owned window without inventing metric records', async () => {
     const windowOnly = {window: {start: 'start', end: 'end'}, metrics: []};
     expect(() => validateInvestigationEvidenceDeclarations({investigation_evidence: windowOnly})).not.toThrow();
@@ -406,33 +438,9 @@ describe('bounded investigation provider view', () => {
     expect(compactInvestigationEvidence(snapshot, 65537)).toBeUndefined();
   });
 
-  it('keeps the general 64 KiB ceiling while semantic review can carry all cohorts within its total cap', async () => {
-    const snapshot = await largeSnapshot();
-    expect(compactInvestigationEvidence(snapshot, 64 * 1024 + 1)).toBeUndefined();
-    const semantic = compactInvestigationEvidenceForSemantic(snapshot, FINAL_SEMANTIC_INPUT_BYTE_LIMIT)!;
-    expect(semantic.byteBudget).toBe(FINAL_SEMANTIC_INPUT_BYTE_LIMIT);
-    expect(Buffer.byteLength(JSON.stringify(semantic), 'utf8')).toBeLessThanOrEqual(semantic.byteBudget);
-    expect(semantic.records).toHaveLength(snapshot.records.length);
-    expect(semantic.omittedRecordCount).toBe(0);
-    expect(semantic.complete).toBe(snapshot.complete);
-    expect(compactInvestigationEvidenceForSemantic(snapshot, FINAL_SEMANTIC_INPUT_BYTE_LIMIT + 1)).toBeUndefined();
-  });
 
   // Finalization sizes its prompt only at these budgets, so each must be the
   // least one admitting its cohort, measured against the real serialization.
-  it('places each semantic budget exactly where one more whole cohort fits', async () => {
-    const snapshot = await largeSnapshot();
-    const budgets = investigationEvidenceSemanticBudgets(snapshot);
-    expect(budgets).toHaveLength(31);
-    expect(compactInvestigationEvidenceForSemantic(snapshot, budgets[0] - 1)).toBeUndefined();
-    budgets.forEach((budget, cohorts) => {
-      const view = compactInvestigationEvidenceForSemantic(snapshot, budget)!;
-      expect(view.records).toHaveLength(10 * cohorts);
-      expect(Buffer.byteLength(JSON.stringify(view), 'utf8')).toBeLessThanOrEqual(budget);
-      expect(Buffer.byteLength(JSON.stringify({...view, byteBudget: budget - 1}), 'utf8')).toBeGreaterThan(budget - 1);
-      if (cohorts > 0) expect(compactInvestigationEvidenceForSemantic(snapshot, budget - 1)!.records).toHaveLength(10 * (cohorts - 1));
-    });
-  });
 
   it('retains complete small evidence and incomplete capture provenance', async () => {
     const {store} = await fixture([row, [null, 110, ...row.slice(2)]]);

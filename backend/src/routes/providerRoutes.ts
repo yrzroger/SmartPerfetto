@@ -5,15 +5,19 @@ import express from 'express';
 import {
   getProviderModelCatalogService,
   getProviderService,
-  isAgentRuntimeKind,
   mergeModelOptions,
   officialTemplates,
 } from '../services/providerManager';
-import type { AgentRuntimeKind, ProviderCreateInput, ProviderScope, ProviderUpdateInput } from '../services/providerManager';
+import type { ProviderCreateInput, ProviderScope, ProviderUpdateInput } from '../services/providerManager';
+import { isRecordedProductionRuntimeKind } from '../agentRuntime/runtimeKinds';
+import type { ProviderConnection, ProviderType } from '../services/providerManager/types';
 import { testProviderConnection } from '../services/providerManager/connectionTester';
+import { withProviderRecordFacts, withTemplateApiSurfaces } from '../services/providerManager/providerRuntimeMatrix';
 import { authenticate, requireRequestContext, type RequestContext } from '../middleware/auth';
 import { sendRouteError } from '../middleware/routeFailure';
 import { ProviderRequestError } from '../services/providerManager/providerRequestError';
+import {isLocalDirectoryPickerRequest, NativeDirectoryPicker, NativeDirectoryPickerError} from '../services/codebase/nativeDirectoryPicker';
+import {LocalAiImportError, LocalAiToolImporter} from '../services/providerManager/localAiToolImport';
 import { recordEnterpriseAuditEventForContext } from '../services/enterpriseAuditService';
 import { hasRbacPermission, sendForbidden } from '../services/rbac';
 import { requireAiEnabledForHttp } from './aiCapabilityPolicyHttp';
@@ -81,13 +85,105 @@ router.get('/', (req, res) => {
   const svc = getProviderService();
   res.json({
     success: true,
-    providers: svc.list(providerScopeForRequest(req)),
+    providers: svc.list(providerScopeForRequest(req)).map(withProviderRecordFacts),
     store: providerStoreState(),
   });
 });
 
+const withProviderRuntimes = <T extends {type: ProviderType; connection: ProviderConnection}>(provider: T | undefined) =>
+  provider && withProviderRecordFacts(provider);
+
+const TEMPLATES_WITH_RUNTIMES = officialTemplates.map(withTemplateApiSurfaces);
+
 router.get('/templates', (_req, res) => {
-  res.json({ success: true, templates: officialTemplates });
+  res.json({ success: true, templates: TEMPLATES_WITH_RUNTIMES });
+});
+
+function isLocalImportRequest(req: express.Request, options: {allowMissingOrigin?: boolean} = {}): boolean {
+  return isLocalDirectoryPickerRequest({
+    hostname: req.hostname,
+    remoteAddress: req.socket.remoteAddress,
+    origin: req.get('origin'),
+  }, options);
+}
+
+let localImport: {picker: NativeDirectoryPicker; importer: LocalAiToolImporter<ProviderScope>} | undefined;
+
+/** Local desktop only, on the same conditions and the same native dialogs as the folder picker. */
+function localImportService(): {picker: NativeDirectoryPicker; importer: LocalAiToolImporter<ProviderScope>} {
+  if (!localImport) {
+    const picker = new NativeDirectoryPicker();
+    localImport = {picker, importer: new LocalAiToolImporter<ProviderScope>({
+      confirm: message => picker.confirm(message),
+      listProviders: scope => getProviderService().list(scope),
+      createProvider: (input, scope) => getProviderService().create(input, scope),
+    })};
+  }
+  return localImport;
+}
+
+function sendLocalImportError(res: express.Response, error: unknown): void {
+  sendRouteError(res, error, {
+    code: 'local_ai_import_failed',
+    error: 'Importing the local AI tool configuration failed',
+    logLabel: '[ProviderRoutes] Local AI import error',
+  }, [LocalAiImportError, NativeDirectoryPickerError, ProviderRequestError, ProviderStoreUnreadableError]);
+}
+
+function rejectUnavailableLocalImport(req: express.Request, res: express.Response): boolean {
+  if (isLocalImportRequest(req) && localImportService().picker.canConfirm()) return false;
+  res.status(403).json({
+    success: false,
+    code: 'LOCAL_AI_IMPORT_UNAVAILABLE',
+    error: 'Importing local AI tool configuration is available only from the local SmartPerfetto UI',
+  });
+  return true;
+}
+
+router.get('/local-import/capability', (req, res) => {
+  const {picker, importer} = localImportService();
+  const capability = picker.capability();
+  const available = picker.canConfirm() && isLocalImportRequest(req, {allowMissingOrigin: true});
+  res.json({
+    success: true,
+    available,
+    ...(available ? {sources: importer.sourcePaths()} : {reason: capability.reason ?? 'remote_request'}),
+  });
+});
+
+router.post('/local-import/scan', async (req, res) => {
+  if (rejectUnavailableLocalImport(req, res)) return;
+  try {
+    res.json({success: true, ...await localImportService().importer.scan(providerScopeForRequest(req))});
+  } catch (error) {
+    sendLocalImportError(res, error);
+  }
+});
+
+router.post('/local-import/import', async (req, res) => {
+  if (rejectUnavailableLocalImport(req, res)) return;
+  try {
+    const context = requireRequestContext(req);
+    const scope = providerScopeForRequest(req);
+    const result = await localImportService().importer.importCandidate(req.body?.candidateId, req.body?.models, scope);
+    if (!result.imported) {
+      res.json({success: true, imported: false, cancelled: true});
+      return;
+    }
+    recordProviderAudit(context, 'provider.created', result.provider.id, {
+      type: result.provider.type,
+      category: result.provider.category,
+      runtime: result.provider.connection.agentRuntime,
+      source: 'local_ai_tool_import',
+    });
+    res.status(201).json({
+      success: true,
+      imported: true,
+      provider: withProviderRuntimes(getProviderService().get(result.provider.id, scope)),
+    });
+  } catch (error) {
+    sendLocalImportError(res, error);
+  }
 });
 
 router.get('/:id/models', async (req, res) => {
@@ -140,7 +236,7 @@ router.get('/effective', (req, res) => {
   const env = svc.getEffectiveEnv(scope);
   if (env) {
     const active = svc.list(scope).find(p => p.isActive);
-    res.json({ success: true, source: 'provider-manager', provider: active, env: maskEnvKeys(env), store });
+    res.json({ success: true, source: 'provider-manager', provider: active && withProviderRecordFacts(active), env: maskEnvKeys(env), store });
   } else {
     res.json({ success: true, source: 'env-fallback', provider: null, store });
   }
@@ -155,7 +251,7 @@ router.get('/:id', (req, res) => {
     type: provider.type,
     active: provider.isActive,
   });
-  res.json({ success: true, provider });
+  res.json({ success: true, provider: withProviderRecordFacts(provider) });
 });
 
 /**
@@ -183,7 +279,7 @@ router.post('/', (req, res) => {
       category: provider.category,
       runtime: provider.connection.agentRuntime,
     });
-    res.status(201).json({ success: true, provider: svc.get(provider.id, scope) });
+    res.status(201).json({ success: true, provider: withProviderRuntimes(svc.get(provider.id, scope)) });
   } catch (err: unknown) {
     sendProviderError(res, err, 'Create provider');
   }
@@ -200,7 +296,7 @@ router.patch('/:id', (req, res) => {
       type: updated.type,
       changedFields: Object.keys(input),
     });
-    res.json({ success: true, provider: svc.get(req.params.id, scope) });
+    res.json({ success: true, provider: withProviderRuntimes(svc.get(req.params.id, scope)) });
   } catch (err: unknown) {
     sendProviderError(res, err, 'Update provider');
   }
@@ -257,8 +353,8 @@ router.post('/:id/activate', (req, res) => {
 router.post('/:id/runtime', (req, res) => {
   try {
     const svc = getProviderService();
-    const runtime = req.body?.agentRuntime as AgentRuntimeKind | undefined;
-    if (!isAgentRuntimeKind(runtime)) {
+    const runtime: unknown = req.body?.agentRuntime;
+    if (!isRecordedProductionRuntimeKind(runtime)) {
       return res.status(400).json({ success: false, error: 'Invalid agentRuntime' });
     }
     const context = requireRequestContext(req);
@@ -268,7 +364,7 @@ router.post('/:id/runtime', (req, res) => {
       type: provider.type,
       runtime,
     });
-    res.json({ success: true, provider: svc.get(req.params.id, scope) });
+    res.json({ success: true, provider: withProviderRuntimes(svc.get(req.params.id, scope)) });
   } catch (err: unknown) {
     sendProviderError(res, err, 'Switch provider runtime');
   }
@@ -285,7 +381,7 @@ router.post('/:id/rotate-secret', (req, res) => {
       type: provider?.type,
       secretVersion,
     });
-    res.json({ success: true, secretVersion, provider: svc.get(req.params.id, scope) });
+    res.json({ success: true, secretVersion, provider: withProviderRuntimes(svc.get(req.params.id, scope)) });
   } catch (err: unknown) {
     sendProviderError(res, err, 'Rotate provider secret');
   }

@@ -571,7 +571,7 @@
         "generator_version": 1,
         "seed": "app-background-power-v1",
         "output": "Trace/.generated/constructed/app-background-power/trace.pftrace",
-        "runtime_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d"
+        "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
       },
       "coverage": {
         "skills": [
@@ -846,7 +846,7 @@
         "generator_version": 1,
         "seed": "binder-io-blocking-v1",
         "output": "Trace/.generated/constructed/binder-io-blocking/trace.pftrace",
-        "runtime_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d"
+        "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
       },
       "coverage": {
         "skills": [
@@ -919,6 +919,7 @@
               "init_cpu_topology",
               "get_anr_context",
               "anr_detection",
+              "anr_event_brief",
               "trigger_classification",
               "system_cpu_health",
               "memory_pressure",
@@ -932,6 +933,7 @@
             ],
             "required_sql_steps": [
               "anr_detection",
+              "anr_event_brief",
               "trigger_classification",
               "system_cpu_health",
               "memory_pressure",
@@ -943,6 +945,7 @@
               "top_cpu_processes"
             ],
             "forced_sql_steps": [
+              "anr_event_brief",
               "trigger_classification",
               "system_cpu_health",
               "memory_pressure",
@@ -988,9 +991,11 @@
               "timeout_ns",
               "timeout_ms",
               "timeout_source",
+              "timer_delay",
               "process_name",
               "upid",
-              "anr_type"
+              "anr_type",
+              "timer_delay_status"
             ],
             "required_marker": "SmartPerfetto::CASE::binder-io-blocking"
           },
@@ -1087,13 +1092,16 @@
               "process_name": "com.smartperfetto.fixture"
             },
             "required_steps": [
+              "analysis_window",
               "main_thread_state",
               "blocked_functions",
               "wakeup_chain",
               "binder_blocking",
+              "binder_pool_saturation",
               "lock_contention"
             ],
             "required_sql_steps": [
+              "analysis_window",
               "main_thread_state",
               "blocked_functions",
               "wakeup_chain",
@@ -1933,6 +1941,1065 @@
     },
     {
       "schema_version": 1,
+      "id": "binder-pool-saturation",
+      "kind": "constructed",
+      "title": "Binder thread pool saturation with waiting sync calls",
+      "description": "A synthetic server whose three binder threads are all inside replies while the fixture main thread's synchronous call is taken by no thread, beside an unsaturated quiet pool, over the android-startup-light real base trace.",
+      "scene": "io",
+      "tags": [
+        "android",
+        "constructed",
+        "binder",
+        "anr"
+      ],
+      "aliases": [],
+      "trace": {
+        "file": "trace.overlay.pftrace",
+        "format": "perfetto-protobuf",
+        "sha256": "fb2e257a2a7fed901b586feb9b2291ff0834f698402ea9cede81e029ef6bfd94",
+        "materialization": "base-plus-overlay"
+      },
+      "android": {
+        "release": "16",
+        "api_level": 36,
+        "device": "Google raven base",
+        "build_fingerprint": null,
+        "compatibility": {
+          "min_api": 35,
+          "max_api": 36
+        }
+      },
+      "source": {
+        "origin": "SmartPerfetto deterministic trace generator",
+        "captured_at": null,
+        "imported_at": "2026-11-08T00:00:00.000Z",
+        "license": "AGPL-3.0-or-later",
+        "consent": "generated",
+        "privacy_review": "not-applicable",
+        "sanitization_review": "not-applicable",
+        "publication": "public",
+        "evidence_tier": "R3"
+      },
+      "analysis": {
+        "results": [
+          "analysis/expected.json"
+        ],
+        "logs": []
+      },
+      "construction": {
+        "base_case_id": "android-startup-light",
+        "scenario_file": "scenario.json",
+        "generator_version": 1,
+        "seed": "binder-pool-saturation-v1",
+        "output": "Trace/.generated/constructed/binder-pool-saturation/trace.pftrace",
+        "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
+      },
+      "coverage": {
+        "skills": [
+          "anr_main_thread_blocking",
+          "binder_pool_saturation_in_range"
+        ],
+        "strategies": [],
+        "expectations": [
+          {
+            "id": "saturated-sync-binder-server-pool",
+            "type": "skill",
+            "target": "binder_pool_saturation_in_range",
+            "mode": "semantic",
+            "source_file": "backend/skills/atomic/binder_pool_saturation_in_range.skill.yaml",
+            "parameters": {
+              "start_ts": "${fixture_start}",
+              "end_ts": "${fixture_end}",
+              "package": "com.smartperfetto.fixture",
+              "upid": "${fixture_upid}"
+            },
+            "required_steps": [
+              "pool_saturation",
+              "in_progress_replies",
+              "waiting_sync_calls"
+            ],
+            "required_sql_steps": [
+              "pool_saturation",
+              "in_progress_replies",
+              "waiting_sync_calls"
+            ],
+            "forced_sql_steps": [],
+            "isolated_sql_probes": [],
+            "expected_condition_skips": [],
+            "semantic_step": "pool_saturation",
+            "required_columns": [
+              "window_start_ts",
+              "window_end_ts",
+              "window_dur_ns",
+              "upid",
+              "pid",
+              "process_name",
+              "target_role",
+              "pool_size",
+              "pool_size_basis",
+              "named_binder_threads",
+              "inactive_binder_threads",
+              "reply_serving_threads",
+              "busy_basis",
+              "peak_busy_threads",
+              "saturated_ns",
+              "busy_thread_ns",
+              "busy_slices",
+              "unfinished_busy_slices",
+              "in_progress_replies",
+              "unfinished_replies",
+              "waiting_sync_calls",
+              "unreplied_sync_calls",
+              "unreceived_sync_calls",
+              "max_sync_wait_ns",
+              "saturation_evidence",
+              "evidence_scope",
+              "pool_evidence_status"
+            ],
+            "assertions": [
+              {
+                "column": "process_name",
+                "operator": "eq",
+                "value": "com.smartperfetto.binderserver"
+              },
+              {
+                "column": "target_role",
+                "operator": "eq",
+                "value": "sync_binder_server"
+              },
+              {
+                "column": "pool_size",
+                "operator": "eq",
+                "value": 3
+              },
+              {
+                "column": "pool_size_basis",
+                "operator": "eq",
+                "value": "observed_active_binder_threads"
+              },
+              {
+                "column": "named_binder_threads",
+                "operator": "eq",
+                "value": 3
+              },
+              {
+                "column": "reply_serving_threads",
+                "operator": "eq",
+                "value": 3
+              },
+              {
+                "column": "peak_busy_threads",
+                "operator": "eq",
+                "value": 3
+              },
+              {
+                "column": "saturated_ns",
+                "operator": "eq",
+                "value": 249999998
+              },
+              {
+                "column": "saturation_evidence",
+                "operator": "eq",
+                "value": "saturated_observed"
+              },
+              {
+                "column": "in_progress_replies",
+                "operator": "eq",
+                "value": 3
+              },
+              {
+                "column": "unfinished_replies",
+                "operator": "eq",
+                "value": 1
+              },
+              {
+                "column": "waiting_sync_calls",
+                "operator": "eq",
+                "value": 4
+              },
+              {
+                "column": "unreplied_sync_calls",
+                "operator": "eq",
+                "value": 2
+              },
+              {
+                "column": "unreceived_sync_calls",
+                "operator": "eq",
+                "value": 1
+              },
+              {
+                "column": "max_sync_wait_ns",
+                "operator": "eq",
+                "value": 450000000
+              },
+              {
+                "column": "window_dur_ns",
+                "operator": "eq",
+                "value": 590000000
+              },
+              {
+                "column": "busy_basis",
+                "operator": "eq",
+                "value": "depth0_thread_slice"
+              },
+              {
+                "column": "inactive_binder_threads",
+                "operator": "eq",
+                "value": 0
+              },
+              {
+                "column": "busy_slices",
+                "operator": "eq",
+                "value": 3
+              },
+              {
+                "column": "unfinished_busy_slices",
+                "operator": "eq",
+                "value": 1
+              }
+            ],
+            "required_marker": "SmartPerfetto::CASE::binder-pool-saturation",
+            "exact_scope": {
+              "process_name": "com.smartperfetto.fixture",
+              "units": [
+                {
+                  "unit": "pool_saturation",
+                  "mode": "semantic",
+                  "required_columns": [
+                    "window_start_ts",
+                    "window_end_ts",
+                    "window_dur_ns",
+                    "upid",
+                    "pid",
+                    "process_name",
+                    "target_role",
+                    "pool_size",
+                    "pool_size_basis",
+                    "named_binder_threads",
+                    "inactive_binder_threads",
+                    "reply_serving_threads",
+                    "busy_basis",
+                    "peak_busy_threads",
+                    "saturated_ns",
+                    "busy_thread_ns",
+                    "busy_slices",
+                    "unfinished_busy_slices",
+                    "in_progress_replies",
+                    "unfinished_replies",
+                    "waiting_sync_calls",
+                    "unreplied_sync_calls",
+                    "unreceived_sync_calls",
+                    "max_sync_wait_ns",
+                    "saturation_evidence",
+                    "evidence_scope",
+                    "pool_evidence_status"
+                  ],
+                  "assertions": [
+                    {
+                      "column": "process_name",
+                      "operator": "eq",
+                      "value": "com.smartperfetto.binderserver"
+                    },
+                    {
+                      "column": "target_role",
+                      "operator": "eq",
+                      "value": "sync_binder_server"
+                    },
+                    {
+                      "column": "pool_size",
+                      "operator": "eq",
+                      "value": 3
+                    },
+                    {
+                      "column": "pool_size_basis",
+                      "operator": "eq",
+                      "value": "observed_active_binder_threads"
+                    },
+                    {
+                      "column": "named_binder_threads",
+                      "operator": "eq",
+                      "value": 3
+                    },
+                    {
+                      "column": "reply_serving_threads",
+                      "operator": "eq",
+                      "value": 3
+                    },
+                    {
+                      "column": "peak_busy_threads",
+                      "operator": "eq",
+                      "value": 3
+                    },
+                    {
+                      "column": "saturated_ns",
+                      "operator": "eq",
+                      "value": 249999998
+                    },
+                    {
+                      "column": "saturation_evidence",
+                      "operator": "eq",
+                      "value": "saturated_observed"
+                    },
+                    {
+                      "column": "in_progress_replies",
+                      "operator": "eq",
+                      "value": 3
+                    },
+                    {
+                      "column": "unfinished_replies",
+                      "operator": "eq",
+                      "value": 1
+                    },
+                    {
+                      "column": "waiting_sync_calls",
+                      "operator": "eq",
+                      "value": 4
+                    },
+                    {
+                      "column": "unreplied_sync_calls",
+                      "operator": "eq",
+                      "value": 2
+                    },
+                    {
+                      "column": "unreceived_sync_calls",
+                      "operator": "eq",
+                      "value": 1
+                    },
+                    {
+                      "column": "max_sync_wait_ns",
+                      "operator": "eq",
+                      "value": 450000000
+                    },
+                    {
+                      "column": "window_dur_ns",
+                      "operator": "eq",
+                      "value": 590000000
+                    },
+                    {
+                      "column": "busy_basis",
+                      "operator": "eq",
+                      "value": "depth0_thread_slice"
+                    },
+                    {
+                      "column": "inactive_binder_threads",
+                      "operator": "eq",
+                      "value": 0
+                    },
+                    {
+                      "column": "busy_slices",
+                      "operator": "eq",
+                      "value": 3
+                    },
+                    {
+                      "column": "unfinished_busy_slices",
+                      "operator": "eq",
+                      "value": 1
+                    }
+                  ]
+                },
+                {
+                  "unit": "in_progress_replies",
+                  "mode": "semantic",
+                  "required_columns": [
+                    "upid",
+                    "process_name",
+                    "target_role",
+                    "server_utid",
+                    "server_tid",
+                    "server_thread_name",
+                    "reply_slice_id",
+                    "reply_ts",
+                    "reply_dur",
+                    "is_unfinished",
+                    "busy_in_window_ns",
+                    "client_utid",
+                    "client_tid",
+                    "client_thread_name",
+                    "client_upid",
+                    "client_process_name"
+                  ],
+                  "assertions": [
+                    {
+                      "column": "process_name",
+                      "operator": "eq",
+                      "value": "com.smartperfetto.binderserver"
+                    },
+                    {
+                      "column": "target_role",
+                      "operator": "eq",
+                      "value": "sync_binder_server"
+                    },
+                    {
+                      "column": "server_thread_name",
+                      "operator": "eq",
+                      "value": "Binder:server_3"
+                    },
+                    {
+                      "column": "is_unfinished",
+                      "operator": "eq",
+                      "value": 1
+                    },
+                    {
+                      "column": "reply_dur",
+                      "operator": "eq",
+                      "value": -1
+                    },
+                    {
+                      "column": "busy_in_window_ns",
+                      "operator": "eq",
+                      "value": 449999999
+                    },
+                    {
+                      "column": "client_thread_name",
+                      "operator": "eq",
+                      "value": "Worker-3"
+                    },
+                    {
+                      "column": "client_process_name",
+                      "operator": "eq",
+                      "value": "com.smartperfetto.fixture"
+                    }
+                  ]
+                },
+                {
+                  "unit": "waiting_sync_calls",
+                  "mode": "semantic",
+                  "required_columns": [
+                    "server_upid",
+                    "server_process_name",
+                    "target_role",
+                    "call_slice_id",
+                    "call_ts",
+                    "call_dur",
+                    "is_unfinished",
+                    "waited_in_window_ns",
+                    "call_state",
+                    "client_utid",
+                    "client_tid",
+                    "client_thread_name",
+                    "client_upid",
+                    "client_process_name",
+                    "client_is_main_thread",
+                    "server_utid",
+                    "server_tid",
+                    "server_thread_name",
+                    "reply_dur"
+                  ],
+                  "assertions": [
+                    {
+                      "column": "server_process_name",
+                      "operator": "eq",
+                      "value": "com.smartperfetto.binderserver"
+                    },
+                    {
+                      "column": "target_role",
+                      "operator": "eq",
+                      "value": "sync_binder_server"
+                    },
+                    {
+                      "column": "client_thread_name",
+                      "operator": "eq",
+                      "value": "main"
+                    },
+                    {
+                      "column": "client_is_main_thread",
+                      "operator": "eq",
+                      "value": 1
+                    },
+                    {
+                      "column": "call_state",
+                      "operator": "eq",
+                      "value": "not_received_by_server_thread"
+                    },
+                    {
+                      "column": "is_unfinished",
+                      "operator": "eq",
+                      "value": 1
+                    },
+                    {
+                      "column": "call_dur",
+                      "operator": "eq",
+                      "value": -1
+                    },
+                    {
+                      "column": "waited_in_window_ns",
+                      "operator": "eq",
+                      "value": 400000000
+                    },
+                    {
+                      "column": "server_utid",
+                      "operator": "eq",
+                      "value": null
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "id": "target-process-without-observed-pool",
+            "type": "skill",
+            "target": "binder_pool_saturation_in_range",
+            "mode": "semantic",
+            "source_file": "backend/skills/atomic/binder_pool_saturation_in_range.skill.yaml",
+            "parameters": {
+              "start_ts": "${fixture_start}",
+              "end_ts": "${fixture_end}",
+              "package": "com.smartperfetto.fixture",
+              "upid": "${fixture_upid}"
+            },
+            "required_steps": [
+              "pool_saturation",
+              "in_progress_replies",
+              "waiting_sync_calls"
+            ],
+            "required_sql_steps": [
+              "pool_saturation",
+              "in_progress_replies",
+              "waiting_sync_calls"
+            ],
+            "forced_sql_steps": [],
+            "isolated_sql_probes": [],
+            "expected_condition_skips": [],
+            "semantic_step": "pool_saturation",
+            "required_columns": [
+              "window_start_ts",
+              "window_end_ts",
+              "window_dur_ns",
+              "upid",
+              "pid",
+              "process_name",
+              "target_role",
+              "pool_size",
+              "pool_size_basis",
+              "named_binder_threads",
+              "inactive_binder_threads",
+              "reply_serving_threads",
+              "busy_basis",
+              "peak_busy_threads",
+              "saturated_ns",
+              "busy_thread_ns",
+              "busy_slices",
+              "unfinished_busy_slices",
+              "in_progress_replies",
+              "unfinished_replies",
+              "waiting_sync_calls",
+              "unreplied_sync_calls",
+              "unreceived_sync_calls",
+              "max_sync_wait_ns",
+              "saturation_evidence",
+              "evidence_scope",
+              "pool_evidence_status"
+            ],
+            "assertions": [
+              {
+                "column": "process_name",
+                "operator": "eq",
+                "value": "com.smartperfetto.fixture"
+              },
+              {
+                "column": "target_role",
+                "operator": "eq",
+                "value": "target_process"
+              },
+              {
+                "column": "pool_size",
+                "operator": "eq",
+                "value": 0
+              },
+              {
+                "column": "peak_busy_threads",
+                "operator": "eq",
+                "value": 0
+              },
+              {
+                "column": "saturated_ns",
+                "operator": "eq",
+                "value": 0
+              },
+              {
+                "column": "saturation_evidence",
+                "operator": "eq",
+                "value": "no_observed_pool_threads"
+              }
+            ],
+            "required_marker": "SmartPerfetto::CASE::binder-pool-saturation"
+          },
+          {
+            "id": "longest-in-progress-reply-is-unfinished",
+            "type": "skill",
+            "target": "binder_pool_saturation_in_range",
+            "mode": "semantic",
+            "source_file": "backend/skills/atomic/binder_pool_saturation_in_range.skill.yaml",
+            "parameters": {
+              "start_ts": "${fixture_start}",
+              "end_ts": "${fixture_end}",
+              "package": "com.smartperfetto.fixture",
+              "upid": "${fixture_upid}"
+            },
+            "required_steps": [
+              "pool_saturation",
+              "in_progress_replies",
+              "waiting_sync_calls"
+            ],
+            "required_sql_steps": [
+              "pool_saturation",
+              "in_progress_replies",
+              "waiting_sync_calls"
+            ],
+            "forced_sql_steps": [],
+            "isolated_sql_probes": [],
+            "expected_condition_skips": [],
+            "semantic_step": "in_progress_replies",
+            "required_columns": [
+              "upid",
+              "process_name",
+              "target_role",
+              "server_utid",
+              "server_tid",
+              "server_thread_name",
+              "reply_slice_id",
+              "reply_ts",
+              "reply_dur",
+              "is_unfinished",
+              "busy_in_window_ns",
+              "client_utid",
+              "client_tid",
+              "client_thread_name",
+              "client_upid",
+              "client_process_name"
+            ],
+            "assertions": [
+              {
+                "column": "process_name",
+                "operator": "eq",
+                "value": "com.smartperfetto.binderserver"
+              },
+              {
+                "column": "target_role",
+                "operator": "eq",
+                "value": "sync_binder_server"
+              },
+              {
+                "column": "server_thread_name",
+                "operator": "eq",
+                "value": "Binder:server_3"
+              },
+              {
+                "column": "is_unfinished",
+                "operator": "eq",
+                "value": 1
+              },
+              {
+                "column": "reply_dur",
+                "operator": "eq",
+                "value": -1
+              },
+              {
+                "column": "busy_in_window_ns",
+                "operator": "eq",
+                "value": 449999999
+              },
+              {
+                "column": "client_thread_name",
+                "operator": "eq",
+                "value": "Worker-3"
+              },
+              {
+                "column": "client_process_name",
+                "operator": "eq",
+                "value": "com.smartperfetto.fixture"
+              }
+            ],
+            "required_marker": "SmartPerfetto::CASE::binder-pool-saturation"
+          },
+          {
+            "id": "main-thread-call-not-taken-by-saturated-pool",
+            "type": "skill",
+            "target": "binder_pool_saturation_in_range",
+            "mode": "semantic",
+            "source_file": "backend/skills/atomic/binder_pool_saturation_in_range.skill.yaml",
+            "parameters": {
+              "start_ts": "${fixture_start}",
+              "end_ts": "${fixture_end}",
+              "package": "com.smartperfetto.fixture",
+              "upid": "${fixture_upid}"
+            },
+            "required_steps": [
+              "pool_saturation",
+              "in_progress_replies",
+              "waiting_sync_calls"
+            ],
+            "required_sql_steps": [
+              "pool_saturation",
+              "in_progress_replies",
+              "waiting_sync_calls"
+            ],
+            "forced_sql_steps": [],
+            "isolated_sql_probes": [],
+            "expected_condition_skips": [],
+            "semantic_step": "waiting_sync_calls",
+            "required_columns": [
+              "server_upid",
+              "server_process_name",
+              "target_role",
+              "call_slice_id",
+              "call_ts",
+              "call_dur",
+              "is_unfinished",
+              "waited_in_window_ns",
+              "call_state",
+              "client_utid",
+              "client_tid",
+              "client_thread_name",
+              "client_upid",
+              "client_process_name",
+              "client_is_main_thread",
+              "server_utid",
+              "server_tid",
+              "server_thread_name",
+              "reply_dur"
+            ],
+            "assertions": [
+              {
+                "column": "server_process_name",
+                "operator": "eq",
+                "value": "com.smartperfetto.binderserver"
+              },
+              {
+                "column": "target_role",
+                "operator": "eq",
+                "value": "sync_binder_server"
+              },
+              {
+                "column": "client_thread_name",
+                "operator": "eq",
+                "value": "main"
+              },
+              {
+                "column": "client_is_main_thread",
+                "operator": "eq",
+                "value": 1
+              },
+              {
+                "column": "call_state",
+                "operator": "eq",
+                "value": "not_received_by_server_thread"
+              },
+              {
+                "column": "is_unfinished",
+                "operator": "eq",
+                "value": 1
+              },
+              {
+                "column": "call_dur",
+                "operator": "eq",
+                "value": -1
+              },
+              {
+                "column": "waited_in_window_ns",
+                "operator": "eq",
+                "value": 400000000
+              },
+              {
+                "column": "server_utid",
+                "operator": "eq",
+                "value": null
+              }
+            ],
+            "required_marker": "SmartPerfetto::CASE::binder-pool-saturation"
+          },
+          {
+            "id": "quiet-pool-stays-unsaturated",
+            "type": "skill",
+            "target": "binder_pool_saturation_in_range",
+            "mode": "semantic",
+            "source_file": "backend/skills/atomic/binder_pool_saturation_in_range.skill.yaml",
+            "parameters": {
+              "start_ts": "${fixture_start}",
+              "end_ts": "${fixture_end}",
+              "package": "com.smartperfetto.quietserver"
+            },
+            "required_steps": [
+              "pool_saturation",
+              "in_progress_replies",
+              "waiting_sync_calls"
+            ],
+            "required_sql_steps": [
+              "pool_saturation",
+              "in_progress_replies",
+              "waiting_sync_calls"
+            ],
+            "forced_sql_steps": [],
+            "isolated_sql_probes": [],
+            "expected_condition_skips": [],
+            "semantic_step": "pool_saturation",
+            "required_columns": [
+              "window_start_ts",
+              "window_end_ts",
+              "window_dur_ns",
+              "upid",
+              "pid",
+              "process_name",
+              "target_role",
+              "pool_size",
+              "pool_size_basis",
+              "named_binder_threads",
+              "inactive_binder_threads",
+              "reply_serving_threads",
+              "busy_basis",
+              "peak_busy_threads",
+              "saturated_ns",
+              "busy_thread_ns",
+              "busy_slices",
+              "unfinished_busy_slices",
+              "in_progress_replies",
+              "unfinished_replies",
+              "waiting_sync_calls",
+              "unreplied_sync_calls",
+              "unreceived_sync_calls",
+              "max_sync_wait_ns",
+              "saturation_evidence",
+              "evidence_scope",
+              "pool_evidence_status"
+            ],
+            "assertions": [
+              {
+                "column": "process_name",
+                "operator": "eq",
+                "value": "com.smartperfetto.quietserver"
+              },
+              {
+                "column": "target_role",
+                "operator": "eq",
+                "value": "target_process"
+              },
+              {
+                "column": "pool_size",
+                "operator": "eq",
+                "value": 2
+              },
+              {
+                "column": "named_binder_threads",
+                "operator": "eq",
+                "value": 2
+              },
+              {
+                "column": "reply_serving_threads",
+                "operator": "eq",
+                "value": 1
+              },
+              {
+                "column": "peak_busy_threads",
+                "operator": "eq",
+                "value": 1
+              },
+              {
+                "column": "saturated_ns",
+                "operator": "eq",
+                "value": 0
+              },
+              {
+                "column": "busy_thread_ns",
+                "operator": "eq",
+                "value": 9999998
+              },
+              {
+                "column": "saturation_evidence",
+                "operator": "eq",
+                "value": "not_saturated_observed"
+              },
+              {
+                "column": "waiting_sync_calls",
+                "operator": "eq",
+                "value": 1
+              },
+              {
+                "column": "unreplied_sync_calls",
+                "operator": "eq",
+                "value": 0
+              },
+              {
+                "column": "inactive_binder_threads",
+                "operator": "eq",
+                "value": 0
+              },
+              {
+                "column": "busy_slices",
+                "operator": "eq",
+                "value": 1
+              }
+            ],
+            "required_marker": "SmartPerfetto::CASE::binder-pool-saturation"
+          },
+          {
+            "id": "main-thread-blocking-reports-saturated-server-pool",
+            "type": "skill",
+            "target": "anr_main_thread_blocking",
+            "mode": "semantic",
+            "source_file": "backend/skills/atomic/anr_main_thread_blocking.skill.yaml",
+            "parameters": {
+              "process_name": "com.smartperfetto.fixture",
+              "start_ts": "${fixture_start}",
+              "end_ts": "${fixture_end}"
+            },
+            "required_steps": [
+              "analysis_window",
+              "main_thread_state",
+              "blocked_functions",
+              "wakeup_chain",
+              "binder_blocking",
+              "binder_pool_saturation",
+              "lock_contention"
+            ],
+            "required_sql_steps": [
+              "analysis_window",
+              "main_thread_state",
+              "blocked_functions",
+              "wakeup_chain",
+              "binder_blocking",
+              "lock_contention"
+            ],
+            "forced_sql_steps": [],
+            "isolated_sql_probes": [],
+            "expected_condition_skips": [],
+            "semantic_step": "binder_pool_saturation",
+            "required_columns": [
+              "window_dur_ns",
+              "process_name",
+              "target_role",
+              "pool_size",
+              "pool_size_basis",
+              "peak_busy_threads",
+              "saturated_ns",
+              "waiting_sync_calls",
+              "saturation_evidence",
+              "pool_evidence_status"
+            ],
+            "assertions": [
+              {
+                "column": "process_name",
+                "operator": "eq",
+                "value": "com.smartperfetto.binderserver"
+              },
+              {
+                "column": "target_role",
+                "operator": "eq",
+                "value": "sync_binder_server"
+              },
+              {
+                "column": "pool_size",
+                "operator": "eq",
+                "value": 3
+              },
+              {
+                "column": "peak_busy_threads",
+                "operator": "eq",
+                "value": 3
+              },
+              {
+                "column": "saturated_ns",
+                "operator": "eq",
+                "value": 249999998
+              },
+              {
+                "column": "saturation_evidence",
+                "operator": "eq",
+                "value": "saturated_observed"
+              },
+              {
+                "column": "window_dur_ns",
+                "operator": "eq",
+                "value": 590000000
+              }
+            ],
+            "required_marker": "SmartPerfetto::CASE::binder-pool-saturation"
+          },
+          {
+            "id": "main-thread-blocking-quiet-pool-stays-unsaturated",
+            "type": "skill",
+            "target": "anr_main_thread_blocking",
+            "mode": "semantic",
+            "source_file": "backend/skills/atomic/anr_main_thread_blocking.skill.yaml",
+            "parameters": {
+              "process_name": "com.smartperfetto.quietserver",
+              "start_ts": "${fixture_start}",
+              "end_ts": "${fixture_end}"
+            },
+            "required_steps": [
+              "analysis_window",
+              "main_thread_state",
+              "blocked_functions",
+              "wakeup_chain",
+              "binder_blocking",
+              "binder_pool_saturation",
+              "lock_contention"
+            ],
+            "required_sql_steps": [
+              "analysis_window",
+              "main_thread_state",
+              "blocked_functions",
+              "wakeup_chain",
+              "binder_blocking",
+              "lock_contention"
+            ],
+            "forced_sql_steps": [],
+            "isolated_sql_probes": [],
+            "expected_condition_skips": [],
+            "semantic_step": "binder_pool_saturation",
+            "required_columns": [
+              "window_dur_ns",
+              "process_name",
+              "target_role",
+              "pool_size",
+              "pool_size_basis",
+              "peak_busy_threads",
+              "saturated_ns",
+              "waiting_sync_calls",
+              "saturation_evidence",
+              "pool_evidence_status"
+            ],
+            "assertions": [
+              {
+                "column": "process_name",
+                "operator": "eq",
+                "value": "com.smartperfetto.quietserver"
+              },
+              {
+                "column": "target_role",
+                "operator": "eq",
+                "value": "target_process"
+              },
+              {
+                "column": "pool_size",
+                "operator": "eq",
+                "value": 2
+              },
+              {
+                "column": "peak_busy_threads",
+                "operator": "eq",
+                "value": 1
+              },
+              {
+                "column": "saturated_ns",
+                "operator": "eq",
+                "value": 0
+              },
+              {
+                "column": "saturation_evidence",
+                "operator": "eq",
+                "value": "not_saturated_observed"
+              }
+            ],
+            "required_marker": "SmartPerfetto::CASE::binder-pool-saturation"
+          }
+        ]
+      },
+      "case_dir": "Trace/constructed/binder-pool-saturation",
+      "manifest_path": "Trace/constructed/binder-pool-saturation/case.json"
+    },
+    {
+      "schema_version": 1,
       "id": "device-identity-honor-300-pro",
       "kind": "constructed",
       "title": "HONOR 300 Pro device identity metadata",
@@ -1989,7 +3056,7 @@
         "generator_version": 1,
         "seed": "device-identity-honor-300-pro-v1",
         "output": "Trace/.generated/constructed/device-identity-honor-300-pro/trace.pftrace",
-        "runtime_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d"
+        "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
       },
       "coverage": {
         "skills": [],
@@ -2057,7 +3124,7 @@
         "generator_version": 1,
         "seed": "device-identity-oukitel-wp62-v1",
         "output": "Trace/.generated/constructed/device-identity-oukitel-wp62/trace.pftrace",
-        "runtime_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d"
+        "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
       },
       "coverage": {
         "skills": [],
@@ -2125,7 +3192,7 @@
         "generator_version": 1,
         "seed": "device-identity-pixel-6-pro-v1",
         "output": "Trace/.generated/constructed/device-identity-pixel-6-pro/trace.pftrace",
-        "runtime_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d"
+        "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
       },
       "coverage": {
         "skills": [],
@@ -2193,7 +3260,7 @@
         "generator_version": 1,
         "seed": "device-identity-vivo-x300-pro-v1",
         "output": "Trace/.generated/constructed/device-identity-vivo-x300-pro/trace.pftrace",
-        "runtime_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d"
+        "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
       },
       "coverage": {
         "skills": [],
@@ -2414,7 +3481,7 @@
         "generator_version": 1,
         "seed": "framework-pipelines-v1",
         "output": "Trace/.generated/constructed/framework-pipelines/trace.pftrace",
-        "runtime_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d"
+        "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
       },
       "coverage": {
         "skills": [
@@ -2429,8 +3496,10 @@
           "pipeline_android_view_software",
           "pipeline_android_view_standard_blast",
           "pipeline_android_view_standard_legacy",
+          "pipeline_aosp_standard",
           "pipeline_chrome_browser_viz",
           "pipeline_compose_standard",
+          "pipeline_flutter_surfaceview",
           "pipeline_flutter_surfaceview_impeller",
           "pipeline_flutter_surfaceview_skia",
           "pipeline_game_engine",
@@ -2441,9 +3510,11 @@
           "pipeline_rn_skia",
           "pipeline_software_compositing",
           "pipeline_surface_control_api",
+          "pipeline_surfaceview",
           "pipeline_surfaceview_blast",
           "pipeline_variable_refresh_rate",
           "pipeline_video_overlay_hwc",
+          "pipeline_video_playback",
           "pipeline_webview_gl_functor",
           "pipeline_webview_surface_control",
           "pipeline_webview_surfaceview_wrapper",
@@ -2693,6 +3764,14 @@
             "required_marker": "SmartPerfetto::CASE::framework-pipelines"
           },
           {
+            "id": "definition-pipeline_aosp_standard",
+            "type": "skill",
+            "target": "pipeline_aosp_standard",
+            "mode": "definition",
+            "source_file": "backend/skills/pipelines/aosp_standard.skill.yaml",
+            "required_marker": "SmartPerfetto::CASE::framework-pipelines"
+          },
+          {
             "id": "definition-pipeline_chrome_browser_viz",
             "type": "skill",
             "target": "pipeline_chrome_browser_viz",
@@ -2706,6 +3785,14 @@
             "target": "pipeline_compose_standard",
             "mode": "definition",
             "source_file": "backend/skills/pipelines/compose_standard.skill.yaml",
+            "required_marker": "SmartPerfetto::CASE::framework-pipelines"
+          },
+          {
+            "id": "definition-pipeline_flutter_surfaceview",
+            "type": "skill",
+            "target": "pipeline_flutter_surfaceview",
+            "mode": "definition",
+            "source_file": "backend/skills/pipelines/flutter_surfaceview.skill.yaml",
             "required_marker": "SmartPerfetto::CASE::framework-pipelines"
           },
           {
@@ -2814,6 +3901,14 @@
             "required_marker": "SmartPerfetto::CASE::framework-pipelines"
           },
           {
+            "id": "definition-pipeline_surfaceview",
+            "type": "skill",
+            "target": "pipeline_surfaceview",
+            "mode": "definition",
+            "source_file": "backend/skills/pipelines/surfaceview.skill.yaml",
+            "required_marker": "SmartPerfetto::CASE::framework-pipelines"
+          },
+          {
             "id": "definition-pipeline_surfaceview_blast",
             "type": "skill",
             "target": "pipeline_surfaceview_blast",
@@ -2835,6 +3930,14 @@
             "target": "pipeline_video_overlay_hwc",
             "mode": "definition",
             "source_file": "backend/skills/pipelines/video_overlay_hwc.skill.yaml",
+            "required_marker": "SmartPerfetto::CASE::framework-pipelines"
+          },
+          {
+            "id": "definition-pipeline_video_playback",
+            "type": "skill",
+            "target": "pipeline_video_playback",
+            "mode": "definition",
+            "source_file": "backend/skills/pipelines/video_playback.skill.yaml",
             "required_marker": "SmartPerfetto::CASE::framework-pipelines"
           },
           {
@@ -3037,7 +4140,7 @@
         "generator_version": 1,
         "seed": "general-runtime-contracts-v1",
         "output": "Trace/.generated/constructed/general-runtime-contracts/trace.pftrace",
-        "runtime_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d"
+        "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
       },
       "coverage": {
         "skills": [
@@ -3471,6 +4574,7 @@
               "running_ns",
               "runnable_ns",
               "runnable_preempted_ns",
+              "runnable_non_preempted_ns",
               "sleeping_ns",
               "uninterruptible_ns",
               "other_state_ns",
@@ -3633,7 +4737,7 @@
         "generator_version": 1,
         "seed": "gpu-workload-v1",
         "output": "Trace/.generated/constructed/gpu-workload/trace.pftrace",
-        "runtime_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d"
+        "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
       },
       "coverage": {
         "skills": [
@@ -4056,7 +5160,7 @@
         "generator_version": 1,
         "seed": "heap-dump-class-growth-v1",
         "output": "Trace/.generated/constructed/heap-dump-class-growth/trace.pftrace",
-        "runtime_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d"
+        "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
       },
       "coverage": {
         "skills": [
@@ -4398,7 +5502,7 @@
         "generator_version": 1,
         "seed": "input-interaction-latency-v1",
         "output": "Trace/.generated/constructed/input-interaction-latency/trace.pftrace",
-        "runtime_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d"
+        "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
       },
       "coverage": {
         "skills": [
@@ -4457,10 +5561,12 @@
             "source_file": "backend/skills/atomic/battery_doze_state_timeline.skill.yaml",
             "parameters": {},
             "required_steps": [
+              "doze_state_summary",
               "deep_idle_intervals",
               "light_idle_intervals"
             ],
             "required_sql_steps": [
+              "doze_state_summary",
               "deep_idle_intervals",
               "light_idle_intervals"
             ],
@@ -4470,7 +5576,8 @@
             "semantic_step": "deep_idle_intervals",
             "required_columns": [
               "ts",
-              "dur_sec"
+              "dur_sec",
+              "deep_idle_state"
             ],
             "required_marker": "SmartPerfetto::CASE::input-interaction-latency"
           },
@@ -5045,7 +6152,7 @@
         "generator_version": 1,
         "seed": "job-scheduler-pending-reasons-v1",
         "output": "Trace/.generated/constructed/job-scheduler-pending-reasons/trace.pftrace",
-        "runtime_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d"
+        "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
       },
       "coverage": {
         "skills": [
@@ -5508,7 +6615,7 @@
         "generator_version": 1,
         "seed": "linux-system-state-v1",
         "output": "Trace/.generated/constructed/linux-system-state/trace.pftrace",
-        "runtime_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d"
+        "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
       },
       "coverage": {
         "skills": [
@@ -5555,10 +6662,12 @@
             "source_file": "backend/skills/atomic/linux_perf_counter_hotspots.skill.yaml",
             "parameters": {},
             "required_steps": [
-              "perf_counter_hotspots"
+              "perf_counter_hotspots",
+              "perf_counter_ratios"
             ],
             "required_sql_steps": [
-              "perf_counter_hotspots"
+              "perf_counter_hotspots",
+              "perf_counter_ratios"
             ],
             "forced_sql_steps": [],
             "isolated_sql_probes": [],
@@ -5700,7 +6809,7 @@
         "generator_version": 1,
         "seed": "lock-held-ownership-v1",
         "output": "Trace/.generated/constructed/lock-held-ownership/trace.pftrace",
-        "runtime_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d"
+        "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
       },
       "coverage": {
         "skills": [
@@ -6064,7 +7173,7 @@
         "generator_version": 1,
         "seed": "main-thread-frame-work-v1",
         "output": "Trace/.generated/constructed/main-thread-frame-work/trace.pftrace",
-        "runtime_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d"
+        "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
       },
       "coverage": {
         "skills": [
@@ -6627,7 +7736,7 @@
       "trace": {
         "file": "trace.overlay.pftrace",
         "format": "perfetto-protobuf",
-        "sha256": "223f5c0221de76bfeb98ef4b9b87d4be6f6729d21335b9c70ddf9e9f3c35dc52",
+        "sha256": "07552196135d174c0e332ddaa23b0beddea6f36ec1ea9e037b1e135cad8fbd78",
         "materialization": "base-plus-overlay"
       },
       "android": {
@@ -6663,7 +7772,7 @@
         "generator_version": 1,
         "seed": "media-network-camera-v1",
         "output": "Trace/.generated/constructed/media-network-camera/trace.pftrace",
-        "runtime_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d"
+        "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
       },
       "coverage": {
         "skills": [
@@ -6689,6 +7798,12 @@
               "max_rows": 20
             },
             "required_steps": [
+              "camera_frame_population",
+              "camera_callback_cadence",
+              "camera_display_cadence",
+              "camera_surface_cadence",
+              "camera_buffer_delivery",
+              "camera_binder_execution",
               "evidence_coverage",
               "camera_process_candidates",
               "camera_slice_candidates",
@@ -6697,6 +7812,12 @@
               "pixel_camera_stage_summary"
             ],
             "required_sql_steps": [
+              "camera_frame_population",
+              "camera_callback_cadence",
+              "camera_display_cadence",
+              "camera_surface_cadence",
+              "camera_buffer_delivery",
+              "camera_binder_execution",
               "evidence_coverage",
               "camera_process_candidates",
               "camera_slice_candidates",
@@ -6913,6 +8034,509 @@
             "expected_strategy": "network",
             "source_file": "backend/strategies/network.strategy.md",
             "required_marker": "SmartPerfetto::CASE::media-network-camera"
+          },
+          {
+            "id": "semantic-camera_frame_population",
+            "type": "skill",
+            "target": "camera_trace_evidence",
+            "mode": "semantic",
+            "source_file": "backend/skills/composite/camera_trace_evidence.skill.yaml",
+            "parameters": {
+              "max_rows": 20
+            },
+            "required_steps": [
+              "camera_frame_population",
+              "camera_callback_cadence",
+              "camera_display_cadence",
+              "camera_surface_cadence",
+              "camera_buffer_delivery",
+              "camera_binder_execution",
+              "evidence_coverage",
+              "camera_process_candidates",
+              "camera_slice_candidates",
+              "camera_binder_summary",
+              "camera_dmabuf_summary",
+              "pixel_camera_stage_summary"
+            ],
+            "required_sql_steps": [
+              "camera_frame_population",
+              "camera_callback_cadence",
+              "camera_display_cadence",
+              "camera_surface_cadence",
+              "camera_buffer_delivery",
+              "camera_binder_execution",
+              "evidence_coverage",
+              "camera_process_candidates",
+              "camera_slice_candidates",
+              "camera_binder_summary",
+              "camera_dmabuf_summary",
+              "pixel_camera_stage_summary"
+            ],
+            "forced_sql_steps": [],
+            "isolated_sql_probes": [],
+            "expected_condition_skips": [],
+            "semantic_step": "camera_frame_population",
+            "required_columns": [
+              "frame_kind",
+              "upid",
+              "process_name",
+              "layer_name",
+              "frame_count",
+              "dropped_frames",
+              "incomplete_frames",
+              "window_excluded_endpoints",
+              "prediction_error_frames",
+              "scope",
+              "limitation"
+            ],
+            "min_rows": 1,
+            "assertions": [
+              {
+                "column": "layer_name",
+                "operator": "eq",
+                "value": "FixtureDropped"
+              },
+              {
+                "column": "frame_kind",
+                "operator": "eq",
+                "value": "surface_frame"
+              },
+              {
+                "column": "frame_count",
+                "operator": "eq",
+                "value": 1
+              },
+              {
+                "column": "dropped_frames",
+                "operator": "eq",
+                "value": 1
+              }
+            ],
+            "required_marker": "SmartPerfetto::CASE::media-network-camera"
+          },
+          {
+            "id": "semantic-camera_callback_cadence",
+            "type": "skill",
+            "target": "camera_trace_evidence",
+            "mode": "semantic",
+            "source_file": "backend/skills/composite/camera_trace_evidence.skill.yaml",
+            "parameters": {
+              "max_rows": 20
+            },
+            "required_steps": [
+              "camera_frame_population",
+              "camera_callback_cadence",
+              "camera_display_cadence",
+              "camera_surface_cadence",
+              "camera_buffer_delivery",
+              "camera_binder_execution",
+              "evidence_coverage",
+              "camera_process_candidates",
+              "camera_slice_candidates",
+              "camera_binder_summary",
+              "camera_dmabuf_summary",
+              "pixel_camera_stage_summary"
+            ],
+            "required_sql_steps": [
+              "camera_frame_population",
+              "camera_callback_cadence",
+              "camera_display_cadence",
+              "camera_surface_cadence",
+              "camera_buffer_delivery",
+              "camera_binder_execution",
+              "evidence_coverage",
+              "camera_process_candidates",
+              "camera_slice_candidates",
+              "camera_binder_summary",
+              "camera_dmabuf_summary",
+              "pixel_camera_stage_summary"
+            ],
+            "forced_sql_steps": [],
+            "isolated_sql_probes": [],
+            "expected_condition_skips": [],
+            "semantic_step": "camera_callback_cadence",
+            "required_columns": [
+              "source_upid",
+              "source_process",
+              "source_surface",
+              "callback_count",
+              "callback_threads",
+              "observed_intervals",
+              "avg_interval_ns",
+              "p95_interval_ns",
+              "max_interval_ns",
+              "observed_callback_fps",
+              "configured_target_status",
+              "scope",
+              "limitation"
+            ],
+            "min_rows": 1,
+            "assertions": [
+              {
+                "column": "source_process",
+                "operator": "eq",
+                "value": "com.smartperfetto.fixture"
+              },
+              {
+                "column": "callback_count",
+                "operator": "eq",
+                "value": 5
+              },
+              {
+                "column": "callback_threads",
+                "operator": "eq",
+                "value": 2
+              },
+              {
+                "column": "observed_intervals",
+                "operator": "eq",
+                "value": 4
+              },
+              {
+                "column": "max_interval_ns",
+                "operator": "eq",
+                "value": 34000000
+              },
+              {
+                "column": "configured_target_status",
+                "operator": "eq",
+                "value": "not_measured"
+              }
+            ],
+            "required_marker": "SmartPerfetto::CASE::media-network-camera"
+          },
+          {
+            "id": "semantic-camera_display_cadence",
+            "type": "skill",
+            "target": "camera_trace_evidence",
+            "mode": "semantic",
+            "source_file": "backend/skills/composite/camera_trace_evidence.skill.yaml",
+            "parameters": {
+              "max_rows": 20
+            },
+            "required_steps": [
+              "camera_frame_population",
+              "camera_callback_cadence",
+              "camera_display_cadence",
+              "camera_surface_cadence",
+              "camera_buffer_delivery",
+              "camera_binder_execution",
+              "evidence_coverage",
+              "camera_process_candidates",
+              "camera_slice_candidates",
+              "camera_binder_summary",
+              "camera_dmabuf_summary",
+              "pixel_camera_stage_summary"
+            ],
+            "required_sql_steps": [
+              "camera_frame_population",
+              "camera_callback_cadence",
+              "camera_display_cadence",
+              "camera_surface_cadence",
+              "camera_buffer_delivery",
+              "camera_binder_execution",
+              "evidence_coverage",
+              "camera_process_candidates",
+              "camera_slice_candidates",
+              "camera_binder_summary",
+              "camera_dmabuf_summary",
+              "pixel_camera_stage_summary"
+            ],
+            "forced_sql_steps": [],
+            "isolated_sql_probes": [],
+            "expected_condition_skips": [],
+            "semantic_step": "camera_display_cadence",
+            "required_columns": [
+              "upid",
+              "process_name",
+              "presented_display_frames",
+              "observed_intervals",
+              "avg_present_interval_ns",
+              "p50_present_interval_ns",
+              "p95_present_interval_ns",
+              "max_present_interval_ns",
+              "scope",
+              "source",
+              "limitation"
+            ],
+            "min_rows": 1,
+            "assertions": [
+              {
+                "column": "presented_display_frames",
+                "operator": "eq",
+                "value": 4
+              },
+              {
+                "column": "observed_intervals",
+                "operator": "eq",
+                "value": 3
+              },
+              {
+                "column": "max_present_interval_ns",
+                "operator": "eq",
+                "value": 42000000
+              },
+              {
+                "column": "scope",
+                "operator": "eq",
+                "value": "sf_process_context"
+              }
+            ],
+            "required_marker": "SmartPerfetto::CASE::media-network-camera"
+          },
+          {
+            "id": "semantic-camera_surface_cadence",
+            "type": "skill",
+            "target": "camera_trace_evidence",
+            "mode": "semantic",
+            "source_file": "backend/skills/composite/camera_trace_evidence.skill.yaml",
+            "parameters": {
+              "max_rows": 20
+            },
+            "required_steps": [
+              "camera_frame_population",
+              "camera_callback_cadence",
+              "camera_display_cadence",
+              "camera_surface_cadence",
+              "camera_buffer_delivery",
+              "camera_binder_execution",
+              "evidence_coverage",
+              "camera_process_candidates",
+              "camera_slice_candidates",
+              "camera_binder_summary",
+              "camera_dmabuf_summary",
+              "pixel_camera_stage_summary"
+            ],
+            "required_sql_steps": [
+              "camera_frame_population",
+              "camera_callback_cadence",
+              "camera_display_cadence",
+              "camera_surface_cadence",
+              "camera_buffer_delivery",
+              "camera_binder_execution",
+              "evidence_coverage",
+              "camera_process_candidates",
+              "camera_slice_candidates",
+              "camera_binder_summary",
+              "camera_dmabuf_summary",
+              "pixel_camera_stage_summary"
+            ],
+            "forced_sql_steps": [],
+            "isolated_sql_probes": [],
+            "expected_condition_skips": [],
+            "semantic_step": "camera_surface_cadence",
+            "required_columns": [
+              "sf_upid",
+              "bindable_surface",
+              "observed_buffer_keys",
+              "presented_buffers",
+              "unavailable_bindings",
+              "observed_intervals",
+              "p95_present_interval_ns",
+              "max_present_interval_ns",
+              "arrival_binding_status",
+              "scope",
+              "limitation"
+            ],
+            "min_rows": 1,
+            "assertions": [
+              {
+                "column": "observed_buffer_keys",
+                "operator": "eq",
+                "value": 5
+              },
+              {
+                "column": "presented_buffers",
+                "operator": "eq",
+                "value": 4
+              },
+              {
+                "column": "unavailable_bindings",
+                "operator": "eq",
+                "value": 1
+              },
+              {
+                "column": "max_present_interval_ns",
+                "operator": "eq",
+                "value": 42000000
+              },
+              {
+                "column": "arrival_binding_status",
+                "operator": "eq",
+                "value": "not_measured"
+              }
+            ],
+            "required_marker": "SmartPerfetto::CASE::media-network-camera"
+          },
+          {
+            "id": "semantic-camera_buffer_delivery",
+            "type": "skill",
+            "target": "camera_trace_evidence",
+            "mode": "semantic",
+            "source_file": "backend/skills/composite/camera_trace_evidence.skill.yaml",
+            "parameters": {
+              "max_rows": 20
+            },
+            "required_steps": [
+              "camera_frame_population",
+              "camera_callback_cadence",
+              "camera_display_cadence",
+              "camera_surface_cadence",
+              "camera_buffer_delivery",
+              "camera_binder_execution",
+              "evidence_coverage",
+              "camera_process_candidates",
+              "camera_slice_candidates",
+              "camera_binder_summary",
+              "camera_dmabuf_summary",
+              "pixel_camera_stage_summary"
+            ],
+            "required_sql_steps": [
+              "camera_frame_population",
+              "camera_callback_cadence",
+              "camera_display_cadence",
+              "camera_surface_cadence",
+              "camera_buffer_delivery",
+              "camera_binder_execution",
+              "evidence_coverage",
+              "camera_process_candidates",
+              "camera_slice_candidates",
+              "camera_binder_summary",
+              "camera_dmabuf_summary",
+              "pixel_camera_stage_summary"
+            ],
+            "forced_sql_steps": [],
+            "isolated_sql_probes": [],
+            "expected_condition_skips": [],
+            "semantic_step": "camera_buffer_delivery",
+            "required_columns": [
+              "sf_upid",
+              "bindable_surface",
+              "buffer_number",
+              "latch_id",
+              "commit_id",
+              "display_token",
+              "display_id",
+              "latch_ts",
+              "display_present_ts",
+              "binding_status",
+              "arrival_binding_status",
+              "limitation"
+            ],
+            "min_rows": 1,
+            "assertions": [
+              {
+                "column": "buffer_number",
+                "operator": "eq",
+                "value": 3
+              },
+              {
+                "column": "display_token",
+                "operator": "eq",
+                "value": 102
+              },
+              {
+                "column": "binding_status",
+                "operator": "eq",
+                "value": "sf_commit_display_bound"
+              },
+              {
+                "column": "arrival_binding_status",
+                "operator": "eq",
+                "value": "not_measured"
+              }
+            ],
+            "required_marker": "SmartPerfetto::CASE::media-network-camera"
+          },
+          {
+            "id": "semantic-camera_binder_execution",
+            "type": "skill",
+            "target": "camera_trace_evidence",
+            "mode": "semantic",
+            "source_file": "backend/skills/composite/camera_trace_evidence.skill.yaml",
+            "parameters": {
+              "max_rows": 20
+            },
+            "required_steps": [
+              "camera_frame_population",
+              "camera_callback_cadence",
+              "camera_display_cadence",
+              "camera_surface_cadence",
+              "camera_buffer_delivery",
+              "camera_binder_execution",
+              "evidence_coverage",
+              "camera_process_candidates",
+              "camera_slice_candidates",
+              "camera_binder_summary",
+              "camera_dmabuf_summary",
+              "pixel_camera_stage_summary"
+            ],
+            "required_sql_steps": [
+              "camera_frame_population",
+              "camera_callback_cadence",
+              "camera_display_cadence",
+              "camera_surface_cadence",
+              "camera_buffer_delivery",
+              "camera_binder_execution",
+              "evidence_coverage",
+              "camera_process_candidates",
+              "camera_slice_candidates",
+              "camera_binder_summary",
+              "camera_dmabuf_summary",
+              "pixel_camera_stage_summary"
+            ],
+            "forced_sql_steps": [],
+            "isolated_sql_probes": [],
+            "expected_condition_skips": [],
+            "semantic_step": "camera_binder_execution",
+            "required_columns": [
+              "client_upid",
+              "server_upid",
+              "client_process",
+              "server_process",
+              "transactions",
+              "avg_client_wall_ns",
+              "avg_server_wall_ns",
+              "server_state_observed_txns",
+              "avg_server_running_ns",
+              "avg_server_state_observed_ns",
+              "headroom_status",
+              "limitation"
+            ],
+            "min_rows": 1,
+            "assertions": [
+              {
+                "column": "transactions",
+                "operator": "eq",
+                "value": 1
+              },
+              {
+                "column": "avg_server_wall_ns",
+                "operator": "gt",
+                "value": 20000000
+              },
+              {
+                "column": "server_state_observed_txns",
+                "operator": "eq",
+                "value": 1
+              },
+              {
+                "column": "avg_server_running_ns",
+                "operator": "gt",
+                "value": 0
+              },
+              {
+                "column": "avg_server_running_ns",
+                "operator": "lt",
+                "value": 5000000
+              },
+              {
+                "column": "headroom_status",
+                "operator": "eq",
+                "value": "not_measured"
+              }
+            ],
+            "required_marker": "SmartPerfetto::CASE::media-network-camera"
           }
         ]
       },
@@ -6971,7 +8595,7 @@
         "generator_version": 1,
         "seed": "memory-gc-pressure-v1",
         "output": "Trace/.generated/constructed/memory-gc-pressure/trace.pftrace",
-        "runtime_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d"
+        "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
       },
       "coverage": {
         "skills": [
@@ -7008,12 +8632,14 @@
             "parameters": {},
             "required_steps": [
               "bitmap_memory",
+              "bitmap_live_shape",
               "heap_bitmap_availability",
               "heap_bitmap_metadata",
               "heap_bitmap_sender_attribution"
             ],
             "required_sql_steps": [
               "bitmap_memory",
+              "bitmap_live_shape",
               "heap_bitmap_availability",
               "heap_bitmap_metadata",
               "heap_bitmap_sender_attribution"
@@ -7742,6 +9368,367 @@
     },
     {
       "schema_version": 1,
+      "id": "pmu-process-attribution",
+      "kind": "constructed",
+      "title": "Exact process PMU attribution without callstacks",
+      "description": "Native perf timebase and follower cumulative events distinguish two same-named process instances and a peer. Window-leading samples, global cycle-share denominator and a counter reset are source-authored controls.",
+      "scene": "general",
+      "tags": [
+        "android",
+        "constructed",
+        "cpu",
+        "pmu",
+        "exact-process"
+      ],
+      "aliases": [],
+      "trace": {
+        "file": "trace.overlay.pftrace",
+        "format": "perfetto-protobuf",
+        "sha256": "7b1c15bb5e2cae9835939fa43a05fa1a0f1c1ed353781d4075283edfdaf13c0e",
+        "materialization": "base-plus-overlay"
+      },
+      "android": {
+        "release": "16",
+        "api_level": 36,
+        "device": "Google raven base",
+        "build_fingerprint": null,
+        "compatibility": {
+          "min_api": 35,
+          "max_api": 36
+        }
+      },
+      "source": {
+        "origin": "SmartPerfetto deterministic trace generator",
+        "captured_at": null,
+        "imported_at": "2026-11-12T00:00:00.000Z",
+        "license": "AGPL-3.0-or-later",
+        "consent": "generated",
+        "privacy_review": "not-applicable",
+        "sanitization_review": "not-applicable",
+        "publication": "public",
+        "evidence_tier": "R3"
+      },
+      "analysis": {
+        "results": [
+          "analysis/expected.json"
+        ],
+        "logs": []
+      },
+      "construction": {
+        "base_case_id": "android-startup-light",
+        "scenario_file": "scenario.json",
+        "generator_version": 1,
+        "seed": "pmu-process-attribution-v1",
+        "output": "Trace/.generated/constructed/pmu-process-attribution/trace.pftrace",
+        "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
+      },
+      "coverage": {
+        "skills": [
+          "linux_perf_counter_hotspots"
+        ],
+        "strategies": [],
+        "expectations": [
+          {
+            "id": "pmu-oldest-exact",
+            "type": "skill",
+            "target": "linux_perf_counter_hotspots",
+            "mode": "semantic",
+            "source_file": "backend/skills/atomic/linux_perf_counter_hotspots.skill.yaml",
+            "parameters": {
+              "start_ts": "${fixture_start}",
+              "end_ts": "${fixture_end}"
+            },
+            "required_steps": [
+              "perf_counter_hotspots",
+              "perf_counter_ratios"
+            ],
+            "required_sql_steps": [
+              "perf_counter_hotspots",
+              "perf_counter_ratios"
+            ],
+            "forced_sql_steps": [],
+            "isolated_sql_probes": [],
+            "expected_condition_skips": [],
+            "semantic_step": "perf_counter_ratios",
+            "required_columns": [
+              "process_name",
+              "upid",
+              "samples",
+              "cycles_share_pct",
+              "cycles_m",
+              "instructions_m",
+              "ipc",
+              "cache_references_m",
+              "cache_misses_m",
+              "cache_miss_pct",
+              "mpki"
+            ],
+            "assertions": [
+              {
+                "column": "process_name",
+                "operator": "eq",
+                "value": "com.smartperfetto.fixture"
+              },
+              {
+                "column": "ipc",
+                "operator": "eq",
+                "value": 0.5
+              },
+              {
+                "column": "cycles_share_pct",
+                "operator": "eq",
+                "value": 3.23
+              },
+              {
+                "column": "cache_miss_pct",
+                "operator": "eq",
+                "value": 10
+              },
+              {
+                "column": "samples",
+                "operator": "eq",
+                "value": 12
+              }
+            ],
+            "required_marker": "SmartPerfetto::CASE::pmu-process-attribution",
+            "exact_scope": {
+              "process_name": "com.smartperfetto.fixture",
+              "instance": "oldest",
+              "units": [
+                {
+                  "unit": "perf_counter_hotspots",
+                  "mode": "semantic",
+                  "min_rows": 4,
+                  "max_rows": 4,
+                  "required_columns": [
+                    "counter_name",
+                    "process_name",
+                    "thread_name",
+                    "sample_count",
+                    "total_counter_delta",
+                    "avg_counter_delta"
+                  ],
+                  "assertions": [
+                    {
+                      "column": "counter_name",
+                      "operator": "eq",
+                      "value": "cpu-cycles"
+                    },
+                    {
+                      "column": "total_counter_delta",
+                      "operator": "eq",
+                      "value": 300
+                    },
+                    {
+                      "column": "sample_count",
+                      "operator": "eq",
+                      "value": 3
+                    }
+                  ]
+                },
+                {
+                  "unit": "perf_counter_ratios",
+                  "mode": "semantic",
+                  "min_rows": 1,
+                  "max_rows": 1,
+                  "required_columns": [
+                    "process_name",
+                    "upid",
+                    "samples",
+                    "cycles_share_pct",
+                    "cycles_m",
+                    "instructions_m",
+                    "ipc",
+                    "cache_references_m",
+                    "cache_misses_m",
+                    "cache_miss_pct",
+                    "mpki"
+                  ],
+                  "assertions": [
+                    {
+                      "column": "process_name",
+                      "operator": "eq",
+                      "value": "com.smartperfetto.fixture"
+                    },
+                    {
+                      "column": "ipc",
+                      "operator": "eq",
+                      "value": 0.5
+                    },
+                    {
+                      "column": "cycles_share_pct",
+                      "operator": "eq",
+                      "value": 3.23
+                    },
+                    {
+                      "column": "cache_miss_pct",
+                      "operator": "eq",
+                      "value": 10
+                    },
+                    {
+                      "column": "samples",
+                      "operator": "eq",
+                      "value": 12
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "id": "pmu-newest-exact",
+            "type": "skill",
+            "target": "linux_perf_counter_hotspots",
+            "mode": "semantic",
+            "source_file": "backend/skills/atomic/linux_perf_counter_hotspots.skill.yaml",
+            "parameters": {
+              "start_ts": "${fixture_start}",
+              "end_ts": "${fixture_end}"
+            },
+            "required_steps": [
+              "perf_counter_hotspots",
+              "perf_counter_ratios"
+            ],
+            "required_sql_steps": [
+              "perf_counter_hotspots",
+              "perf_counter_ratios"
+            ],
+            "forced_sql_steps": [],
+            "isolated_sql_probes": [],
+            "expected_condition_skips": [],
+            "semantic_step": "perf_counter_ratios",
+            "required_columns": [
+              "process_name",
+              "upid",
+              "samples",
+              "cycles_share_pct",
+              "cycles_m",
+              "instructions_m",
+              "ipc",
+              "cache_references_m",
+              "cache_misses_m",
+              "cache_miss_pct",
+              "mpki"
+            ],
+            "assertions": [
+              {
+                "column": "process_name",
+                "operator": "eq",
+                "value": "com.smartperfetto.fixture"
+              },
+              {
+                "column": "ipc",
+                "operator": "eq",
+                "value": 2
+              },
+              {
+                "column": "cycles_share_pct",
+                "operator": "eq",
+                "value": 43.01
+              },
+              {
+                "column": "cache_miss_pct",
+                "operator": "eq",
+                "value": 50
+              },
+              {
+                "column": "samples",
+                "operator": "eq",
+                "value": 16
+              }
+            ],
+            "required_marker": "SmartPerfetto::CASE::pmu-process-attribution",
+            "exact_scope": {
+              "process_name": "com.smartperfetto.fixture",
+              "instance": "newest",
+              "units": [
+                {
+                  "unit": "perf_counter_hotspots",
+                  "mode": "semantic",
+                  "min_rows": 4,
+                  "max_rows": 4,
+                  "required_columns": [
+                    "counter_name",
+                    "process_name",
+                    "thread_name",
+                    "sample_count",
+                    "total_counter_delta",
+                    "avg_counter_delta"
+                  ],
+                  "assertions": [
+                    {
+                      "column": "counter_name",
+                      "operator": "eq",
+                      "value": "cpu-cycles"
+                    },
+                    {
+                      "column": "total_counter_delta",
+                      "operator": "eq",
+                      "value": 4000
+                    },
+                    {
+                      "column": "sample_count",
+                      "operator": "eq",
+                      "value": 4
+                    }
+                  ]
+                },
+                {
+                  "unit": "perf_counter_ratios",
+                  "mode": "semantic",
+                  "min_rows": 1,
+                  "max_rows": 1,
+                  "required_columns": [
+                    "process_name",
+                    "upid",
+                    "samples",
+                    "cycles_share_pct",
+                    "cycles_m",
+                    "instructions_m",
+                    "ipc",
+                    "cache_references_m",
+                    "cache_misses_m",
+                    "cache_miss_pct",
+                    "mpki"
+                  ],
+                  "assertions": [
+                    {
+                      "column": "process_name",
+                      "operator": "eq",
+                      "value": "com.smartperfetto.fixture"
+                    },
+                    {
+                      "column": "ipc",
+                      "operator": "eq",
+                      "value": 2
+                    },
+                    {
+                      "column": "cycles_share_pct",
+                      "operator": "eq",
+                      "value": 43.01
+                    },
+                    {
+                      "column": "cache_miss_pct",
+                      "operator": "eq",
+                      "value": 50
+                    },
+                    {
+                      "column": "samples",
+                      "operator": "eq",
+                      "value": 16
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "case_dir": "Trace/constructed/pmu-process-attribution",
+      "manifest_path": "Trace/constructed/pmu-process-attribution/case.json"
+    },
+    {
+      "schema_version": 1,
       "id": "power-thermal",
       "kind": "constructed",
       "title": "Power and thermal throttling",
@@ -7792,7 +9779,7 @@
         "generator_version": 1,
         "seed": "power-thermal-v1",
         "output": "Trace/.generated/constructed/power-thermal/trace.pftrace",
-        "runtime_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d"
+        "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
       },
       "coverage": {
         "skills": [
@@ -8498,7 +10485,7 @@
         "generator_version": 1,
         "seed": "process-restart-isolation-v1",
         "output": "Trace/.generated/constructed/process-restart-isolation/trace.pftrace",
-        "runtime_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d"
+        "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
       },
       "coverage": {
         "skills": [
@@ -9310,7 +11297,7 @@
       "trace": {
         "file": "trace.overlay.pftrace",
         "format": "perfetto-protobuf",
-        "sha256": "94abb4110b0902a1dc000a17e186f1428236375ad5f9c90b2e7a43b895e225c9",
+        "sha256": "e56458029f403d71c3531e4dcdf92e33983c07b257e826934ec429c6aa10e8e4",
         "materialization": "base-plus-overlay"
       },
       "android": {
@@ -9346,7 +11333,7 @@
         "generator_version": 1,
         "seed": "process-scope-isolation-v1",
         "output": "Trace/.generated/constructed/process-scope-isolation/trace.pftrace",
-        "runtime_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d"
+        "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
       },
       "coverage": {
         "skills": [
@@ -9530,6 +11517,7 @@
               "performance_summary",
               "buffer_tx_performance_fallback",
               "smoothness_basis",
+              "flutter_swap_touch_gaps",
               "input_data_fallback_view",
               "input_data_check",
               "input_latency_summary",
@@ -9561,6 +11549,7 @@
               "performance_summary",
               "buffer_tx_performance_fallback",
               "smoothness_basis",
+              "flutter_swap_touch_gaps",
               "input_data_fallback_view",
               "input_data_check",
               "input_latency_summary",
@@ -9762,6 +11751,7 @@
               "performance_summary",
               "buffer_tx_performance_fallback",
               "smoothness_basis",
+              "flutter_swap_touch_gaps",
               "input_data_fallback_view",
               "input_data_check",
               "input_latency_summary",
@@ -9793,6 +11783,7 @@
               "performance_summary",
               "buffer_tx_performance_fallback",
               "smoothness_basis",
+              "flutter_swap_touch_gaps",
               "input_data_fallback_view",
               "input_data_check",
               "input_latency_summary",
@@ -9872,6 +11863,61 @@
                   "unit": "smoothness_basis",
                   "mode": "execution",
                   "min_rows": 0
+                },
+                {
+                  "unit": "flutter_swap_touch_gaps",
+                  "mode": "semantic",
+                  "min_rows": 1,
+                  "max_rows": 1,
+                  "required_columns": [
+                    "upid",
+                    "process_name",
+                    "utid",
+                    "swap_count",
+                    "complete_contacts",
+                    "gap_budget_ns",
+                    "gap_class",
+                    "gaps",
+                    "max_gap_ns",
+                    "max_touch_overlap_ns",
+                    "touch_over_budget_gaps",
+                    "between_contact_gaps",
+                    "unresolved_touch_gaps",
+                    "longest_touch_gap_ns",
+                    "longest_unresolved_gap_ns"
+                  ],
+                  "assertions": [
+                    {
+                      "column": "process_name",
+                      "operator": "eq",
+                      "value": "com.smartperfetto.peer"
+                    },
+                    {
+                      "column": "swap_count",
+                      "operator": "eq",
+                      "value": 2
+                    },
+                    {
+                      "column": "gap_class",
+                      "operator": "eq",
+                      "value": "touch_timing_unresolved"
+                    },
+                    {
+                      "column": "max_gap_ns",
+                      "operator": "eq",
+                      "value": 60000000
+                    },
+                    {
+                      "column": "unresolved_touch_gaps",
+                      "operator": "eq",
+                      "value": 1
+                    },
+                    {
+                      "column": "longest_unresolved_gap_ns",
+                      "operator": "eq",
+                      "value": 60000000
+                    }
+                  ]
                 },
                 {
                   "unit": "expert_analysis_window",
@@ -11005,7 +13051,7 @@
         "generator_version": 1,
         "seed": "process-state-residency-v1",
         "output": "Trace/.generated/constructed/process-state-residency/trace.pftrace",
-        "runtime_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d"
+        "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
       },
       "coverage": {
         "skills": [
@@ -11919,7 +13965,7 @@
         "generator_version": 1,
         "seed": "rendering-jank-v1",
         "output": "Trace/.generated/constructed/rendering-jank/trace.pftrace",
-        "runtime_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d"
+        "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
       },
       "coverage": {
         "skills": [
@@ -12027,12 +14073,14 @@
             "required_steps": [
               "apply_transaction_summary",
               "queue_to_transaction_delay",
-              "per_layer_transactions"
+              "per_layer_transactions",
+              "buffer_tx_pending_observations"
             ],
             "required_sql_steps": [
               "apply_transaction_summary",
               "queue_to_transaction_delay",
-              "per_layer_transactions"
+              "per_layer_transactions",
+              "buffer_tx_pending_observations"
             ],
             "forced_sql_steps": [],
             "isolated_sql_probes": [],
@@ -12043,9 +14091,29 @@
               "total_set_transaction_state",
               "total_blast_bq",
               "total_queue_buffer",
-              "avg_apply_to_latch_ms"
+              "avg_apply_to_latch_ms",
+              "pairing_status",
+              "sf_event_scope",
+              "app_event_scope"
             ],
-            "required_marker": "SmartPerfetto::CASE::rendering-jank"
+            "required_marker": "SmartPerfetto::CASE::rendering-jank",
+            "assertions": [
+              {
+                "column": "avg_apply_to_latch_ms",
+                "operator": "eq",
+                "value": null
+              },
+              {
+                "column": "pairing_status",
+                "operator": "eq",
+                "value": "unsupported_missing_identity"
+              },
+              {
+                "column": "sf_event_scope",
+                "operator": "eq",
+                "value": "global_surfaceflinger"
+              }
+            ]
           },
           {
             "id": "execute-choreographer_module",
@@ -12908,21 +14976,21 @@
             "parameters": {},
             "required_steps": [
               "score_pipelines",
+              "layer_signals",
               "determine_pipeline",
               "subvariants",
               "trace_requirements",
               "active_rendering_processes",
-              "layer_signals",
               "extra_rhythm_signals",
               "bufferqueue_path_signals"
             ],
             "required_sql_steps": [
               "score_pipelines",
+              "layer_signals",
               "determine_pipeline",
               "subvariants",
               "trace_requirements",
               "active_rendering_processes",
-              "layer_signals",
               "extra_rhythm_signals",
               "bufferqueue_path_signals"
             ],
@@ -12934,13 +15002,37 @@
               "primary_pipeline_id",
               "primary_rendering_type_id",
               "primary_confidence",
+              "primary_basis",
+              "target_process",
+              "hwui_draw_frames",
+              "host_submissions",
+              "surfaceview_submissions",
+              "texture_submissions",
+              "sf_host_frames",
+              "sf_surfaceview_frames",
+              "sf_surface_latches",
+              "camera_latches",
+              "video_latches",
+              "webview_draw_frames",
               "candidates_list",
               "rendering_type_candidates_list",
               "related_rendering_type_candidates_list",
               "features_list",
               "doc_path"
             ],
-            "required_marker": "SmartPerfetto::CASE::rendering-jank"
+            "required_marker": "SmartPerfetto::CASE::rendering-jank",
+            "assertions": [
+              {
+                "column": "primary_pipeline_id",
+                "operator": "eq",
+                "value": "UNKNOWN"
+              },
+              {
+                "column": "primary_confidence",
+                "operator": "eq",
+                "value": 0
+              }
+            ]
           },
           {
             "id": "execute-rn_bridge_to_frame_jank",
@@ -13122,6 +15214,7 @@
               "performance_summary",
               "buffer_tx_performance_fallback",
               "smoothness_basis",
+              "flutter_swap_touch_gaps",
               "input_data_fallback_view",
               "input_data_check",
               "input_latency_summary",
@@ -13153,6 +15246,7 @@
               "performance_summary",
               "buffer_tx_performance_fallback",
               "smoothness_basis",
+              "flutter_swap_touch_gaps",
               "input_data_fallback_view",
               "input_data_check",
               "input_latency_summary",
@@ -13331,7 +15425,10 @@
                     "target_process_status",
                     "frame_timeline_frames",
                     "buffer_tx_frames",
+                    "received_buffer_updates",
                     "frame_timeline_to_buffer_tx_ratio",
+                    "source_event_ratio",
+                    "source_event_ratio_status",
                     "buffer_tx_track_id",
                     "frame_source_track",
                     "buffer_tx_effective_span_ns",
@@ -13358,6 +15455,21 @@
                     },
                     {
                       "column": "buffer_tx_status",
+                      "operator": "eq",
+                      "value": "unavailable_exact_upid"
+                    },
+                    {
+                      "column": "received_buffer_updates",
+                      "operator": "eq",
+                      "value": null
+                    },
+                    {
+                      "column": "source_event_ratio",
+                      "operator": "eq",
+                      "value": null
+                    },
+                    {
+                      "column": "source_event_ratio_status",
                       "operator": "eq",
                       "value": "unavailable_exact_upid"
                     },
@@ -13925,6 +16037,7 @@
               "performance_summary",
               "buffer_tx_performance_fallback",
               "smoothness_basis",
+              "flutter_swap_touch_gaps",
               "input_data_fallback_view",
               "input_data_check",
               "input_latency_summary",
@@ -13956,6 +16069,7 @@
               "performance_summary",
               "buffer_tx_performance_fallback",
               "smoothness_basis",
+              "flutter_swap_touch_gaps",
               "input_data_fallback_view",
               "input_data_check",
               "input_latency_summary",
@@ -14098,7 +16212,7 @@
         "generator_version": 1,
         "seed": "scene-observation-contracts-v1",
         "output": "Trace/.generated/constructed/scene-observation-contracts/trace.pftrace",
-        "runtime_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d"
+        "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
       },
       "coverage": {
         "skills": [
@@ -15430,7 +17544,7 @@
       "trace": {
         "file": "trace.overlay.pftrace",
         "format": "perfetto-protobuf",
-        "sha256": "d659fd516ff1bc10c215394f12af064da6f51e81ec923f4a53b00fc748d274e0",
+        "sha256": "0ddf69f2958b8a26b12c79791d3f0df983cfe54cfb0eed6d1454feadc36ce1ec",
         "materialization": "base-plus-overlay"
       },
       "android": {
@@ -15466,7 +17580,7 @@
         "generator_version": 1,
         "seed": "scheduler-cpu-contention-v1",
         "output": "Trace/.generated/constructed/scheduler-cpu-contention/trace.pftrace",
-        "runtime_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d"
+        "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
       },
       "coverage": {
         "skills": [
@@ -15498,6 +17612,7 @@
           "linux_sched_latency_distribution",
           "main_thread_sched_latency_in_range",
           "process_slice_cpu_hotspots",
+          "runnable_cpu_occupancy_in_range",
           "sched_latency_in_range",
           "scheduler_module",
           "scheduling_analysis",
@@ -16977,6 +19092,587 @@
               "freq_mhz"
             ],
             "required_marker": "SmartPerfetto::CASE::scheduler-cpu-contention"
+          },
+          {
+            "id": "runnable-occupancy-kernel-irq-on-eventual-cpu",
+            "type": "skill",
+            "target": "runnable_cpu_occupancy_in_range",
+            "mode": "semantic",
+            "source_file": "backend/skills/atomic/runnable_cpu_occupancy_in_range.skill.yaml",
+            "parameters": {
+              "start_ts": "${fixture_start}",
+              "end_ts": "${fixture_end}",
+              "package": "com.smartperfetto.fixture",
+              "upid": "${fixture_upid}"
+            },
+            "required_steps": [
+              "root"
+            ],
+            "required_sql_steps": [
+              "root"
+            ],
+            "forced_sql_steps": [],
+            "isolated_sql_probes": [],
+            "expected_condition_skips": [],
+            "semantic_step": "root",
+            "required_columns": [
+              "window_id",
+              "window_start_ts",
+              "window_end_ts",
+              "window_dur_ns",
+              "upid",
+              "pid",
+              "process_name",
+              "utid",
+              "tid",
+              "thread_name",
+              "role",
+              "runnable_ns",
+              "targets_with_runnable",
+              "targets_omitted",
+              "ucpu",
+              "cpu",
+              "cpu_basis",
+              "cpu_runnable_ns",
+              "cpu_segment_count",
+              "idle_ns",
+              "unattributed_ns",
+              "occupant_kind",
+              "occupant_rank",
+              "occupant_utid",
+              "occupant_tid",
+              "occupant_thread_name",
+              "occupant_upid",
+              "occupant_pid",
+              "occupant_process_name",
+              "occupant_is_kernel",
+              "occupant_count",
+              "occupied_ns",
+              "segment_count",
+              "share_of_runnable",
+              "occupancy_evidence",
+              "kernel_thread_source",
+              "evidence_scope"
+            ],
+            "assertions": [
+              {
+                "column": "thread_name",
+                "operator": "eq",
+                "value": "RenderThread"
+              },
+              {
+                "column": "process_name",
+                "operator": "eq",
+                "value": "com.smartperfetto.fixture"
+              },
+              {
+                "column": "role",
+                "operator": "eq",
+                "value": "target"
+              },
+              {
+                "column": "runnable_ns",
+                "operator": "eq",
+                "value": 16000000
+              },
+              {
+                "column": "cpu_basis",
+                "operator": "eq",
+                "value": "eventual_run_cpu"
+              },
+              {
+                "column": "cpu_runnable_ns",
+                "operator": "eq",
+                "value": 16000000
+              },
+              {
+                "column": "cpu_segment_count",
+                "operator": "eq",
+                "value": 2
+              },
+              {
+                "column": "idle_ns",
+                "operator": "eq",
+                "value": 2000000
+              },
+              {
+                "column": "unattributed_ns",
+                "operator": "eq",
+                "value": 0
+              },
+              {
+                "column": "occupant_kind",
+                "operator": "eq",
+                "value": "task"
+              },
+              {
+                "column": "occupant_rank",
+                "operator": "eq",
+                "value": 1
+              },
+              {
+                "column": "occupant_thread_name",
+                "operator": "eq",
+                "value": "irq/90-fixture-crtc"
+              },
+              {
+                "column": "occupant_is_kernel",
+                "operator": "eq",
+                "value": 1
+              },
+              {
+                "column": "occupied_ns",
+                "operator": "eq",
+                "value": 8000000
+              },
+              {
+                "column": "segment_count",
+                "operator": "eq",
+                "value": 1
+              },
+              {
+                "column": "share_of_runnable",
+                "operator": "eq",
+                "value": 0.5
+              },
+              {
+                "column": "occupancy_evidence",
+                "operator": "eq",
+                "value": "observed"
+              },
+              {
+                "column": "kernel_thread_source",
+                "operator": "eq",
+                "value": "linux_kernel_threads"
+              }
+            ],
+            "required_marker": "SmartPerfetto::CASE::scheduler-cpu-contention",
+            "exact_scope": {
+              "process_name": "com.smartperfetto.fixture",
+              "units": [
+                {
+                  "unit": "root",
+                  "mode": "semantic",
+                  "required_columns": [
+                    "window_id",
+                    "window_start_ts",
+                    "window_end_ts",
+                    "window_dur_ns",
+                    "upid",
+                    "pid",
+                    "process_name",
+                    "utid",
+                    "tid",
+                    "thread_name",
+                    "role",
+                    "runnable_ns",
+                    "targets_with_runnable",
+                    "targets_omitted",
+                    "ucpu",
+                    "cpu",
+                    "cpu_basis",
+                    "cpu_runnable_ns",
+                    "cpu_segment_count",
+                    "idle_ns",
+                    "unattributed_ns",
+                    "occupant_kind",
+                    "occupant_rank",
+                    "occupant_utid",
+                    "occupant_tid",
+                    "occupant_thread_name",
+                    "occupant_upid",
+                    "occupant_pid",
+                    "occupant_process_name",
+                    "occupant_is_kernel",
+                    "occupant_count",
+                    "occupied_ns",
+                    "segment_count",
+                    "share_of_runnable",
+                    "occupancy_evidence",
+                    "kernel_thread_source",
+                    "evidence_scope"
+                  ],
+                  "assertions": [
+                    {
+                      "column": "thread_name",
+                      "operator": "eq",
+                      "value": "RenderThread"
+                    },
+                    {
+                      "column": "process_name",
+                      "operator": "eq",
+                      "value": "com.smartperfetto.fixture"
+                    },
+                    {
+                      "column": "role",
+                      "operator": "eq",
+                      "value": "target"
+                    },
+                    {
+                      "column": "runnable_ns",
+                      "operator": "eq",
+                      "value": 16000000
+                    },
+                    {
+                      "column": "cpu_basis",
+                      "operator": "eq",
+                      "value": "eventual_run_cpu"
+                    },
+                    {
+                      "column": "cpu_runnable_ns",
+                      "operator": "eq",
+                      "value": 16000000
+                    },
+                    {
+                      "column": "cpu_segment_count",
+                      "operator": "eq",
+                      "value": 2
+                    },
+                    {
+                      "column": "idle_ns",
+                      "operator": "eq",
+                      "value": 2000000
+                    },
+                    {
+                      "column": "unattributed_ns",
+                      "operator": "eq",
+                      "value": 0
+                    },
+                    {
+                      "column": "occupant_kind",
+                      "operator": "eq",
+                      "value": "task"
+                    },
+                    {
+                      "column": "occupant_rank",
+                      "operator": "eq",
+                      "value": 1
+                    },
+                    {
+                      "column": "occupant_thread_name",
+                      "operator": "eq",
+                      "value": "irq/90-fixture-crtc"
+                    },
+                    {
+                      "column": "occupant_is_kernel",
+                      "operator": "eq",
+                      "value": 1
+                    },
+                    {
+                      "column": "occupied_ns",
+                      "operator": "eq",
+                      "value": 8000000
+                    },
+                    {
+                      "column": "segment_count",
+                      "operator": "eq",
+                      "value": 1
+                    },
+                    {
+                      "column": "share_of_runnable",
+                      "operator": "eq",
+                      "value": 0.5
+                    },
+                    {
+                      "column": "occupancy_evidence",
+                      "operator": "eq",
+                      "value": "observed"
+                    },
+                    {
+                      "column": "kernel_thread_source",
+                      "operator": "eq",
+                      "value": "linux_kernel_threads"
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "id": "runnable-occupancy-preempting-task-and-idle-remainder",
+            "type": "skill",
+            "target": "runnable_cpu_occupancy_in_range",
+            "mode": "semantic",
+            "source_file": "backend/skills/atomic/runnable_cpu_occupancy_in_range.skill.yaml",
+            "parameters": {
+              "start_ts": "${fixture_start}",
+              "end_ts": "${fixture_end}",
+              "package": "com.smartperfetto.fixture",
+              "upid": "${fixture_upid}"
+            },
+            "required_steps": [
+              "root"
+            ],
+            "required_sql_steps": [
+              "root"
+            ],
+            "forced_sql_steps": [],
+            "isolated_sql_probes": [],
+            "expected_condition_skips": [],
+            "semantic_step": "root",
+            "required_columns": [
+              "window_id",
+              "window_start_ts",
+              "window_end_ts",
+              "window_dur_ns",
+              "upid",
+              "pid",
+              "process_name",
+              "utid",
+              "tid",
+              "thread_name",
+              "role",
+              "runnable_ns",
+              "targets_with_runnable",
+              "targets_omitted",
+              "ucpu",
+              "cpu",
+              "cpu_basis",
+              "cpu_runnable_ns",
+              "cpu_segment_count",
+              "idle_ns",
+              "unattributed_ns",
+              "occupant_kind",
+              "occupant_rank",
+              "occupant_utid",
+              "occupant_tid",
+              "occupant_thread_name",
+              "occupant_upid",
+              "occupant_pid",
+              "occupant_process_name",
+              "occupant_is_kernel",
+              "occupant_count",
+              "occupied_ns",
+              "segment_count",
+              "share_of_runnable",
+              "occupancy_evidence",
+              "kernel_thread_source",
+              "evidence_scope"
+            ],
+            "assertions": [
+              {
+                "column": "thread_name",
+                "operator": "eq",
+                "value": "RenderThread"
+              },
+              {
+                "column": "occupant_kind",
+                "operator": "eq",
+                "value": "task"
+              },
+              {
+                "column": "occupant_rank",
+                "operator": "eq",
+                "value": 2
+              },
+              {
+                "column": "occupant_process_name",
+                "operator": "eq",
+                "value": "/system/bin/surfaceflinger"
+              },
+              {
+                "column": "occupant_is_kernel",
+                "operator": "eq",
+                "value": 0
+              },
+              {
+                "column": "occupied_ns",
+                "operator": "eq",
+                "value": 6000000
+              },
+              {
+                "column": "share_of_runnable",
+                "operator": "eq",
+                "value": 0.375
+              }
+            ],
+            "required_marker": "SmartPerfetto::CASE::scheduler-cpu-contention"
+          },
+          {
+            "id": "runnable-occupancy-idle-share",
+            "type": "skill",
+            "target": "runnable_cpu_occupancy_in_range",
+            "mode": "semantic",
+            "source_file": "backend/skills/atomic/runnable_cpu_occupancy_in_range.skill.yaml",
+            "parameters": {
+              "start_ts": "${fixture_start}",
+              "end_ts": "${fixture_end}",
+              "package": "com.smartperfetto.fixture",
+              "upid": "${fixture_upid}"
+            },
+            "required_steps": [
+              "root"
+            ],
+            "required_sql_steps": [
+              "root"
+            ],
+            "forced_sql_steps": [],
+            "isolated_sql_probes": [],
+            "expected_condition_skips": [],
+            "semantic_step": "root",
+            "required_columns": [
+              "window_id",
+              "window_start_ts",
+              "window_end_ts",
+              "window_dur_ns",
+              "upid",
+              "pid",
+              "process_name",
+              "utid",
+              "tid",
+              "thread_name",
+              "role",
+              "runnable_ns",
+              "targets_with_runnable",
+              "targets_omitted",
+              "ucpu",
+              "cpu",
+              "cpu_basis",
+              "cpu_runnable_ns",
+              "cpu_segment_count",
+              "idle_ns",
+              "unattributed_ns",
+              "occupant_kind",
+              "occupant_rank",
+              "occupant_utid",
+              "occupant_tid",
+              "occupant_thread_name",
+              "occupant_upid",
+              "occupant_pid",
+              "occupant_process_name",
+              "occupant_is_kernel",
+              "occupant_count",
+              "occupied_ns",
+              "segment_count",
+              "share_of_runnable",
+              "occupancy_evidence",
+              "kernel_thread_source",
+              "evidence_scope"
+            ],
+            "assertions": [
+              {
+                "column": "thread_name",
+                "operator": "eq",
+                "value": "RenderThread"
+              },
+              {
+                "column": "occupant_kind",
+                "operator": "eq",
+                "value": "idle"
+              },
+              {
+                "column": "occupied_ns",
+                "operator": "eq",
+                "value": 2000000
+              },
+              {
+                "column": "segment_count",
+                "operator": "eq",
+                "value": 1
+              },
+              {
+                "column": "share_of_runnable",
+                "operator": "eq",
+                "value": 0.125
+              },
+              {
+                "column": "occupant_is_kernel",
+                "operator": "eq",
+                "value": null
+              }
+            ],
+            "required_marker": "SmartPerfetto::CASE::scheduler-cpu-contention"
+          },
+          {
+            "id": "runnable-occupancy-capped-occupants-other-row",
+            "type": "skill",
+            "target": "runnable_cpu_occupancy_in_range",
+            "mode": "semantic",
+            "source_file": "backend/skills/atomic/runnable_cpu_occupancy_in_range.skill.yaml",
+            "parameters": {
+              "start_ts": "${fixture_start}",
+              "end_ts": "${fixture_end}",
+              "package": "com.smartperfetto.fixture",
+              "upid": "${fixture_upid}",
+              "max_occupants": 1
+            },
+            "required_steps": [
+              "root"
+            ],
+            "required_sql_steps": [
+              "root"
+            ],
+            "forced_sql_steps": [],
+            "isolated_sql_probes": [],
+            "expected_condition_skips": [],
+            "semantic_step": "root",
+            "required_columns": [
+              "window_id",
+              "window_start_ts",
+              "window_end_ts",
+              "window_dur_ns",
+              "upid",
+              "pid",
+              "process_name",
+              "utid",
+              "tid",
+              "thread_name",
+              "role",
+              "runnable_ns",
+              "targets_with_runnable",
+              "targets_omitted",
+              "ucpu",
+              "cpu",
+              "cpu_basis",
+              "cpu_runnable_ns",
+              "cpu_segment_count",
+              "idle_ns",
+              "unattributed_ns",
+              "occupant_kind",
+              "occupant_rank",
+              "occupant_utid",
+              "occupant_tid",
+              "occupant_thread_name",
+              "occupant_upid",
+              "occupant_pid",
+              "occupant_process_name",
+              "occupant_is_kernel",
+              "occupant_count",
+              "occupied_ns",
+              "segment_count",
+              "share_of_runnable",
+              "occupancy_evidence",
+              "kernel_thread_source",
+              "evidence_scope"
+            ],
+            "assertions": [
+              {
+                "column": "thread_name",
+                "operator": "eq",
+                "value": "RenderThread"
+              },
+              {
+                "column": "occupant_kind",
+                "operator": "eq",
+                "value": "other_tasks"
+              },
+              {
+                "column": "occupant_count",
+                "operator": "eq",
+                "value": 1
+              },
+              {
+                "column": "occupied_ns",
+                "operator": "eq",
+                "value": 6000000
+              },
+              {
+                "column": "occupant_utid",
+                "operator": "eq",
+                "value": null
+              }
+            ],
+            "required_marker": "SmartPerfetto::CASE::scheduler-cpu-contention"
           }
         ]
       },
@@ -17035,7 +19731,7 @@
         "generator_version": 1,
         "seed": "scrolling-frequency-limit-jank-v1",
         "output": "Trace/.generated/constructed/scrolling-frequency-limit-jank/trace.pftrace",
-        "runtime_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d"
+        "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
       },
       "coverage": {
         "skills": [
@@ -17075,6 +19771,7 @@
               "performance_summary",
               "buffer_tx_performance_fallback",
               "smoothness_basis",
+              "flutter_swap_touch_gaps",
               "input_data_fallback_view",
               "input_data_check",
               "input_latency_summary",
@@ -17106,6 +19803,7 @@
               "performance_summary",
               "buffer_tx_performance_fallback",
               "smoothness_basis",
+              "flutter_swap_touch_gaps",
               "input_data_fallback_view",
               "input_data_check",
               "input_latency_summary",
@@ -17305,6 +20003,7 @@
               "performance_summary",
               "buffer_tx_performance_fallback",
               "smoothness_basis",
+              "flutter_swap_touch_gaps",
               "input_data_fallback_view",
               "input_data_check",
               "input_latency_summary",
@@ -17336,6 +20035,7 @@
               "performance_summary",
               "buffer_tx_performance_fallback",
               "smoothness_basis",
+              "flutter_swap_touch_gaps",
               "input_data_fallback_view",
               "input_data_check",
               "input_latency_summary",
@@ -17525,6 +20225,7 @@
               "performance_summary",
               "buffer_tx_performance_fallback",
               "smoothness_basis",
+              "flutter_swap_touch_gaps",
               "input_data_fallback_view",
               "input_data_check",
               "input_latency_summary",
@@ -17556,6 +20257,7 @@
               "performance_summary",
               "buffer_tx_performance_fallback",
               "smoothness_basis",
+              "flutter_swap_touch_gaps",
               "input_data_fallback_view",
               "input_data_check",
               "input_latency_summary",
@@ -17750,6 +20452,7 @@
               "performance_summary",
               "buffer_tx_performance_fallback",
               "smoothness_basis",
+              "flutter_swap_touch_gaps",
               "input_data_fallback_view",
               "input_data_check",
               "input_latency_summary",
@@ -17781,6 +20484,7 @@
               "performance_summary",
               "buffer_tx_performance_fallback",
               "smoothness_basis",
+              "flutter_swap_touch_gaps",
               "input_data_fallback_view",
               "input_data_check",
               "input_latency_summary",
@@ -17975,6 +20679,7 @@
               "performance_summary",
               "buffer_tx_performance_fallback",
               "smoothness_basis",
+              "flutter_swap_touch_gaps",
               "input_data_fallback_view",
               "input_data_check",
               "input_latency_summary",
@@ -18006,6 +20711,7 @@
               "performance_summary",
               "buffer_tx_performance_fallback",
               "smoothness_basis",
+              "flutter_swap_touch_gaps",
               "input_data_fallback_view",
               "input_data_check",
               "input_latency_summary",
@@ -18190,6 +20896,7 @@
               "performance_summary",
               "buffer_tx_performance_fallback",
               "smoothness_basis",
+              "flutter_swap_touch_gaps",
               "input_data_fallback_view",
               "input_data_check",
               "input_latency_summary",
@@ -18221,6 +20928,7 @@
               "performance_summary",
               "buffer_tx_performance_fallback",
               "smoothness_basis",
+              "flutter_swap_touch_gaps",
               "input_data_fallback_view",
               "input_data_check",
               "input_latency_summary",
@@ -18405,6 +21113,7 @@
               "performance_summary",
               "buffer_tx_performance_fallback",
               "smoothness_basis",
+              "flutter_swap_touch_gaps",
               "input_data_fallback_view",
               "input_data_check",
               "input_latency_summary",
@@ -18436,6 +21145,7 @@
               "performance_summary",
               "buffer_tx_performance_fallback",
               "smoothness_basis",
+              "flutter_swap_touch_gaps",
               "input_data_fallback_view",
               "input_data_check",
               "input_latency_summary",
@@ -18620,6 +21330,7 @@
               "performance_summary",
               "buffer_tx_performance_fallback",
               "smoothness_basis",
+              "flutter_swap_touch_gaps",
               "input_data_fallback_view",
               "input_data_check",
               "input_latency_summary",
@@ -18651,6 +21362,7 @@
               "performance_summary",
               "buffer_tx_performance_fallback",
               "smoothness_basis",
+              "flutter_swap_touch_gaps",
               "input_data_fallback_view",
               "input_data_check",
               "input_latency_summary",
@@ -18840,6 +21552,7 @@
               "performance_summary",
               "buffer_tx_performance_fallback",
               "smoothness_basis",
+              "flutter_swap_touch_gaps",
               "input_data_fallback_view",
               "input_data_check",
               "input_latency_summary",
@@ -18871,6 +21584,7 @@
               "performance_summary",
               "buffer_tx_performance_fallback",
               "smoothness_basis",
+              "flutter_swap_touch_gaps",
               "input_data_fallback_view",
               "input_data_check",
               "input_latency_summary",
@@ -19711,7 +22425,7 @@
         "generator_version": 1,
         "seed": "source-analysis-semantic-v1",
         "output": "Trace/.generated/constructed/source-analysis-semantic/trace.pftrace",
-        "runtime_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d"
+        "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
       },
       "coverage": {
         "skills": [],
@@ -19773,7 +22487,7 @@
         "generator_version": 1,
         "seed": "startup-lifecycle-v1",
         "output": "Trace/.generated/constructed/startup-lifecycle/trace.pftrace",
-        "runtime_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d"
+        "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
       },
       "coverage": {
         "skills": [
@@ -20229,10 +22943,42 @@
               "ttfd_ms",
               "rating",
               "original_type",
+              "stdlib_platform_marker",
+              "classification_basis",
+              "bind_application_dur_ms",
+              "activity_start_dur_ms",
+              "activity_resume_dur_ms",
+              "bind_app_start_ts",
+              "bind_app_end_ts",
+              "process_start_ts",
+              "process_first_state_ts",
+              "first_state_before_start_ms",
               "type_reclassified",
               "type_confidence"
             ],
-            "required_marker": "SmartPerfetto::CASE::startup-lifecycle"
+            "required_marker": "SmartPerfetto::CASE::startup-lifecycle",
+            "assertions": [
+              {
+                "column": "startup_id",
+                "operator": "eq",
+                "value": 2
+              },
+              {
+                "column": "bind_application_dur_ms",
+                "operator": "eq",
+                "value": null
+              },
+              {
+                "column": "activity_start_dur_ms",
+                "operator": "eq",
+                "value": 832.190208
+              },
+              {
+                "column": "activity_resume_dur_ms",
+                "operator": "eq",
+                "value": 6.795417
+              }
+            ]
           },
           {
             "id": "execute-startup_freq_rampup",
@@ -20688,7 +23434,7 @@
         "generator_version": 1,
         "seed": "system-scheduling-evidence-v1",
         "output": "Trace/.generated/constructed/system-scheduling-evidence/trace.pftrace",
-        "runtime_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d"
+        "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
       },
       "coverage": {
         "skills": [
@@ -20866,6 +23612,7 @@
               "running_ns",
               "runnable_ns",
               "runnable_preempted_ns",
+              "runnable_non_preempted_ns",
               "sleeping_ns",
               "uninterruptible_ns",
               "other_state_ns",
@@ -20926,6 +23673,11 @@
                 "column": "runnable_ns",
                 "operator": "eq",
                 "value": 17000000
+              },
+              {
+                "column": "runnable_non_preempted_ns",
+                "operator": "eq",
+                "value": 13000000
               },
               {
                 "column": "runnable_preempted_ns",
@@ -21070,6 +23822,7 @@
               "running_ns",
               "runnable_ns",
               "runnable_preempted_ns",
+              "runnable_non_preempted_ns",
               "sleeping_ns",
               "uninterruptible_ns",
               "other_state_ns",
@@ -21115,6 +23868,16 @@
                 "column": "runnable_ns",
                 "operator": "eq",
                 "value": 20000000
+              },
+              {
+                "column": "runnable_non_preempted_ns",
+                "operator": "eq",
+                "value": 20000000
+              },
+              {
+                "column": "runnable_preempted_ns",
+                "operator": "eq",
+                "value": 0
               },
               {
                 "column": "state_covered_ns",
@@ -21849,7 +24612,7 @@
         "generator_version": 1,
         "seed": "thermal-frequency-limit-v1",
         "output": "Trace/.generated/constructed/thermal-frequency-limit/trace.pftrace",
-        "runtime_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d"
+        "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
       },
       "coverage": {
         "skills": [
@@ -22637,6 +25400,7 @@
               "performance_summary",
               "buffer_tx_performance_fallback",
               "smoothness_basis",
+              "flutter_swap_touch_gaps",
               "input_data_fallback_view",
               "input_data_check",
               "input_latency_summary",
@@ -22668,6 +25432,7 @@
               "performance_summary",
               "buffer_tx_performance_fallback",
               "smoothness_basis",
+              "flutter_swap_touch_gaps",
               "input_data_fallback_view",
               "input_data_check",
               "input_latency_summary",

@@ -7,23 +7,65 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { z } from 'zod';
 import * as runtimeToolSpec from '../runtimeToolSpec';
+import {projectRuntimeToolEventPayload} from '../../services/security/runtimeToolEventProjection';
+import {withRuntimeToolObserver, type RuntimeToolInvocationEvent} from '../runtimeToolObserver';
 import {
   RUNTIME_TOOL_DESCRIPTION_MAX_CHARS,
   compactRuntimeToolDescription,
-  createClaudeSdkToolFromSharedSpec,
   createJsonSchemaFromZodRawShape,
-  isClaudeSdkToolLike,
+  deduplicateNullableSchemaDescriptions,
+  defineRuntimeTool,
   normalizeRuntimeToolArgs,
-  sharedToolSpecFromClaudeSdkTool,
+  preserveRuntimeLiteralStrings,
+  sharedToolSpecFromRuntimeToolDefinition,
   stringifyRuntimeToolResult,
   withRuntimeToolConcurrency,
   withRuntimeToolTiming,
+  type RuntimeToolDefinition,
   type SharedToolSpec,
 } from '../runtimeToolSpec';
+import {createClaudeSdkToolFromSharedSpec} from '../engines/claude/claudeSdkTools';
+
+describe('nullable schema annotation projection', () => {
+  it('preserves opted-in literal text without changing nullable omission or ordinary selector coercion', () => {
+    const literal = preserveRuntimeLiteralStrings(z.string().optional().describe('Literal body text'));
+    const shape = {literal, selector: z.string().optional()};
+    for (const text of ['None', 'null', 'undefined']) {
+      expect(normalizeRuntimeToolArgs({literal: text, selector: text}, shape)).toEqual({literal: text});
+    }
+    expect(normalizeRuntimeToolArgs({literal: null, selector: null}, shape)).toEqual({});
+    expect(normalizeRuntimeToolArgs({}, shape)).toEqual({});
+    expect(createJsonSchemaFromZodRawShape(shape)).toEqual(createJsonSchemaFromZodRawShape({
+      literal: z.string().optional().describe('Literal body text'), selector: z.string().optional(),
+    }));
+  });
+  it('deduplicates only identical annotations in schema positions without mutating instance data', () => {
+    const nullable = {description: '同一个字段', anyOf: [{type: 'string', description: '同一个字段'}, {type: 'null'}]};
+    const instance = {description: 'instance', anyOf: [{description: 'instance', type: 'string'}, {type: 'null'}]};
+    const schema = {type: 'object', properties: {value: nullable}, $defs: {value: nullable},
+      const: instance, enum: [instance], default: instance, examples: [instance],
+      unknownExtension: instance};
+    const before = JSON.stringify(schema);
+    const result = deduplicateNullableSchemaDescriptions(schema);
+    expect(result.properties.value).toEqual({description: '同一个字段', anyOf: [{type: 'string'}, {type: 'null'}]});
+    expect(result.$defs.value).toEqual(result.properties.value);
+    for (const key of ['const', 'enum', 'default', 'examples', 'unknownExtension'] as const) expect(result[key]).toBe(schema[key]);
+    expect(JSON.stringify(schema)).toBe(before);
+    expect(deduplicateNullableSchemaDescriptions(result)).toEqual(result);
+  });
+
+  it('preserves distinct branch descriptions, validation keywords and nonnullable unions', () => {
+    const schema = {type: 'object', required: ['value'], additionalProperties: false, properties: {
+      value: {description: 'whole field', anyOf: [{type: 'string', description: 'string constraint', pattern: '^x'}, {type: 'null'}]},
+      union: {description: 'same', anyOf: [{type: 'string', description: 'same'}, {type: 'number'}]},
+    }};
+    expect(deduplicateNullableSchemaDescriptions(schema)).toEqual(schema);
+  });
+});
 import {createRuntimeToolConcurrencyCoordinator} from '../runtimeToolConcurrency';
 import {createOpenAIToolsFromMcpDefinitions} from '../engines/openai/openAiToolAdapter';
 import {createPiAgentCoreToolFromSharedSpec} from '../engines/pi/piAgentCoreRuntime';
-import {createRuntimePerformanceRecorder, createRuntimePerformanceRun, startRuntimeModelCall, recordRuntimeFinalReview} from '../runtimePerformance';
+import {createRuntimePerformanceRecorder, createRuntimePerformanceRun, startRuntimeModelCall} from '../runtimePerformance';
 import {ArtifactStore} from '../../agentv3/artifactStore';
 import {captureEvidenceTable} from '../../services/evidence/evidenceCapture';
 import {resolveRuntimePerformanceRecorder} from '../runtimePerformanceContext';
@@ -41,7 +83,7 @@ import {
   readRuntimeToolResultFacts,
 } from '../runtimeToolResult';
 
-function sdkTool(name: string) {
+function toolDefinition(name: string) {
   return {
     name,
     description: `${name} description`,
@@ -66,7 +108,7 @@ function createLifecycle(runId: string): RunManifestLifecycle {
     runId,
     sessionId: `session-${runId}`,
     scope: {tenantId: 'tenant-a', workspaceId: 'workspace-a'},
-    runtime: 'qoder-agent-sdk',
+    runtime: 'pi-agent-core',
     providerId: null,
     outputLanguage: 'en',
     analysisMode: 'auto',
@@ -89,8 +131,76 @@ function createDeferred<T = void>() {
 }
 
 describe('SharedToolSpec', () => {
+  it('projects only the final role before observers without changing private arguments or outcomes', async () => {
+    const params = {documentJson: 'SQL source body private-hash canary'};
+    const extra = {privateHash: 'private-extra-canary', toolCallId: 'actual-call'};
+    const result = createRuntimeToolResult({body: 'private-result-canary', success: false},
+      {facts: {success: true, planPhaseId: 'private-phase-canary'}});
+    const failure = new Error('private-error-canary');
+    const body = jest.fn(async (_args: Record<string, unknown>, _extra: unknown) => result)
+      .mockResolvedValueOnce(result).mockRejectedValueOnce(failure);
+    const events: RuntimeToolInvocationEvent[] = [];
+    const spec = withRuntimeToolObserver({name: 'native-final', role: 'final_candidate_submission',
+      exposure: 'internal', evidenceEffect: 'none', description: 'Final', inputSchema: {}, handler: body},
+    event => { events.push(event); });
+    await expect(spec.handler(params, extra)).resolves.toBe(result);
+    await expect(spec.handler(params, extra)).rejects.toBe(failure);
+    expect(body.mock.calls[0][0]).toBe(params);
+    expect(body.mock.calls[0][1]).toEqual(extra);
+    expect(params.documentJson).toContain('SQL source body');
+    expect(events.map(event => event.phase)).toEqual(['started', 'completed', 'started', 'failed']);
+    expect(events[0]).toMatchObject({toolCallId: 'actual-call', toolName: 'native-final',
+      role: 'final_candidate_submission', params: {kind: 'authored_final_submission', status: 'pending'}, extra: {}});
+    const completed = events[1];
+    expect(completed.phase).toBe('completed');
+    if (completed.phase === 'completed') {
+      expect(readRuntimeToolResultFacts(completed.result)).toEqual({success: true});
+      expect(completed.result.structuredContent).toEqual({kind: 'authored_final_submission', status: 'pending'});
+    }
+    expect(events[3]).toMatchObject({error: {kind: 'authored_final_submission', status: 'rejected',
+      reason: 'submission_rejected'}});
+    expect(JSON.stringify(events)).not.toMatch(/canary|SQL source body|documentJson|planPhaseId/);
+    expect(result.structuredContent).toMatchObject({body: 'private-result-canary'});
+    const ordinary = {params, extra, result, error: failure};
+    expect(projectRuntimeToolEventPayload(undefined, ordinary)).toBe(ordinary);
+    expect(readRuntimeToolResultFacts(ordinary.result)).toEqual({success: true, planPhaseId: 'private-phase-canary'});
+    const pending = projectRuntimeToolEventPayload('final_candidate_submission', {
+      result: createRuntimeToolResult({status: 'pending'}, {facts: {planPhaseId: 'private-phase-canary'}}),
+    });
+    expect(readRuntimeToolResultFacts(pending.result)).toEqual({});
+    expect(JSON.stringify(pending)).not.toMatch(/canary|planPhaseId/);
+    const rejected = projectRuntimeToolEventPayload('final_candidate_submission', {
+      result: createRuntimeToolResult({privateDocument: 'private-result-canary'}, {facts: {success: false}}),
+    });
+    expect(rejected.result.structuredContent).toEqual({kind: 'authored_final_submission', status: 'rejected',
+      reason: 'submission_rejected'});
+    expect(readRuntimeToolResultFacts(rejected.result)).toEqual({success: false});
+  });
+
+  it('records bounded final-tool activity without using the private document as repeat-key input', async () => {
+    const lifecycle = createLifecycle('final-tool-activity');
+    const recorder = lifecycle.builder.runtimePerformanceRecorder;
+    const activity = jest.spyOn(recorder, 'startToolActivity');
+    const args = {documentJson: 'private-repeat-key-canary'};
+    const body = jest.fn(async () => createRuntimeToolResult({kind: 'authored_final_submission', status: 'pending'}));
+    const shared = withRuntimeToolConcurrency({name: 'native-final', role: 'final_candidate_submission',
+      description: 'Final', exposure: 'internal', evidenceEffect: 'none', inputSchema: {}, handler: body},
+    createRuntimeToolConcurrencyCoordinator(), {runManifestAttributionSink: lifecycle.builder});
+    try {
+      await shared.handler(args, {});
+      await shared.handler({documentJson: 'different-private-document'}, {});
+      expect(activity).toHaveBeenCalledWith('native-final', {kind: 'authored_final_submission', status: 'pending'});
+      const receipt = recorder.seal();
+      expect(JSON.stringify(receipt)).not.toMatch(/private-repeat-key-canary|different-private-document/);
+      expect(receipt.activity).toMatchObject({observation: 'partial', attempted: 2, dispatched: 2, returned: 2});
+      expect(receipt.activity).not.toHaveProperty('repeatedExactCalls');
+      expect(body).toHaveBeenCalledTimes(2);
+      expect(args.documentJson).toBe('private-repeat-key-canary');
+    } finally { activity.mockRestore(); lifecycle.dispose(); }
+  });
+
   it('keeps producer facts through SDK adaptation and string transport before shortening', async () => {
-    const spec = sharedToolSpecFromClaudeSdkTool('execute_sql', {
+    const spec = sharedToolSpecFromRuntimeToolDefinition('execute_sql', {
       name: 'execute_sql', description: 'Read trace data', inputSchema: {},
       handler: async () => createRuntimeToolResult({success: false, planPhaseId: 'phase-1', error: 'x'.repeat(14000)}, {
         decorate: text => '[accuracy] {"success":true}\n' + text + '\nReview this evidence.',
@@ -217,9 +327,9 @@ describe('SharedToolSpec', () => {
     expect(sqlParagraph.indexOf('FrameTimeline')).toBeLessThan(sqlParagraph.indexOf('is_main_thread'));
   });
 
-  it('builds a shared tool body from the existing Claude SDK descriptor shape', async () => {
-    const existing = sdkTool('invoke_skill');
-    const shared = sharedToolSpecFromClaudeSdkTool(
+  it('builds a shared tool body from a tool definition', async () => {
+    const existing = toolDefinition('invoke_skill');
+    const shared = sharedToolSpecFromRuntimeToolDefinition(
       'invoke_skill',
       existing,
       'public',
@@ -238,9 +348,27 @@ describe('SharedToolSpec', () => {
     expect(existing.handler).toHaveBeenCalledWith({ q: 'hello' }, {});
   });
 
+  it('defines a tool body whose handler and annotations reach the shared spec unchanged', async () => {
+    const handler = jest.fn(async (args: {q: string}, _extra: unknown) => ({
+      content: [{type: 'text' as const, text: args.q}],
+    }));
+    const inputSchema = {q: z.string()};
+    const definition = defineRuntimeTool('lookup', 'Look up', inputSchema, handler, {annotations: {readOnlyHint: true}});
+    expect(definition).toEqual({name: 'lookup', description: 'Look up', inputSchema, handler,
+      annotations: {readOnlyHint: true}});
+    expect(defineRuntimeTool('bare', 'Bare', inputSchema, handler).annotations).toBeUndefined();
+
+    const shared = sharedToolSpecFromRuntimeToolDefinition('lookup', definition, 'public');
+    expect(shared).toMatchObject({name: 'lookup', description: 'Look up', exposure: 'public',
+      annotations: {readOnlyHint: true}});
+    expect(shared.inputSchema).toBe(inputSchema);
+    await shared.handler({q: 'select 1'}, {});
+    expect(handler).toHaveBeenCalledWith({q: 'select 1'}, {});
+  });
+
   it('builds a Claude SDK-native descriptor from a shared spec', async () => {
-    const existing = sdkTool('execute_sql');
-    const shared = sharedToolSpecFromClaudeSdkTool('execute_sql', existing, 'public');
+    const existing = toolDefinition('execute_sql');
+    const shared = sharedToolSpecFromRuntimeToolDefinition('execute_sql', existing, 'public');
     const claude = createClaudeSdkToolFromSharedSpec(shared);
 
     expect(claude.name).toBe('execute_sql');
@@ -318,12 +446,12 @@ describe('SharedToolSpec', () => {
 
   it('records direct shared handler timing from the active RunManifest context without adapter extras', async () => {
     const lifecycle = createLifecycle('run-direct-shared-tool');
-    const existing = sdkTool('direct_shared_tool');
+    const existing = toolDefinition('direct_shared_tool');
     existing.handler.mockImplementation(async () => {
       await new Promise(resolve => setTimeout(resolve, 1));
       return {content: [{type: 'text' as const, text: 'ok'}]};
     });
-    const shared = sharedToolSpecFromClaudeSdkTool('direct_shared_tool', existing, 'public');
+    const shared = sharedToolSpecFromRuntimeToolDefinition('direct_shared_tool', existing, 'public');
 
     await withRunManifestLifecycle(lifecycle, () => shared.handler({}, {}));
 
@@ -343,8 +471,8 @@ describe('SharedToolSpec', () => {
 
   it('records adapter tool timing with a recorder-generated fallback id when toolCallId is absent', async () => {
     const lifecycle = createLifecycle('run-adapter-fallback-tool');
-    const existing = sdkTool('adapter_shared_tool');
-    const shared = sharedToolSpecFromClaudeSdkTool('adapter_shared_tool', existing, 'public');
+    const existing = toolDefinition('adapter_shared_tool');
+    const shared = sharedToolSpecFromRuntimeToolDefinition('adapter_shared_tool', existing, 'public');
     const claude = createClaudeSdkToolFromSharedSpec(shared);
 
     await withRunManifestLifecycle(lifecycle, () => claude.handler({}, {}));
@@ -466,7 +594,6 @@ describe('SharedToolSpec', () => {
         createRuntimePerformanceRun(foreign.builder).finishClassification();
         startRuntimeModelCall(currentRuntimePerformanceRecorder(), {purpose: 'answer_turn'}).end();
         startRuntimeModelCall(undefined, {purpose: 'review'}).end();
-        recordRuntimeFinalReview(undefined, {necessity: 'not_required', triggers: [], declaredClaimCount: 0});
       };
       const shared = withRuntimeToolConcurrency({name: 'lookup_sql_schema', description: 'Read', exposure: 'public',
         inputSchema: {}, handler: async (_args, extra) => {
@@ -622,14 +749,14 @@ describe('SharedToolSpec', () => {
   it('keeps successful shared tools fail-open when timing recording is sealed or over-cap', async () => {
     const sealedLifecycle = createLifecycle('run-sealed-tool');
     sealedLifecycle.builder.runtimePerformanceRecorder.seal();
-    const sealedShared = sharedToolSpecFromClaudeSdkTool('sealed_tool', sdkTool('sealed_tool'), 'public');
+    const sealedShared = sharedToolSpecFromRuntimeToolDefinition('sealed_tool', toolDefinition('sealed_tool'), 'public');
 
     await expect(withRunManifestLifecycle(sealedLifecycle, () =>
       sealedShared.handler({}, {}))).resolves.toBeDefined();
     sealedLifecycle.dispose();
 
     const overCapLifecycle = createLifecycle('run-over-cap-tool');
-    const longIdShared = sharedToolSpecFromClaudeSdkTool('over_cap_tool', sdkTool('over_cap_tool'), 'public');
+    const longIdShared = sharedToolSpecFromRuntimeToolDefinition('over_cap_tool', toolDefinition('over_cap_tool'), 'public');
 
     await expect(withRunManifestLifecycle(overCapLifecycle, () =>
       longIdShared.handler({}, {toolCallId: 'x'.repeat(300)}))).resolves.toBeDefined();
@@ -641,13 +768,13 @@ describe('SharedToolSpec', () => {
     const lifecycle = createLifecycle('run-cancelled-tool');
     const abort = new AbortController();
     abort.abort(new Error('user cancelled'));
-    const existing = sdkTool('cancelled_tool');
+    const existing = toolDefinition('cancelled_tool');
     existing.handler.mockImplementation(async () => {
       const error = new Error('AbortError: user cancelled');
       error.name = 'AbortError';
       throw error;
     });
-    const shared = sharedToolSpecFromClaudeSdkTool('cancelled_tool', existing, 'public');
+    const shared = sharedToolSpecFromRuntimeToolDefinition('cancelled_tool', existing, 'public');
 
     await expect(withRunManifestLifecycle(lifecycle, () =>
       shared.handler({}, {signal: abort.signal}))).rejects.toThrow('AbortError');
@@ -836,11 +963,11 @@ describe('SharedToolSpec', () => {
       runManifestAttributionSink: lifecycle.builder,
       toolObserver: event => {events.push(event.phase);},
     });
-    registry.registerSdk(sdkTool('execute_sql'), 'execute_sql', 'public');
-    const descriptor = registry.list()[0].tool as ReturnType<typeof createClaudeSdkToolFromSharedSpec>;
+    registry.registerTool(toolDefinition('execute_sql'), 'execute_sql', 'public');
+    // The descriptor the Claude engine hands to its in-process server.
+    const descriptor = createClaudeSdkToolFromSharedSpec(registry.list()[0].shared);
     try {
-      if (!isClaudeSdkToolLike(descriptor)) throw new Error('Expected an SDK tool descriptor');
-      await descriptor.handler({q: 'select 1'}, {});
+      await descriptor.handler({q: 'select 1'} as any, {});
       expect(events).toEqual(['started', 'completed']);
       expect(lifecycle.builder.runtimePerformanceRecorder.seal().tools).toEqual([
         expect.objectContaining({outcome: 'ok', toolCallIdHash: expect.stringMatching(/^sha256:/)}),
@@ -857,18 +984,18 @@ describe('SharedToolSpec', () => {
       name: 'acquire', description: 'Acquire evidence', exposure: 'public', inputSchema: {}, handler: body,
     });
     const events: string[] = [];
-    const factory = jest.spyOn(runtimeToolSpec, 'createClaudeSdkToolFromSharedSpec');
+    const factory = jest.spyOn(runtimeToolSpec, 'withRuntimeToolConcurrency');
     try {
       const registry = new McpToolRegistry({
         requestScope: {sessionId: 's1', hasCodebaseAccess: false, allowNewEvidence},
         runManifestAttributionSink: lifecycle.builder,
         toolObserver: event => {events.push(event.phase);},
       });
-      registry.registerSdk(sdk, 'acquire', 'public', {evidenceEffect: 'acquire'});
-      // Keep the actual generated descriptors, even when discovery hides them.
-      const shared = factory.mock.calls[0][0];
-      const descriptor = factory.mock.results[0].value;
-      if (!isClaudeSdkToolLike(descriptor)) throw new Error('Expected SDK descriptor');
+      // An SDK descriptor registered again keeps its single timing receipt.
+      registry.registerTool(sdk as unknown as RuntimeToolDefinition, 'acquire', 'public', {evidenceEffect: 'acquire'});
+      // Keep the registered runtime spec and its SDK descriptor, even when discovery hides them.
+      const shared = factory.mock.results[0].value as SharedToolSpec;
+      const descriptor = createClaudeSdkToolFromSharedSpec(shared);
       const fromShared = await shared.handler({}, {toolCallId: 'shared'});
       const fromSdk = await descriptor.handler({}, {toolCallId: 'sdk'});
       expect(readRuntimeToolResultFacts(fromShared)).toEqual({success: allowNewEvidence});

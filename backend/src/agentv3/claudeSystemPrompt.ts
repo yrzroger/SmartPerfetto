@@ -2,16 +2,19 @@
 // Copyright (C) 2024-2026 Gracker (Chris)
 // This file is part of SmartPerfetto. See LICENSE for details.
 
-import type {ClaudeAnalysisContext, TraceCompleteness} from './types';
-import {defaultStrategyDetail, getFinalReportContract, loadPromptTemplate, renderTemplate} from './strategyLoader';
+import {AnalysisContextAuthorizationChangedError} from '../services/resolvedAnalysisContext';
+import {bindEvaluationPromptText, currentEvaluationInjectionContract, discardPendingEvaluationPlacements, reconcileEvaluationPromptExposure} from '../services/selfEvolution/evaluationInjectionContext';
+import {discardMemoryConsumptionPlacement} from '../services/memory/memoryGovernance';
+import {memoryExposureAllowed, recordMemoryExposure, sqlMemoryProjection, sqlMemoryReference} from '../services/selfEvolution/memoryExposure';
+
+import {selectionContextForPrompt, type ClaudeAnalysisContext, type TraceCompleteness} from './types';
+import {defaultStrategyDetail, getFinalReportContract, loadPromptTemplate, promptDataEnvelope} from './strategyLoader';
 import {loadSourceUsePrompt} from '../services/codebase/sourceUseDecision';
 import {sourceAuthorizationPayload} from '../services/codebase/selectedCodebaseCapabilities';
 import {knowledgeUsePrompt} from '../services/knowledge/knowledgePrompt';
 import {DEFAULT_OUTPUT_LANGUAGE} from './outputLanguage';
 import {resolveRuntimeTurnPolicy, type RuntimeTurnPolicy} from '../agentRuntime/runtimeTurnPolicy';
 import {resolveAnalysisInvestigationRequirements} from '../agentRuntime/analysisInvestigationRequirements';
-import {CONCLUSION_CONTRACT_SIDECAR_MARKER} from '../agent/core/conclusionContract';
-import {SUPPORTED_DETERMINISTIC_CLAIM_RULES} from '../services/verifier/deterministicClaimVerifier';
 import {buildFocusAppPromptData, packageProvenance} from '../agentRuntime/focusAppTarget';
 
 /**
@@ -177,7 +180,7 @@ function buildTypedTurnSystemPromptParts(
       charCount: content.length, estimatedTokens: estimatePromptTokens(content)});
   };
   const data = (tier: PromptTier, label: string, value: unknown, droppable = false, truncatable = false) => {
-    if (value !== undefined) push(tier, label, JSON.stringify({context: label, data: value}), droppable, truncatable);
+    if (value !== undefined) push(tier, label, promptDataEnvelope(label, value), droppable, truncatable);
   };
   const requiredAsset = (name: string) => {
     const content = stripTemplateComments(loadPromptTemplate(name) ?? '');
@@ -186,12 +189,11 @@ function buildTypedTurnSystemPromptParts(
   };
 
   push(1, 'turn_protocol', requiredAsset('prompt-turn-policy'));
-  // Inject protocol syntax after authoring comments are removed. Applying the
-  // comment stripper to the rendered asset would delete its sidecar example.
-  push(1, 'conclusion_declaration', renderTemplate(requiredAsset('prompt-conclusion-contract-schema'), {
-    sidecarOpeningMarker: CONCLUSION_CONTRACT_SIDECAR_MARKER,
-    supportedProofRules: JSON.stringify(SUPPORTED_DETERMINISTIC_CLAIM_RULES),
-  }));
+  push(1, 'answer_guidance', requiredAsset('prompt-answer-guidance'));
+  if (intent.status === 'resolved' && (intent.taskKind === 'investigation' || intent.taskKind === 'fact') &&
+      strategy?.entrySkill?.id === 'scrolling_analysis') {
+    push(1, 'scrolling_delivery', requiredAsset('prompt-scrolling-delivery'));
+  }
   push(1, 'output_language', requiredAsset(language === 'en' ? 'prompt-language-en' : 'prompt-language-zh'));
   push(1, 'retrieved_context_safety', requiredAsset('retrieved-context-safety'));
   if (policy.allowNewEvidence) push(3, 'sql_discovery_guidance', requiredAsset('knowledge-perfetto-sql'));
@@ -219,9 +221,21 @@ function buildTypedTurnSystemPromptParts(
     });
   }
   if (intent.taskKind === 'investigation' || intent.taskKind === 'comparison') {
-    data(3, 'investigation_requirements', resolveAnalysisInvestigationRequirements({
-      intent, strategyRegistry: registry,
-    }));
+    const investigation = resolveAnalysisInvestigationRequirements({intent, strategyRegistry: registry});
+    // Producer-ledger status before the first request, only when the runtime supplies it.
+    const acquisition = context.investigationAcquisition;
+    const requirements = {...investigation,
+      // Product execution bindings are not model instructions or evidence obligations.
+      requirements: investigation.requirements.map(({entryAcquisition: _entry, ...requirement}) => {
+        const status = acquisition?.get(requirement.id);
+        return status ? {...requirement, acquisition: status} : requirement;
+      }),
+    };
+    if (acquisition) {
+      push(3, 'investigation_requirements', `${requiredAsset('prompt-investigation-acquisition')}\n\n${promptDataEnvelope('investigation_requirements', requirements)}`);
+    } else {
+      data(3, 'investigation_requirements', requirements);
+    }
     push(3, 'investigation_findings', requiredAsset('prompt-investigation-findings'));
     if (intent.status === 'resolved') {
       data(3, 'scene_strategy_details', (strategy?.detailSections ?? []).map(({ref, title}) =>
@@ -268,8 +282,10 @@ function buildTypedTurnSystemPromptParts(
   // Product-run evidence for this turn: never dropped whole, and bounded at its
   // source (buildSceneEvidencePromptData) so it cannot evict other context.
   if (context.sceneEvidence) {
-    push(2, 'scene_evidence', `${requiredAsset('prompt-scene-evidence')}\n\n${JSON.stringify({
-      context: 'scene_evidence', data: context.sceneEvidence})}`);
+    const template = 'kind' in context.sceneEvidence && context.sceneEvidence.kind === 'selected_foundation'
+      ? 'prompt-selected-evidence'
+      : intent.scope === 'bounded_question' ? 'prompt-scene-evidence-bounded' : 'prompt-scene-evidence';
+    push(2, 'scene_evidence', `${requiredAsset(template)}\n\n${promptDataEnvelope('scene_evidence', context.sceneEvidence)}`);
   }
   const focusApp = buildFocusAppPromptData(context.focusTarget);
   const currentPackage = packageProvenance(context.packageName, context.focusTarget);
@@ -287,7 +303,7 @@ function buildTypedTurnSystemPromptParts(
 
   // Selection and both sides of a comparison are atomic, non-droppable data.
   // A large description on one side can never evict the other trace's identity.
-  data(4, 'selection_context', context.selectionContext);
+  data(4, 'selection_context', selectionContextForPrompt(context.selectionContext));
   if (context.comparison) {
     const comparison = context.comparison;
     const pair = comparison.tracePairContext;
@@ -328,7 +344,9 @@ function buildTypedTurnSystemPromptParts(
   };
   if (Object.values(history).some(value => value !== undefined)) data(4, 'conversation_context', history, false, true);
   data(4, 'runtime_evidence', context.runtimeEvidenceContext, false, true);
-  data(4, 'sql_error_pairs', context.sqlErrorFixPairs, true);
+  const sqlMemory = (context.sqlErrorFixPairs ?? []).filter(pair =>
+    memoryExposureAllowed(sqlMemoryReference(pair)));
+  data(4, 'sql_error_pairs', sqlMemory.length ? sqlMemory.map(sqlMemoryProjection) : undefined, true);
   data(4, 'pattern_context', context.patternContext, true);
   data(4, 'negative_pattern_context', context.negativePatternContext, true);
   data(4, 'case_background_context', context.caseBackgroundContext, true);
@@ -412,8 +430,43 @@ function buildTypedTurnSystemPromptParts(
   if (tokenCount() > maxTokens) {
     throw new Error(`[SystemPrompt] Typed turn context exceeds hard budget: ~${tokenCount()} tokens (budget: ${maxTokens})`);
   }
+  if (currentEvaluationInjectionContract() && context.quickMemoryContext &&
+    segments.some(segment => segment.label === 'conversation_context' && segment.truncated)) {
+    // A partial memory must not reach the provider with an absent/full receipt.
+    throw new Error('evaluation_memory_projection_truncated');
+  }
+  const removedMemoryPlacements = new Set<string>();
+  const memoryPlacements: Record<string, string[]> = {
+    pattern_context: ['system_prompt:pattern_memory'],
+    negative_pattern_context: ['system_prompt:negative_pattern_memory'],
+    case_background_context: ['system_prompt:case_background'],
+    conversation_context: context.quickMemoryContext ? ['system_prompt:quick_sql_memory', 'system_prompt:pattern_memory',
+      'system_prompt:negative_pattern_memory', 'system_prompt:case_background'] : [],
+  };
+  const retainedPlacements = new Set(segments.filter(segment => !segment.truncated)
+    .flatMap(segment => memoryPlacements[segment.label] ?? []));
+  const possiblyPresentPlacements = new Set(segments.flatMap(segment => memoryPlacements[segment.label] ?? []));
+  for (const placement of Object.values(memoryPlacements).flat()) {
+    if (!retainedPlacements.has(placement)) removedMemoryPlacements.add(placement);
+    // A truncated history may still contain part of the memory: retain its
+    // security fence even though it cannot prove a complete evaluation exposure.
+    if (!possiblyPresentPlacements.has(placement)) discardMemoryConsumptionPlacement(placement);
+  }
+  discardPendingEvaluationPlacements([...removedMemoryPlacements]);
+  const sqlSegment = segments.find(segment => segment.label === 'sql_error_pairs');
+  if (sqlSegment && !sqlSegment.truncated) {
+    for (const pair of sqlMemory) {
+      if (!recordMemoryExposure(sqlMemoryReference(pair), sqlMemoryProjection(pair), 'system_prompt:sql_error_pairs')) {
+        throw new AnalysisContextAuthorizationChangedError();
+      }
+    }
+    bindEvaluationPromptText('system_prompt:sql_error_pairs', sqlSegment.content);
+  }
   // Preserve cache order as well as segment metadata in both public builders.
   segments.sort((a, b) => a.tier - b.tier);
+  for (const placement of reconcileEvaluationPromptExposure(joinSegments(segments))) {
+    discardMemoryConsumptionPlacement(placement);
+  }
   return {
     stablePrefix: joinSegments(segments, segment => segment.tier <= 3),
     volatileSuffix: joinSegments(segments, segment => segment.tier === 4),
@@ -430,10 +483,5 @@ export function buildSystemPromptParts(
 }
 
 export function buildSystemPrompt(context: TypedTurnPromptContext, maxTokens?: number): string {
-  return buildSystemPromptParts(context, maxTokens).fullPrompt;
-}
-
-/** Budget selection never switches to a reduced conclusion contract. */
-export function buildQuickSystemPrompt(context: TypedTurnPromptContext, maxTokens?: number): string {
   return buildSystemPromptParts(context, maxTokens).fullPrompt;
 }

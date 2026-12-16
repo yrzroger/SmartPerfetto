@@ -22,8 +22,12 @@ Entry points:
 - Open the address your entry point prints (`./start.sh` and Docker default to `http://127.0.0.1:10000`).
 - Load a trace.
 - Open the SmartPerfetto AI Assistant panel.
-- Choose an analysis mode: `Chat` (default), `Fast`, `Full`, or `Auto`.
+- Start in `Chat` to describe a symptom and ask follow-up questions. Choose `Fast` to check a fact in fewer steps, `Full` to investigate a cause, or `Auto` to let the system choose the analysis budget.
 - Ask a question.
+
+Without a trace, open AI Conversation and type a question or edit one of the examples before sending. If restored history came from a trace-backed conversation, the page tells you whether your next question will use that recording.
+
+The separate [Perfetto Chat experiment](configuration.en.md#perfetto-chat-experiment) is off by default and requires a trusted, single-user macOS arm64 source checkout. After attaching a recording, expand the query receipts to check names and native result row counts. Zero rows means the query found no matches. Check recording coverage before ruling out an event.
 
 Output:
 
@@ -31,8 +35,9 @@ Output:
 - The UI streams progress, SQL/Skill evidence, tables, and the final conclusion.
 - Each round places its analysis process and steps above its final conclusion, keeping each round together.
 - Conclusions should trace back to concrete time ranges, threads, slices, SQL rows, or Skill results.
-- Server verification details are collapsed by default; expand them for the full evidence and source references. Verification warnings remain visible. Completed analyses are delivered normally, with verification concerns and coverage gaps labelled separately for users to assess against the evidence.
-- With the Claude or OpenAI runtime, the answer streams in as a draft while it is written. Once finished it is shown in full, marked as being verified, and the verdict follows. A first stop at that point ends only the verification and keeps the answer. The Pi, OpenCode and Qoder runtimes show no draft: the answer appears once it is finished. Sessions with source or knowledge selected also show a draft, but only to you and only after the same redacting projection as the final answer; once any draft text needs redaction, the draft is withdrawn for the rest of the run and the projected answer appears when it is finished.
+- Server delivery details are collapsed by default; expand them for the full evidence and source references. Numbers come from Skill and SQL results rather than a per-sentence check; the server records native completion, dual-trace comparison identity and, with source selected, whether written source locations match source this run read. Warnings remain visible.
+- The answer streams in as a draft while it is written. Once the run finishes, the final answer replaces the draft, with no review step after it; Stop cancels the run. Sessions with source or knowledge selected also show a draft, but only to you and only after the same redacting projection as the final answer; once any draft text needs redaction, the draft is withdrawn for the rest of the run and the projected answer appears when it is finished.
+- While an analysis runs you can send more context to it (on by default; `SMARTPERFETTO_RUN_SUPPLEMENT=false` turns it off). The note enters the running agent's context; if it changes the goal or scope, the UI asks you to restart.
 
 ### Panel Layout And Shortcuts
 
@@ -76,7 +81,7 @@ analysis only once a backend Skill, strategy, or tool uses it.
 
 Both AI summaries use the current Provider and require the `agent:run`
 permission. When AI is disabled, permission or credentials are missing, or the
-Provider is not the Claude runtime, they return a rule-based fallback summary;
+model call fails or times out, they return a rule-based fallback summary;
 the analysis itself still returns. Results are not written to reports,
 snapshots, or the conversation. See
 [Critical Path And Flamegraph](critical-path-and-flamegraph.en.md).
@@ -265,25 +270,27 @@ Output:
 
 - Maps call stacks, native frames, or kernel symbols to relative file paths, line ranges, and symbols.
 - Selecting source only hands the authorized source tools to the model, which decides whether to search for the question; the source receipt records status from the calls the run actually made, and `not_needed` for a turn that may acquire no evidence.
-- Trace/Skill/SQL proves occurrence and `CodeRef` proves mechanism; `corroborated|compatible|ambiguous|unverified` reports the binding strength.
+- Trace/Skill/SQL proves occurrence and `CodeRef` explains mechanism; source locations written in the answer are matched against source this run read (results saved by earlier versions may show a `corroborated|compatible|ambiguous|unverified` binding strength).
 - Web shows a safe source receipt, while HTML reports, CLI, snapshots, and APIs reuse the same provenance projection. Source text appears only as quotations an authorized analysis saved with its own results; no API returns indexed source text.
 - If no codebase is configured for the session, the normal trace-only analysis path is unchanged.
 
 See [Code-Aware Analysis](code-aware-analysis.en.md) for the full workflow.
 
-## 10. Provider Management And Runtime Switching
+## 10. Provider Management
 
 SmartPerfetto supports UI-managed model providers and `.env` configuration.
 
 Entry points:
 
-- `Providers` tab in AI Assistant settings.
+- With no trace loaded, open **Settings → Providers** in the home page sidebar, or use **Providers** in AI Conversation.
+- With a trace open, use **AI Assistant Settings → Providers** in the timeline.
 - `backend/.env` or Docker root `.env`.
-- Provider/runtime switcher near the AI input.
+- Provider switcher near the AI input.
 
 Output:
 
 - Supports Anthropic, Claude/Anthropic-compatible providers, and OpenAI/OpenAI-compatible providers.
+- Analysis always runs on Pi Agent Core; existing providers and env migrate on read, and an unconvertible Qoder/OpenCode record needs an endpoint.
 - The active Provider Manager profile takes priority over `.env`.
 - The protected `/api/runtime-health` endpoint shows the current credential
   source for troubleshooting; public `/health` exposes only readiness and version.
@@ -316,6 +323,8 @@ Output:
 
 See [Self-Evolution Usage And Acceptance](self-evolution.en.md) for the complete
 workflow and tests.
+
+Authorized workspace curators can withdraw an individual learned pattern or reset prior workspace learning. Maintainers can prepare isolated fixtures and compare memory replay policies from a source checkout. See [memory governance](../architecture/memory-governance.en.md) and [memory comparison evaluation](../architecture/memory-evaluation.en.md).
 
 ## 12. Agent-Assisted GitHub Feedback
 

@@ -68,6 +68,8 @@ interface CompletionMetadata extends CliSceneReportMetadata {
   terminationReason?: string;
   terminationMessage?: string;
   hasConclusion?: boolean;
+  /** Canonical persisted body, used to detect missing/changed text delivery. */
+  conclusionMd?: string;
   /** Absent for callers that predate it; the marker then follows success/partial only. */
   deliveryVerdict?: DeliveryVerdict;
 }
@@ -86,11 +88,6 @@ interface ConclusionMetadata {
 export interface Renderer {
   format: OutputFormat;
   onEvent(update: StreamingUpdate): void;
-  /**
-   * The finished answer while its semantic review still runs (text mode only).
-   * printConclusion then adds the verdict without repeating an unchanged body.
-   */
-  printProvisionalConclusion?(conclusion: string): void;
   /** Called once after the SDK result arrives — prints the conclusion block. */
   printConclusion(conclusion: string, meta: ConclusionMetadata): void;
   /** Called on fatal errors that abort the run. */
@@ -114,6 +111,7 @@ export function createRenderer(opts: RendererOptions): Renderer {
   // answer_token events arrive many per second — write without newline to get
   // a typewriter feel. A newline is printed once a non-token event interrupts.
   let answerStreamOpen = false;
+  let printedConclusion: string | undefined;
 
   function closeAnswerStream() {
     if (answerStreamOpen) {
@@ -153,6 +151,12 @@ export function createRenderer(opts: RendererOptions): Renderer {
         return;
       }
       case 'agent_response': {
+        // Use the shared, privacy-projected outcome rather than parsing the
+        // transport preview (which can end halfway through JSON).
+        if (content.isError === true && typeof content.resultNarration === 'string' && content.resultNarration.trim()) {
+          console.log(`${yellow('!')} ${content.resultNarration}`);
+          if (!opts.verbose) return;
+        }
         if (!opts.verbose) return;
         const taskId = String(content.taskId || '');
         const resStr = typeof content.result === 'string'
@@ -196,24 +200,11 @@ export function createRenderer(opts: RendererOptions): Renderer {
     }
   }
 
-  // Body already shown while the review ran; printConclusion does not repeat it.
-  let provisionalBody: string | undefined;
-
-  function printConclusionHeader(title: string, subtitle?: string): void {
+  function printConclusionHeader(title: string): void {
     const bar = '─'.repeat(Math.min(60, (process.stdout.columns || 80) - 4));
     console.log(`\n${cyan(bar)}`);
-    console.log(subtitle ? `${bold(title)} ${dim(subtitle)}` : bold(title));
+    console.log(bold(title));
     console.log(cyan(bar));
-  }
-
-  function printProvisionalConclusion(conclusion: string): void {
-    if (!conclusion.trim()) return;
-    closeAnswerStream();
-    const language = parseOutputLanguage(process.env.SMARTPERFETTO_OUTPUT_LANGUAGE);
-    printConclusionHeader(localize(language, '结论', 'Conclusion'), localize(language,
-      '· 正在核验，核验结果随后给出', '· verification in progress; the verdict follows'));
-    console.log(conclusion);
-    provisionalBody = conclusion;
   }
 
   function printConclusion(
@@ -223,16 +214,18 @@ export function createRenderer(opts: RendererOptions): Renderer {
     closeAnswerStream();
     const language = parseOutputLanguage(process.env.SMARTPERFETTO_OUTPUT_LANGUAGE);
     const bar = '─'.repeat(Math.min(60, (process.stdout.columns || 80) - 4));
-    const bodyShown = provisionalBody !== undefined && provisionalBody.trim() === conclusion.trim();
-    provisionalBody = undefined;
-    if (bodyShown) {
-      printConclusionHeader(localize(language, '结论核验', 'Conclusion verification'));
-    } else {
-      printConclusionHeader('结论');
-      console.log(conclusion.trim() ? conclusion : dim(localize(
-        language, '未生成可交付结论。', 'No deliverable conclusion was generated.',
-      )));
+    printConclusionHeader('结论');
+    const measurements = meta.analysisEvidence?.evidence?.conclusionEvidence;
+    if (measurements && conclusion.trim()) {
+      console.log(measurements.markdown);
+      console.log('');
+      console.log(localize(language, '## 模型分析', '## Model analysis'));
+      console.log('');
     }
+    console.log(conclusion.trim() ? conclusion : dim(localize(
+      language, '未生成可交付结论。', 'No deliverable conclusion was generated.',
+    )));
+    printedConclusion = conclusion;
     if (meta.analysisEvidence) {
       console.log('');
       console.log(renderCliAnalysisEvidence(
@@ -259,6 +252,15 @@ export function createRenderer(opts: RendererOptions): Renderer {
   }
 
   function printCompletion(meta: CompletionMetadata): void {
+    if (meta.conclusionMd !== undefined && printedConclusion !== meta.conclusionMd) {
+      closeAnswerStream();
+      console.warn(localize(parseOutputLanguage(process.env.SMARTPERFETTO_OUTPUT_LANGUAGE),
+        '警告：text 正文与会话产物不一致；以下回退输出完整 conclusion.md。',
+        'Warning: text body differs from session artifacts; falling back to the complete conclusion.md.'));
+      printConclusionHeader('结论');
+      console.log(meta.conclusionMd);
+    }
+    printedConclusion = undefined;
     closeAnswerStream();
     // A truncated run reached this point with a plain green tick, which is the
     // same thing a complete run prints. Say which one happened.
@@ -299,7 +301,7 @@ export function createRenderer(opts: RendererOptions): Renderer {
     console.log(dim(`\n  open ${meta.reportPath}  ·  smp ask ${meta.sessionId} "..."  ·  smp repl --resume ${meta.sessionId}`));
   }
 
-  return { format, onEvent, printProvisionalConclusion, printConclusion, printError, printCompletion };
+  return { format, onEvent, printConclusion, printError, printCompletion };
 }
 
 function createMachineRenderer(format: 'json' | 'ndjson'): Renderer {

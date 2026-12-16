@@ -6,7 +6,7 @@
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
-const {frameFactExpectation} = require('./run-deepseek-agent-e2e.cjs');
+const {frameFactExpectation} = require('./agent-e2e-harness.cjs');
 
 const backendRoot = path.resolve(__dirname, '..');
 const verifierPath = path.join(backendRoot, 'src/scripts/verifyAgentSseScrolling.ts');
@@ -17,7 +17,6 @@ const QUICK_RUNTIME_KINDS = [
   'claude-agent-sdk',
   'openai-agents-sdk',
   'pi-agent-core',
-  'opencode',
 ];
 const DEFAULT_TRACE = '../Trace/real/android-scroll-customer/trace.pftrace';
 const DEFAULT_TIMEOUT_MS = '300000';
@@ -44,9 +43,9 @@ const suites = {
     query: '这个 trace 的应用包名和主要进程是什么？',
     maxChars: 900,
     expectation: {schemaVersion: 1, intent: {taskKind: 'fact', scope: 'bounded_question', deliverable: 'answer'},
-      facts: [{id: 'main_process_identity', kind: 'identity', columns: ['process_name'], verification: 'reference_only',
+      facts: [{id: 'main_process_identity', kind: 'identity',
         oracle: {sql: 'SELECT name AS process_name FROM process WHERE name IS NOT NULL', column: 'process_name'}}],
-      uncoveredFacets: ['primary application selection and categorical identity proposition proof']},
+      uncoveredFacets: ['primary application selection among the trace processes']},
   }),
   'scrolling-triage': quickSuite({
     label: 'quick direct scrolling triage gate',
@@ -114,7 +113,7 @@ function parseArgs(argv) {
     }
     if (arg === '--runtime') {
       const value = argv[i + 1];
-      if (!value) throw new Error('--runtime requires a value: claude-agent-sdk, openai-agents-sdk, pi-agent-core, opencode, or all');
+      if (!value) throw new Error('--runtime requires a value: claude-agent-sdk, openai-agents-sdk, pi-agent-core, or all');
       runtime = parseRuntime(value);
       i += 1;
       continue;
@@ -171,13 +170,12 @@ function parseRuntime(value) {
     value === 'openai' ||
     value === 'openai-agents-sdk' ||
     value === 'pi' ||
-    value === 'pi-agent-core' ||
-    value === 'opencode'
+    value === 'pi-agent-core'
   ) {
     return value;
   }
   throw new Error(
-    `Invalid runtime: ${value}. Expected claude-agent-sdk, openai-agents-sdk, pi-agent-core, opencode, or all.`,
+    `Invalid runtime: ${value}. Expected claude-agent-sdk, openai-agents-sdk, pi-agent-core, or all.`,
   );
 }
 
@@ -190,7 +188,7 @@ function resolveRuntimeKinds(value) {
 }
 
 function printUsage() {
-  console.log('Usage: node scripts/run-quick-agent-e2e.cjs [--suite all|mixed-trace-scrolling|trace-fact|process-identity|scrolling-triage] [--runtime claude-agent-sdk|openai-agents-sdk|pi-agent-core|opencode|all]');
+  console.log('Usage: node scripts/run-quick-agent-e2e.cjs [--suite all|mixed-trace-scrolling|trace-fact|process-identity|scrolling-triage] [--runtime claude-agent-sdk|openai-agents-sdk|pi-agent-core|all]');
   console.log('');
   console.log('Runs SmartPerfetto quick-mode Agent SSE E2E suites through the shared verifier.');
   console.log('');
@@ -218,7 +216,6 @@ function quickSuite(input) {
       input.output,
       '--require-quick-run',
       '--require-data-envelope',
-      '--require-claim-verifier-ok',
       '--require-non-partial',
       '--max-analysis-completed-conclusion-chars',
       String(input.maxChars),
@@ -333,20 +330,6 @@ function buildChildEnv(runtimeKind) {
       ...baseEnv,
       SMARTPERFETTO_PI_AGENT_CORE_MODEL_JSON:
         process.env.SMARTPERFETTO_PI_AGENT_CORE_MODEL_JSON || createPiAgentCoreModelJson({ model, baseUrl: loopbackBaseUrl }),
-    };
-  }
-
-  if (runtimeKind === 'opencode') {
-    return {
-      ...baseEnv,
-      SMARTPERFETTO_OPENCODE_MODEL_JSON:
-        process.env.SMARTPERFETTO_OPENCODE_MODEL_JSON || JSON.stringify({
-          providerID: 'quick-e2e',
-          modelID: model,
-          baseURL: loopbackBaseUrl,
-          apiKeyEnv: 'OPENAI_API_KEY',
-          smallModel: model,
-        }),
     };
   }
 

@@ -12,8 +12,8 @@ import {
   knowledgeScopeFromAnalysisOptions,
   providerScopeFromAnalysisOptions,
 } from '../runtimeCommon';
-import { createAnalysisRunSpec, validateAnalysisRunSelection } from '../analysisRunSpec';
-import {listProductionRuntimeKinds} from '../runtimeKinds';
+import { createAnalysisRunSpec } from '../analysisRunSpec';
+import {PRODUCTION_RUNTIME_KINDS} from '../runtimeKinds';
 
 const claudeSelection: RuntimeSelection = {
   kind: 'claude-agent-sdk',
@@ -28,7 +28,48 @@ const openAiSelection: RuntimeSelection = {
   source: 'snapshot',
 };
 
+describe('retired output selectors', () => {
+  it('warns once at the configuration boundary without echoing stale values', () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      jest.isolateModules(() => {
+        const {warnRetiredOutputEnv, ANALYSIS_OUTPUT_CONFIG} =
+          require('../finalSubmissionConfig') as typeof import('../finalSubmissionConfig');
+        expect(ANALYSIS_OUTPUT_CONFIG).toEqual({finalSubmission: 'assistant_text'});
+        expect(Object.isFrozen(ANALYSIS_OUTPUT_CONFIG)).toBe(true);
+        warnRetiredOutputEnv({});
+        warnRetiredOutputEnv({SMARTPERFETTO_FINAL_SUBMISSION: 'assistant_text', SMARTPERFETTO_CONCLUSION_AUTHORING: ''});
+        expect(warn).not.toHaveBeenCalled();
+        for (const env of [
+          {SMARTPERFETTO_FINAL_SUBMISSION: 'PRIVATE_FINAL_MODE_CANARY'},
+          {SMARTPERFETTO_FINAL_SUBMISSION: 'authored_claim_document_v2_dual'},
+          {SMARTPERFETTO_CONCLUSION_AUTHORING: 'authoring_v2'},
+          {SMARTPERFETTO_CONCLUSION_AUTHORING: 'PRIVATE_SYNTAX_CANARY'},
+        ]) warnRetiredOutputEnv(env);
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(JSON.stringify(warn.mock.calls)).not.toMatch(/CANARY|authored_claim|authoring_v2/);
+      });
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
+
 describe('AnalysisRunSpec shadow mode', () => {
+  it('records plain assistant output without a declaration syntax and ignores client fields', () => {
+    const recordRuntime = jest.fn();
+    const sink = {identity: {runId: 'output-run', sessionId: 'output-session', scope: {tenantId: 't', workspaceId: 'w'}},
+      recordScene: jest.fn(), recordMode: jest.fn(), recordRuntime} as unknown as RunManifestAttributionSink;
+    const spec = createAnalysisRunSpec({query: 'Analyze',
+      sessionId: 'output-session', traceId: 'trace', runtimeSelection: openAiSelection, sceneType: 'general', outputLanguage: 'en',
+      options: {runManifestAttributionSink: sink, finalSubmission: 'authored_claim_document_v2',
+        declarationSyntax: 'authoring_v2'} as AnalysisOptions});
+    expect(spec).not.toHaveProperty('finalSubmission');
+    expect(spec).not.toHaveProperty('declarationSyntax');
+    expect(recordRuntime).toHaveBeenCalledWith(expect.objectContaining({finalSubmission: 'assistant_text'}));
+    expect(recordRuntime.mock.calls[0][0]).not.toHaveProperty('conclusionDeclarationSyntax');
+  });
+
   it('captures shared identity, scope, trace, selection, and tool inputs without owning execution', () => {
     const options: AnalysisOptions = {
       providerId: 'provider-claude',
@@ -131,6 +172,24 @@ describe('AnalysisRunSpec shadow mode', () => {
     expect(create('trace-reference')).toMatchObject({present: true, sideResolution: {status: 'unknown'}});
   });
 
+  it('retains only the optional slice locator hint without granting paired trace authority', () => {
+    const create = (nativeTable?: unknown, referenceTraceId?: string) => createAnalysisRunSpec({
+      query: 'selected event', sessionId: 'session', traceId: 'trace-current',
+      options: {selectionContext: {kind: 'track_event', eventId: 7, ts: 42,
+        ...(nativeTable === undefined ? {} : {nativeTable})} as any, referenceTraceId},
+      runtimeSelection: openAiSelection, sceneType: 'general', outputLanguage: 'en'}).selection;
+    const selected = create('slice');
+    expect(selected).toMatchObject({present: true, context: {nativeTable: 'slice'}});
+    expect(Object.isFrozen(selected.present && selected.context)).toBe(true);
+    expect(create('slice', 'reference')).toMatchObject({sideResolution: {status: 'unknown'}});
+    const legacy = create();
+    expect(legacy).toMatchObject({present: true});
+    expect(legacy.present && legacy.context).not.toHaveProperty('nativeTable');
+    for (const value of ['thread_state', 'Slice', '', null, true, {}]) {
+      expect(() => create(value)).toThrow('analysis_run_selection_invalid');
+    }
+  });
+
   it('rejects invalid bypass inputs and noncanonical attached selections instead of erasing them', () => {
     const create = (selectionContext: unknown) => createAnalysisRunSpec({query: 'selected event', sessionId: 'session', traceId: 'trace',
       options: {selectionContext} as AnalysisOptions, runtimeSelection: openAiSelection, sceneType: 'general', outputLanguage: 'en'});
@@ -149,18 +208,6 @@ describe('AnalysisRunSpec shadow mode', () => {
     const accessor = Object.defineProperty({kind: 'track_event', eventId: 1}, 'ts', {enumerable: true, get: getter});
     expect(() => create(accessor)).toThrow('analysis_run_selection_invalid');
     expect(getter).not.toHaveBeenCalled();
-    expect(() => validateAnalysisRunSelection({present: true, kind: 'track_event',
-      context: {kind: 'track_event', eventId: 1, ts: 2, trackUri: ' track '},
-      sideResolution: {status: 'unknown'}})).toThrow('analysis_run_selection_invalid');
-    expect(() => validateAnalysisRunSelection({present: true, kind: 'track_event',
-      context: {kind: 'track_event', eventId: 1, ts: 2, trackUri: undefined} as any,
-      sideResolution: {status: 'unknown'}})).toThrow('analysis_run_selection_invalid');
-    expect(() => validateAnalysisRunSelection({present: true, kind: 'track_event',
-      context: {kind: 'track_event', eventId: 1, ts: 2},
-      sideResolution: {status: 'unknown', traceId: 'trace'} as any})).toThrow('analysis_run_selection_invalid');
-    expect(validateAnalysisRunSelection({sideResolution: {status: 'unknown'}, context: {ts: 2, eventId: 1,
-      kind: 'track_event'}, kind: 'track_event', present: true})).toMatchObject({present: true,
-      context: {kind: 'track_event', eventId: 1, ts: 2}});
     const signed = create({kind: 'track_event', eventId: 1, ts: -2, dur: 1}).selection;
     expect(signed.present && signed.context).toMatchObject({kind: 'track_event', ts: -2, dur: 1});
   });
@@ -250,12 +297,13 @@ describe('AnalysisRunSpec shadow mode', () => {
       displayName: 'OpenAI Agents SDK',
       production: true,
       publicRuntime: true,
+      runSupplement: false,
       promptCache: { systemPromptDynamicBoundary: false },
       draftAnswerStreaming: true,
     });
   });
 
-  it.each(listProductionRuntimeKinds())(
+  it.each(PRODUCTION_RUNTIME_KINDS)(
     'records the final model and canonical runtime for %s',
     runtimeKind => {
       const recordRuntime = jest.fn();
@@ -294,6 +342,7 @@ describe('AnalysisRunSpec shadow mode', () => {
         providerId: `provider-${runtimeKind}`,
         model: `model-${runtimeKind}`,
         outputLanguage: 'en',
+        finalSubmission: 'assistant_text',
       });
     },
   );

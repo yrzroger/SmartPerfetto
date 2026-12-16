@@ -36,18 +36,27 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   createAssistantMessageEventStream,
-  Type,
   createModels,
+  getCurrentSystemPrompt,
+  getCurrentTools,
   fauxAssistantMessage,
   fauxProvider,
   fauxToolCall,
 } from '@earendil-works/pi-ai';
 import {createPiAgentCoreProviderRuntime} from './src/agentRuntime/engines/pi/piAgentCoreProvider.ts';
+import {withEnvOnlyPiModel} from './src/services/providerManager/piProviderCatalog.ts';
+import {parsePiAgentCoreModelConfig} from './src/agentRuntime/engines/pi/piAgentCoreConfig.ts';
+import {runPiIntentTransport} from './src/agentRuntime/engines/pi/piIntentTransport.ts';
+import {zaiCodingCnProvider} from '@earendil-works/pi-ai/providers/zai-coding-cn';
+import {deepseekProvider} from '@earendil-works/pi-ai/providers/deepseek';
+import {googleProvider} from '@earendil-works/pi-ai/providers/google';
 import {takeFinalizationContext} from './src/agentRuntime/analysisFinalizationContext.ts';
 import {
   PI_AGENT_CORE_MODEL_JSON_ENV,
+  PI_FINAL_REPORT_CORRECTION_SECTION,
   PiAgentCoreRuntime,
   loadPiAgentCoreModule,
+  piSystemSectionMessage,
 } from './src/agentRuntime/engines/pi/piAgentCoreRuntime.ts';
 import {renderConclusionContractSidecar} from './src/agent/core/conclusionContract.ts';
 import {inspectCandidateProtocol} from './src/services/canonicalAnalysisResult.ts';
@@ -72,7 +81,7 @@ const agent = new Agent({
       name: 'echo',
       label: 'Echo',
       description: 'Echo a value',
-      parameters: Type.Object({value: Type.String()}),
+      parameters: {type: 'object', properties: {value: {type: 'string'}}, required: ['value'], additionalProperties: false},
       execute: async (_toolCallId, args) => {
         calls.push(args);
         return {content: [{type: 'text', text: 'echo:' + args.value}], details: {}};
@@ -85,6 +94,12 @@ const agent = new Agent({
 await agent.prompt('call the echo tool');
 assert.deepEqual(calls, [{value: 'provider-explicit'}]);
 assert.equal(agent.state.messages.at(-1)?.stopReason, 'stop');
+
+// The runtime's correction section must round-trip through the installed SDK's prompt replay.
+const sectionBase = [{role: 'system', content: 'base prompt', timestamp: 0}];
+const withSection = [...sectionBase, piSystemSectionMessage(PI_FINAL_REPORT_CORRECTION_SECTION, 'correction rules')];
+assert.equal(getCurrentSystemPrompt(withSection), 'base prompt\n\ncorrection rules');
+assert.equal(getCurrentSystemPrompt([...withSection, piSystemSectionMessage(PI_FINAL_REPORT_CORRECTION_SECTION, null)]), 'base prompt');
 
 const resumedMessages = structuredClone(agent.state.messages);
 faux.setResponses([fauxAssistantMessage('resumed-finished')]);
@@ -133,85 +148,153 @@ const model = {
   maxTokens: 1024,
 };
 
-// Keep official model URLs while intercepting fetch: loopback URLs would
-// bypass the SDK's GLM compatibility branch and hide its default-off request.
-async function reasoningRequest(config, options = {}, purpose = 'answer_turn', policy) {
-  const runtime = await createPiAgentCoreProviderRuntime({
-    apiKey: 'isolated-wire-key', ...config,
-    model: {...model, id: 'wire-model', provider: 'openai', reasoning: true,
-      baseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4', ...config.model},
-  }, {});
+// A catalog reference resolves through the installed SDK catalog and keeps the configured endpoint.
+const catalogRuntime = await createPiAgentCoreProviderRuntime({
+  catalog: {providers: ['deepseek'], id: 'deepseek-flash', baseUrl: 'https://example.invalid/v1'},
+  apiKey: 'catalog-key',
+}, {});
+assert.equal(catalogRuntime.model.id, 'deepseek-flash');
+assert.equal(catalogRuntime.model.provider, 'deepseek');
+assert.equal(catalogRuntime.model.api, 'openai-completions');
+assert.equal(catalogRuntime.model.baseUrl, 'https://example.invalid/v1');
+await assert.rejects(createPiAgentCoreProviderRuntime({catalog: {providers: ['deepseek'], id: 'no-such-model'}}, {}),
+  /Pi catalog has no model no-such-model/);
+
+// Resolve the actual installed model capabilities; never substitute model names or a second catalog.
+const nativeGlm = zaiCodingCnProvider().getModels().find(value => value.id === 'glm-5.3-flash');
+const nativeDeepSeek = deepseekProvider().getModels().find(value => value.id === 'deepseek-flash');
+assert.ok(nativeGlm); assert.ok(nativeDeepSeek);
+function wireReply(modelId) {
+  return new Response('data: ' + JSON.stringify({id: 'wire', model: modelId,
+    choices: [{index: 0, delta: {role: 'assistant', content: 'ok'}, finish_reason: 'stop'}],
+    usage: {prompt_tokens: 1, completion_tokens: 1, total_tokens: 2},
+  }) + '\n\ndata: [DONE]\n\n', {headers: {'Content-Type': 'text/event-stream'}});
+}
+async function reasoningRequest(config = {}, options = {}, purpose = 'answer_turn', policy) {
+  const runtime = await createPiAgentCoreProviderRuntime({apiKey: 'isolated-wire-key', ...config,
+    model: {...nativeGlm, ...config.model}}, {});
   let payload;
-  const stream = runtime.streamFnForPurpose(purpose, policy);
-  const reply = await stream(runtime.model, {messages: [], tools: []}, {
-    ...options, maxRetries: 0,
-    fetch: async (_url, init) => {
-      payload = JSON.parse(init.body);
-      return new Response('data: ' + JSON.stringify({id: 'wire', model: 'wire-model',
-        choices: [{index: 0, delta: {role: 'assistant', content: 'ok'}, finish_reason: 'stop'}],
-        usage: {prompt_tokens: 1, completion_tokens: 1, total_tokens: 2},
-      }) + '\n\ndata: [DONE]\n\n', {headers: {'Content-Type': 'text/event-stream'}});
+  const reply = await runtime.streamFnForPurpose(purpose, policy)(runtime.model, {messages: [], tools: []}, {
+    ...options, maxRetries: 0, fetch: async (_url, init) => {
+      payload = JSON.parse(init.body); return wireReply(runtime.model.id);
     },
   }).result();
-  assert.equal(reply.stopReason, 'stop');
-  assert.ok(payload);
-  return payload;
+  assert.equal(reply.stopReason, 'stop'); assert.ok(payload); return payload;
 }
-
-const defaultGlmRequest = await reasoningRequest({});
+const defaultGlmRequest = await reasoningRequest();
 assert.equal(defaultGlmRequest.thinking, undefined);
 assert.equal(defaultGlmRequest.reasoning_effort, undefined);
 assert.equal((await reasoningRequest({}, {}, 'continuation')).thinking, undefined);
-for (const purpose of ['declaration_repair', 'review']) {
-  assert.deepEqual((await reasoningRequest({}, {}, purpose)).thinking, {type: 'disabled'});
-  const low = await reasoningRequest({model: {compat: {supportsReasoningEffort: true}}}, {}, purpose);
-  assert.equal(low.reasoning_effort, 'low');
-  assert.equal(low.thinking.type, 'enabled');
+for (const purpose of ['classification', 'review']) {
+  const request = await reasoningRequest({}, {}, purpose);
+  assert.equal(request.model, 'glm-5.3-flash');
+  assert.equal(request.thinking.type, 'enabled'); assert.equal(request.reasoning_effort, 'low');
+  const deepseek = await reasoningRequest({model: nativeDeepSeek}, {}, purpose);
+  assert.equal(deepseek.model, 'deepseek-flash');
+  assert.deepEqual(deepseek.thinking, {type: 'disabled'}); assert.equal(deepseek.reasoning_effort, undefined);
 }
-assert.deepEqual((await reasoningRequest({thinkingLevel: 'off'})).thinking, {type: 'disabled'});
-assert.deepEqual((await reasoningRequest({}, {}, 'classification')).thinking, {type: 'disabled'});
 const authoredReasoning = {thinkingLevel: 'high', model: {
-  compat: {supportsReasoningEffort: true}, thinkingLevelMap: {high: 'max', low: 'low'},
+  thinkingLevelMap: {...nativeGlm.thinkingLevelMap, high: 'max'},
 }};
-for (const purpose of ['answer_turn', 'declaration_repair', 'continuation', 'review']) {
-  const request = await reasoningRequest(authoredReasoning, {}, purpose);
-  assert.equal(request.thinking.type, 'enabled');
-  assert.equal(request.reasoning_effort, 'max');
+for (const purpose of ['answer_turn', 'classification', 'continuation', 'review']) {
+  const receipts = [];
+  const request = await reasoningRequest(authoredReasoning, {}, purpose, {onExecutionPolicy: value => receipts.push(value)});
+  assert.equal(request.thinking.type, 'enabled'); assert.equal(request.reasoning_effort, 'max');
+  assert.deepEqual(receipts[0].authored, {mode: 'enabled', effort: 'high'});
+  assert.deepEqual(receipts[0].sdkEffective, {mode: 'enabled', effort: 'max'});
 }
 const outputDelivery = await reasoningRequest({}, {}, 'continuation', {outputOnly: true});
-assert.deepEqual(outputDelivery.thinking, {type: 'disabled'});
-const explicitDelivery = await reasoningRequest(authoredReasoning, {}, 'continuation', {outputOnly: true});
-assert.equal(explicitDelivery.reasoning_effort, 'max');
+assert.equal(outputDelivery.reasoning_effort, 'low');
+assert.equal((await reasoningRequest(authoredReasoning, {}, 'continuation', {outputOnly: true})).reasoning_effort, 'max');
 assert.equal((await reasoningRequest({}, {}, 'answer_turn', {outputOnly: true})).thinking, undefined);
-const lowDelivery = await reasoningRequest({model: {compat: {supportsReasoningEffort: true}}}, {}, 'continuation', {outputOnly: true});
-assert.equal(lowDelivery.reasoning_effort, 'low');
-const classifierRequest = await reasoningRequest(authoredReasoning, {}, 'classification');
-assert.equal(classifierRequest.thinking.type, 'enabled');
-assert.equal(classifierRequest.reasoning_effort, 'low');
-assert.equal((await reasoningRequest({model: {provider: 'zai',
-  baseUrl: 'https://api.z.ai/api/paas/v4'}})).thinking, undefined);
-assert.deepEqual((await reasoningRequest({model: {baseUrl: 'https://gateway.invalid/v1',
-  compat: {thinkingFormat: 'zai'}}})).thinking, {type: 'disabled'});
-assert.equal((await reasoningRequest({model: {baseUrl: 'https://ordinary.invalid/v1'}})).thinking, undefined);
-assert.deepEqual((await reasoningRequest({model: {baseUrl: 'https://open.bigmodel.cn.evil.invalid/v1'}})).thinking, {type: 'disabled'});
+for (const baseUrl of ['https://gateway.invalid/v1', 'https://open.bigmodel.cn.evil.invalid/v1']) {
+  const request = await reasoningRequest({model: {baseUrl}}, {}, 'classification');
+  // The existing native SDK default remains; the product adds no guessed stage effort.
+  assert.deepEqual(request.thinking, {type: 'disabled'}); assert.equal(request.reasoning_effort, undefined);
+}
+assert.equal((await reasoningRequest({model: {...model, reasoning: true, baseUrl: 'https://ordinary.invalid/v1',
+  compat: undefined, thinkingLevelMap: undefined}}, {}, 'classification')).thinking, undefined);
 let hookCalls = 0;
 const hookedRequest = await reasoningRequest({}, {onPayload: payload => {
-  hookCalls++;
-  assert.equal(payload.thinking, undefined);
-  payload.thinking = {type: 'disabled'};
+  hookCalls++; assert.equal(payload.thinking, undefined); payload.thinking = {type: 'enabled'}; return payload;
 }});
-assert.equal(hookCalls, 1);
-assert.deepEqual(hookedRequest.thinking, {type: 'disabled'});
+assert.equal(hookCalls, 1); assert.deepEqual(hookedRequest.thinking, {type: 'enabled'});
 const replacedRequest = await reasoningRequest({}, {onPayload: payload => ({...payload,
-  thinking: {type: 'enabled'}, reasoning_effort: 'low'})});
-assert.equal(replacedRequest.reasoning_effort, 'low');
-assert.equal(replacedRequest.thinking.type, 'enabled');
-await assert.rejects(reasoningRequest({thinkingLevel: 'off', model: {
-  thinkingLevelMap: {off: null},
-}}), /thinkingLevel is not supported/);
-await assert.rejects(reasoningRequest({model: {
-  compat: {supportsReasoningEffort: true}, thinkingLevelMap: {low: null, off: null},
-}}, {}, 'classification'), /thinkingLevel is not supported/);
+  thinking: {type: 'enabled'}, reasoning_effort: 'high'})});
+assert.equal(replacedRequest.reasoning_effort, 'high');
+await assert.rejects(reasoningRequest({thinkingLevel: 'off'}), /pi_model_execution_invalid_configuration/);
+await assert.rejects(reasoningRequest({thinkingLevel: 'low', model: {
+  thinkingLevelMap: {...nativeGlm.thinkingLevelMap, low: null},
+}}, {}, 'classification'), /pi_model_execution_invalid_configuration/);
+
+// A protocol without product stage mappings still honors the installed SDK's native levels.
+const nativeGoogle = googleProvider().getModels().find(value => value.id === 'gemini-2.5-flash');
+assert.ok(nativeGoogle);
+const originalFetch = globalThis.fetch;
+try {
+  const payloads = [];
+  globalThis.fetch = async (_url, init) => {
+    payloads.push(JSON.parse(init.body));
+    return new Response('data: ' + JSON.stringify({candidates: [{content: {role: 'model', parts: [{text: 'ok'}]},
+      finishReason: 'STOP'}], usageMetadata: {promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2}}) + '\n\n',
+    {headers: {'Content-Type': 'text/event-stream'}});
+  };
+  for (const thinkingLevel of [undefined, 'off']) {
+    const runtime = await createPiAgentCoreProviderRuntime({model: nativeGoogle, apiKey: 'isolated-google-key',
+      ...(thinkingLevel ? {thinkingLevel} : {})}, {});
+    for (const purpose of ['answer_turn', 'classification']) {
+      const receipts = [];
+      const reply = await runtime.streamFnForPurpose(purpose, {onExecutionPolicy: value => receipts.push(value)})(
+        runtime.model, {messages: [{role: 'user', content: 'hello', timestamp: 1}], tools: []}, {maxRetries: 0}).result();
+      assert.equal(reply.stopReason, 'stop');
+      assert.equal(receipts[0].mapped, thinkingLevel === undefined && purpose === 'classification' ? 'unknown' : 'unchanged');
+    }
+  }
+  assert.equal(payloads.length, 4);
+  for (const payload of payloads) {
+    assert.equal(payload.generationConfig.thinkingConfig.thinkingBudget, 0);
+    assert.equal(payload.thinking, undefined); assert.equal(payload.reasoning_effort, undefined);
+  }
+  await assert.rejects(createPiAgentCoreProviderRuntime({model: {...nativeGoogle,
+    thinkingLevelMap: {...nativeGoogle.thinkingLevelMap, low: null}}, apiKey: 'isolated-google-key', thinkingLevel: 'low'}, {}),
+  /pi_model_execution_invalid_configuration/);
+  assert.equal(payloads.length, 4);
+} finally {globalThis.fetch = originalFetch;}
+
+// A cached provider never authorizes another endpoint/API/model/compat definition, even with the same ID.
+const pinned = await createPiAgentCoreProviderRuntime({apiKey: 'isolated-wire-key', model: {...nativeGlm, maxTokens: 128}}, {});
+let wireCalls = 0;
+const observed = [];
+const fakeFetch = async (_url, init) => {wireCalls++; observed.push(JSON.parse(init.body)); return wireReply(pinned.model.id);};
+const nativePurpose = pinned.streamFnForPurpose;
+const wrappedProvider = {...pinned, streamFnForPurpose: (purpose, policy) => {
+  const stream = nativePurpose(purpose, policy);
+  return (sentModel, context, options) => stream(sentModel, context, {...options, fetch: fakeFetch});
+}};
+for (const changed of [
+  {...pinned.model, baseUrl: 'https://other.invalid/v1'}, {...pinned.model, api: 'openai-responses'},
+  {...pinned.model, id: 'another-model'}, {...pinned.model, compat: {...pinned.model.compat, supportsReasoningEffort: false}},
+]) {
+  assert.throws(() => nativePurpose('classification')(changed, {messages: []}, {fetch: fakeFetch}), /pi_model_execution_invalid_configuration/);
+}
+assert.equal(wireCalls, 0);
+const receipts = [];
+for (const maxOutputTokens of [undefined, 1024, 32]) {
+  const result = await runPiIntentTransport({providerRuntime: wrappedProvider, purpose: 'classification',
+    prompt: 'bounded classification', systemPrompt: 'return a bounded answer', deadlineMs: Date.now() + 30000,
+    outputByteLimit: 65536, maxOutputTokens, onExecutionPolicy: value => receipts.push(value)});
+  assert.equal(result.status, 'ok');
+}
+assert.deepEqual(observed.map(value => value.max_tokens), [128, 128, 32]);
+assert.equal(receipts[0].executionFingerprint.value, receipts[1].executionFingerprint.value);
+assert.notEqual(receipts[1].executionFingerprint.value, receipts[2].executionFingerprint.value);
+assert.equal(receipts.length, 3);
+assert.equal(receipts[0].wireObservation, 'not_observed');
+const firstRun = [], secondRun = [];
+await reasoningRequest({}, {}, 'classification', {onExecutionPolicy: value => firstRun.push(value)});
+await reasoningRequest({}, {}, 'review', {onExecutionPolicy: value => secondRun.push(value)});
+assert.equal(firstRun.length, 1); assert.equal(secondRun.length, 1);
+assert.equal(firstRun[0].purpose, 'classification'); assert.equal(secondRun[0].purpose, 'review');
 
 function createTraceProcessorService() {
   return {
@@ -242,7 +325,7 @@ function createRuntimeProvider(options) {
       streamFn: (runtimeModel, context, requestOptions) => {
         requests.push({
           messages: structuredClone(context.messages),
-          tools: (context.tools ?? []).map(tool => tool.name),
+          tools: getCurrentTools(context.messages).map(tool => tool.name),
         });
         return runtimeModels.streamSimple(runtimeModel, context, requestOptions);
       },
@@ -372,9 +455,12 @@ assert.deepEqual(resumedSnapshot.engineState, runtimeSnapshot.engineState);
 // history supplies continuity to both classification and the answer request.
 assert.equal(resumedRuntimeProvider.requests.length, 2);
 for (const request of resumedRuntimeProvider.requests) {
-  assert.equal(request.messages.length, 1);
-  assert.equal(request.messages[0].role, 'user');
-  const currentInput = JSON.stringify(request.messages[0].content);
+  // Pi 1.x carries the prompt as at most one leading system message; no stale turns follow.
+  const conversation = request.messages.filter(message => message.role !== 'system');
+  assert.ok(request.messages.findIndex(message => message.role !== 'system') <= 1);
+  assert.equal(conversation.length, 1);
+  assert.equal(conversation[0].role, 'user');
+  const currentInput = JSON.stringify(conversation[0].content);
   assert.match(currentInput, /historical_context/);
   assert.match(currentInput, /runtime-first/);
   assert.match(currentInput, /completionStatus/);
@@ -408,46 +494,27 @@ const privateRuntimeSnapshot = resumedRuntime.takeSnapshot(
 );
 assert.deepEqual(privateRuntimeSnapshot.engineState?.pi, {});
 
-const missingDeclarationBody = runtimeQuestion('runtime-missing-declaration');
-const repairedDeclarationCandidate = declaredRuntimeAnswer(missingDeclarationBody);
-const declarationRuntimeProvider = createRuntimeProvider();
-declarationRuntimeProvider.runtimeFaux.setResponses([
-  runtimeIntentResponse(),
-  fauxAssistantMessage(missingDeclarationBody),
-  fauxAssistantMessage(repairedDeclarationCandidate),
-]);
-const declarationRuntime = createRuntime(declarationRuntimeProvider.loader);
-const declarationResult = await declarationRuntime.analyze(
+// Declarations are retired: an answer without a machine sidecar is delivered as is, with no repair call.
+const plainAnswerBody = runtimeQuestion('runtime-plain-answer');
+const plainRuntimeProvider = createRuntimeProvider();
+plainRuntimeProvider.runtimeFaux.setResponses([runtimeIntentResponse(), fauxAssistantMessage(plainAnswerBody)]);
+const plainRuntime = createRuntime(plainRuntimeProvider.loader);
+const plainResult = await plainRuntime.analyze(
   'Give a concise trace status.',
-  'session-real-declaration-repair',
+  'session-real-plain-answer',
   'trace-pi-real',
-  {analysisMode: 'fast', runId: 'pi-real-declaration-repair'},
+  {analysisMode: 'fast', runId: 'pi-real-plain-answer'},
 );
-assert.equal(declarationRuntimeProvider.runtimeFaux.state.callCount, 3);
-assert.equal(declarationRuntimeProvider.requests.length, 3);
-assert.deepEqual(declarationRuntimeProvider.requests[2].tools, []);
-const declarationPrompt = declarationRuntimeProvider.requests[2].messages.at(-1)?.content?.[0]?.text;
-assert.equal(typeof declarationPrompt, 'string');
-assert.match(declarationPrompt, /missing_declaration/);
-assert.ok(declarationPrompt.includes(JSON.stringify({
-  schemaVersion: 1,
-  kind: 'original_native_candidate',
-  body: missingDeclarationBody,
-})));
-assert.equal(declarationResult.completion?.runId, 'pi-real-declaration-repair');
-assert.equal(declarationResult.completion?.attemptId, '2');
-const repairedProtocol = inspectCandidateProtocol(declarationResult.conclusion);
-assert.equal(repairedProtocol.status, 'valid');
-assert.equal(repairedProtocol.canonicalBody.trim(), missingDeclarationBody);
-const declarationFinalizationContext = takeFinalizationContext(declarationResult);
-assert.ok(declarationFinalizationContext);
+assert.equal(plainRuntimeProvider.runtimeFaux.state.callCount, 2);
+assert.equal(plainRuntimeProvider.requests.length, 2);
+assert.equal(plainResult.completion?.runId, 'pi-real-plain-answer');
 try {
-  assert.equal(
-    declarationFinalizationContext.getNativeDeclaration(declarationResult, new AbortController().signal)?.raw,
-    repairedDeclarationCandidate,
-  );
+  assert.equal(plainResult.success, true);
+  assert.equal(inspectCandidateProtocol(plainResult.conclusion).status, 'absent');
+  assert.equal(plainResult.conclusion.trim(), plainAnswerBody);
+  assert.equal(plainResult.completion?.status, 'completed');
 } finally {
-  declarationFinalizationContext.dispose();
+  takeFinalizationContext(plainResult)?.dispose();
 }
 
 async function withRuntimeDeadline(promise, message) {
@@ -569,6 +636,50 @@ delete process.env.AWS_ACCESS_KEY_ID;
 delete process.env.AWS_SECRET_ACCESS_KEY;
 delete process.env.AWS_REGION;
 delete process.env.AWS_PROFILE;
+
+// Env-only Bedrock enabled without a named credential keeps the retired
+// runtime's AWS default chain: resolved in-process into explicit keys, with no
+// chain-selection key reaching the native client.
+const awsChainDir = await mkdtemp(path.join(os.tmpdir(), 'smartperfetto-pi-aws-chain-'));
+try {
+  await writeFile(path.join(awsChainDir, 'credentials'),
+    '[default]\naws_access_key_id = AKIDDEFAULTCHAIN\naws_secret_access_key = default-chain-secret\n', 'utf8');
+  await writeFile(path.join(awsChainDir, 'config'), '', 'utf8');
+  const chainEnv = {
+    CLAUDE_CODE_USE_BEDROCK: '1', AWS_REGION: 'us-west-2', CLAUDE_MODEL: 'us.anthropic.claude-sonnet-5',
+    AWS_SHARED_CREDENTIALS_FILE: path.join(awsChainDir, 'credentials'),
+    AWS_CONFIG_FILE: path.join(awsChainDir, 'config'), AWS_EC2_METADATA_DISABLED: 'true',
+  };
+  Object.assign(process.env, chainEnv);
+  const envOnly = withEnvOnlyPiModel({...process.env});
+  const chainConfig = parsePiAgentCoreModelConfig(envOnly.SMARTPERFETTO_PI_AGENT_CORE_MODEL_JSON);
+  assert.deepEqual(chainConfig.route.aws, {region: 'us-west-2', defaultChain: true});
+  const chainRuntime = await createPiAgentCoreProviderRuntime(chainConfig, envOnly);
+  const chainAuthEnv = (await chainRuntime.models.getAuth(chainRuntime.model))?.env ?? {};
+  assert.equal(chainAuthEnv.AWS_ACCESS_KEY_ID, 'AKIDDEFAULTCHAIN');
+  assert.equal(chainAuthEnv.AWS_REGION, 'us-west-2');
+  for (const key of ['AWS_SHARED_CREDENTIALS_FILE', 'AWS_CONFIG_FILE', 'AWS_EC2_METADATA_DISABLED', 'AWS_PROFILE']) {
+    assert.equal(chainAuthEnv[key], undefined, key);
+  }
+  // A chain reads the process env itself: a configuration whose scoped env differs from it never loads.
+  await assert.rejects(createPiAgentCoreProviderRuntime(chainConfig, {AWS_REGION: 'us-west-2'}),
+    /cannot resolve AWS credentials: AWS_CONFIG_FILE/);
+  await assert.rejects(createPiAgentCoreProviderRuntime(chainConfig, {...envOnly, AWS_ROLE_ARN: 'arn:aws:iam::1:role/tenant'}),
+    /cannot resolve AWS credentials: AWS_ROLE_ARN/);
+  // A named profile reads its configuration's own shared files, never the process env's.
+  await writeFile(path.join(awsChainDir, 'scoped-credentials'),
+    '[analysis]\naws_access_key_id = AKIDSCOPEDPROFILE\naws_secret_access_key = scoped-secret\n', 'utf8');
+  const profileConfig = {...chainConfig, route: {...chainConfig.route, aws: {region: 'us-west-2', profile: 'analysis'}}};
+  const profileRuntime = await createPiAgentCoreProviderRuntime(profileConfig, {
+    AWS_REGION: 'us-west-2', AWS_SHARED_CREDENTIALS_FILE: path.join(awsChainDir, 'scoped-credentials'),
+    AWS_CONFIG_FILE: path.join(awsChainDir, 'config'), AWS_EC2_METADATA_DISABLED: 'true',
+  });
+  assert.equal((await profileRuntime.models.getAuth(profileRuntime.model))?.env?.AWS_ACCESS_KEY_ID, 'AKIDSCOPEDPROFILE');
+} finally {
+  for (const key of ['CLAUDE_CODE_USE_BEDROCK', 'AWS_REGION', 'CLAUDE_MODEL', 'AWS_SHARED_CREDENTIALS_FILE',
+    'AWS_CONFIG_FILE', 'AWS_EC2_METADATA_DISABLED']) delete process.env[key];
+  await rm(awsChainDir, {recursive: true, force: true});
+}
 
 const oauth = await createPiAgentCoreProviderRuntime({
   model: {

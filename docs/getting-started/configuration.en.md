@@ -2,7 +2,7 @@
 
 [English](configuration.en.md) | [中文](configuration.md)
 
-Claude Agent SDK requires explicit provider credentials through the Provider Manager attached to the running instance or through env in every run mode. Claude Code login and a Base URL alone do not configure the SDK.
+Analysis runs on Pi Agent Core, which requires explicit provider credentials through the Provider Manager attached to the running instance or through env in every run mode. Claude Code login and a Base URL alone do not configure a model.
 
 Windows portable users should complete download, extraction, and startup through the
 [Windows guide](windows.en.md), then use the Provider fields on this page. Do not copy Unix
@@ -10,16 +10,62 @@ source commands into the ordinary Windows portable path.
 
 ## First Answer: Which Runtime Do I Configure?
 
-Claude Agent SDK, OpenAI Agents SDK, Pi Agent Core, OpenCode, and Qoder Agent SDK are alternative runtime paths, not a checklist of required setup steps. Pick one source for your first setup:
+Pi Agent Core is the only analysis runtime. What you configure is the **model endpoint**: Pi
+calls that endpoint's API (Anthropic Messages, OpenAI Responses/Chat Completions, Bedrock, or
+Vertex) with its model ID and credential form. Pick one source for your first setup:
 
 | What you have | Recommended path | What to configure |
 |---|---|---|
 | You do not want to edit env files, or you use Docker/portable packages | UI Provider Manager | Add the provider key on the `Providers` tab, test it, then activate it |
-| Anthropic API key or a Claude/Anthropic-compatible provider | Claude Agent SDK | `ANTHROPIC_*` + `CLAUDE_*` |
-| OpenAI API key, Ollama, or an OpenAI-compatible provider | OpenAI Agents SDK | `SMARTPERFETTO_AGENT_RUNTIME=openai-agents-sdk` + `OPENAI_*` |
-| Pi Agent Core model configuration | Pi Agent Core | Custom Provider Manager profile or `SMARTPERFETTO_AGENT_RUNTIME=pi-agent-core` + `SMARTPERFETTO_PI_AGENT_CORE_MODEL_JSON` |
-| OpenCode model configuration | OpenCode | Custom Provider Manager profile or `SMARTPERFETTO_AGENT_RUNTIME=opencode` + OpenAI-compatible fields or `SMARTPERFETTO_OPENCODE_MODEL_JSON` |
-| Qoder CLI login or PAT | Qoder Agent SDK | Explicitly installed Qoder SDK plus a custom Provider Manager profile or `SMARTPERFETTO_AGENT_RUNTIME=qoder-agent-sdk` |
+| Anthropic API key or a Claude/Anthropic-compatible provider | Anthropic-compatible endpoint | `ANTHROPIC_*` + `CLAUDE_*` |
+| OpenAI API key, Ollama, or an OpenAI-compatible provider | OpenAI-compatible endpoint | `OPENAI_*` (`OPENAI_AGENTS_PROTOCOL` selects `responses` or `chat_completions`) |
+| AWS Bedrock or Google Vertex | Cloud endpoint | A Bedrock/Vertex Provider Manager profile, or `CLAUDE_CODE_USE_BEDROCK` / `CLAUDE_CODE_USE_VERTEX` env |
+| A complete Pi model configuration | Explicit Pi model | `piAgentCoreModelJson` on a custom Provider Manager profile, or `SMARTPERFETTO_PI_AGENT_CORE_MODEL_JSON` |
+
+### Migrating from a retired runtime
+
+Claude Agent SDK and OpenAI Agents SDK are no longer selectable, and the OpenCode and Qoder
+Agent SDK engines are removed. Existing configuration migrates automatically; nothing needs
+editing by hand:
+
+- **Provider profiles**: on read, a retired `agentRuntime` maps to `pi-agent-core` and records
+  the endpoint the old runtime used (`apiSurface`: `claude` or `openai`). Pi keeps calling the
+  same Base URL with the same model ID and the same credential form: `claudeApiKey` and
+  Anthropic's own key send `x-api-key`; a dual-surface provider's shared key and
+  `claudeAuthToken` send `Authorization: Bearer`; OpenAI-compatible keys send Bearer. The
+  migration changes only the runtime field and drops OpenCode/Qoder-only fields; it never
+  stores a synthesized model JSON, and the next normal save writes it back. An explicit
+  `piAgentCoreModelJson` remains the highest-priority override.
+- **`.env`**: old `SMARTPERFETTO_AGENT_RUNTIME` values (`claude-agent-sdk`,
+  `openai-agents-sdk`, `opencode`, `qoder-agent-sdk`) are still accepted, all map to Pi, and log
+  one deprecation warning (also shown by `smp doctor`); remove the variable. `ANTHROPIC_*`,
+  `OPENAI_*`, Bedrock, and Vertex env become a Pi model.
+- **Existing sessions**: on recovery, when the provider configuration, request origin, model,
+  and authorization fingerprint are all unchanged, the session is rebound to Pi with a
+  continuity note; any change keeps the existing "start a new session" outcome.
+- **Model metadata**: the installed pi-ai catalog supplies the model when it serves that ID with
+  the same API on the same host; otherwise the model is synthesized on the old API with a
+  128000-token context, a 32000-token output cap for Anthropic/Bedrock/Vertex or 16384 for
+  OpenAI APIs, and zero cost (display only, never a gate).
+
+The few cases that need attention:
+
+- An OpenCode model JSON without an OpenAI-compatible `baseURL`, or a Qoder profile (Qoder's
+  own service): Pi cannot translate it and reports it explicitly; fill in the Base URL, key,
+  and model in Providers and save.
+- Bedrock and Vertex credentials come from the same sources the Claude runtime used. Bedrock
+  takes a bearer token, then `AWS_PROFILE`, then explicit access keys; an `.env`-only setup that
+  names none uses the host's AWS SDK default chain. A Bedrock Provider Manager profile must name
+  one of those credentials and never falls back to the server's own AWS identity. Vertex uses
+  `GOOGLE_APPLICATION_CREDENTIALS` when set and Google ADC otherwise; without `CLOUD_ML_REGION` it
+  defaults to `us-east5` as Claude Code did, and it honours the `us`/`eu` multi-regions and
+  `ANTHROPIC_VERTEX_BASE_URL`. A per-model `VERTEX_REGION_*` variable is reported explicitly; set
+  `CLOUD_ML_REGION` instead. Credentials are resolved in-process into explicit keys before Pi
+  receives them, and an ambient AWS credential-chain variable that is not part of the selected
+  configuration fails explicitly.
+- A Pi model JSON you write yourself cannot name an AWS profile or credential chain; name the
+  profile on a Bedrock profile instead.
+- Claude-only tuning (effort, budget, sub-agents) no longer applies.
 
 If a third-party provider exposes both Claude-compatible and OpenAI-compatible endpoints, the UI can store both endpoints and one shared key, but only one side is active at runtime. With `.env` only, uncomment either the Claude-compatible block or the OpenAI-compatible block; do not enable both just to be "complete."
 
@@ -36,13 +82,13 @@ files below, or from Provider Manager profiles created in the frontend.
 For beginners, the UI path is the least ambiguous:
 
 1. Start SmartPerfetto; portable packages use the actual `Open:` URL printed by the launcher, while Docker defaults to `http://localhost:10000`.
-2. Open **AI Assistant Settings → Providers → Add Provider**.
+2. Before loading a trace, open **Settings → Providers** in the home page sidebar, or use **AI Assistant** in the top bar and choose **Providers** in AI Conversation. Click **Add Provider**. With a trace open, use **AI Assistant Settings → Providers** in the timeline.
 3. Choose a provider and paste the **API Key**. The name, official connection URLs, and models are prefilled. Save directly, or choose a model suggestion or enter a model ID.
 4. Click **Create Provider**. This only saves the profile.
 5. Back in the provider list, click the plug icon to test the connection, then click the provider row or choose it in the provider switcher to activate it.
 6. Verify with authenticated `/api/runtime-health`. `aiEngine.credentialSource=provider-manager` means the UI provider is active; `env-or-default` means SmartPerfetto is using env/default configuration; inspect `aiEngine.configured` to determine whether credentials are configured. Public `/health` is liveness-only.
 
-If a key is missing, expired, or rejected, first open **AI Assistant Settings → Providers** on the current backend. Update the provider-specific credentials, URL, and model, then save, test, and activate it; Bedrock/Vertex use their respective cloud authentication fields. Configuration files for the run modes below are the fallback. Restart the backend, container, or CLI after file changes, and start a new analysis session after switching configuration.
+If a model key is missing, expired, or rejected by the provider, open **Providers** in the current backend's Web UI. Update the provider credentials, URL, and model, then save, test, and activate the profile. Bedrock and Vertex use their own cloud authentication fields. If the dialog itself cannot connect to a protected SmartPerfetto backend, sign in as required by your deployment or save the backend credential under **AI Assistant Settings → Connection** in the timeline. Restart the backend, container, or CLI after editing an env file. Start a new analysis session after switching configuration.
 
 An active Provider Manager profile overrides `.env`. To make `.env` changes take effect again, choose `System Default` in the provider switcher or deactivate the active provider.
 
@@ -55,13 +101,14 @@ Light and sub-agent models also accept direct input. IDs keep their case; only
 leading and trailing whitespace is trimmed. The provider determines availability.
 
 The common form shows the provider, API key, and primary model. **Advanced settings**
-contains the display name, light and sub-agent models, runtime, connection overrides,
+contains the display name, light and sub-agent models, connection overrides,
 and tuning. It starts collapsed; toggling it does not clear saved values. Custom,
 Bedrock, and Vertex connections still expose the fields needed to configure them.
 
 New profiles use template defaults, favoring current general-purpose, lightweight,
 or automatic-routing options. Primary and light models can be the same; Custom
-profiles use the primary model when no light model is specified. Reopen settings
+profiles use the primary model when no light model is specified. Pi has one
+model, so light-model settings have no effect on it. Reopen settings
 after updating the backend to load new options and new-profile defaults. Editing
 or cloning a profile does not replace its saved values with template defaults or
 change session pins. Save your selection and test the connection. Suggestions
@@ -231,19 +278,21 @@ evidence semantics.
 
 ## LLM Configuration
 
-SmartPerfetto has these runtime paths:
+SmartPerfetto has one runtime, `pi-agent-core`. It reuses the shared prompt, SQL/Skill,
+planning/hypothesis, and finalization/report pipeline, loads `@earendil-works/pi-agent-core`
+on demand, and does not enable `.pi` project discovery, package extensions, shell tools, or file
+tools. The model endpoint comes from a Provider Manager profile, the Anthropic/OpenAI/Bedrock/
+Vertex variables in `.env`, or an explicit Pi model JSON.
 
-- `claude-agent-sdk`: the default runtime. Use it for Anthropic, Bedrock, Vertex, and Anthropic/Claude Code-compatible providers.
-- `openai-agents-sdk`: the OpenAI runtime. Use it for OpenAI Responses API, Ollama, and OpenAI-compatible gateways that support streaming function/tool calling.
-- `pi-agent-core`: optional public runtime. With a real model config it reuses SmartPerfetto's shared prompt, SQL/Skill, planning/hypothesis, and report/claim-verification pipeline. It dynamically loads `@earendil-works/pi-agent-core` and does not enable `.pi` project discovery, package extensions, shell tools, or file tools.
-- `opencode`: optional public runtime. It runs a hardened isolated OpenCode server, feeds it explicit OpenAI-compatible or OpenCode model configuration, and exposes only request-scoped SmartPerfetto MCP tools. It does not read the user's OpenCode CLI login, project config, extensions, or built-in file/shell/web/edit tools.
-- `qoder-agent-sdk`: optional public runtime. It exposes only request-scoped SmartPerfetto MCP tools, supports a local `qodercli` login or PAT, and starts a fresh provider session every turn without durable opaque state. Its SDK/CLI terms are separate, so the SDK is an opt-in optional peer and is not installed by default.
+An OpenAI-compatible endpoint does not require installing or logging in to Claude Code; an Anthropic endpoint does not require an OpenAI key, and a local Claude Code login does not replace explicit credentials. Real-model analysis quality should be verified with startup/scrolling E2E; fake-stream is smoke/test-only and does not represent parity.
 
-These runtimes are mutually selected backend orchestration paths. OpenAI runtime setup does not require installing or logging in to Claude Code; Claude API setup does not require an OpenAI key. Pi Agent Core, OpenCode, and Qoder setup are separate from both. Real-model analysis quality should be verified with startup/scrolling E2E; fake-stream is smoke/test-only and does not represent parity.
+The model source priority is: request/session `providerId`, active Provider Manager profile, then `.env`. With `.env` only, when both Anthropic and OpenAI variables exist the old rule picks the side: `SMARTPERFETTO_AGENT_RUNTIME=openai-agents-sdk` (deprecated but still read) picks OpenAI; otherwise an Anthropic key/token, Bedrock, or Vertex picks Anthropic; otherwise `OPENAI_*` is used. Do not enable both `ANTHROPIC_*` and `OPENAI_*` for first setup. An active Provider Manager profile overrides `.env` fallback; confirm the current source with `aiEngine.credentialSource` and `aiEngine.providerOverridesEnv` from authenticated `/api/runtime-health`.
 
-Runtime selection priority is: request/session `providerId`, active Provider Manager profile, `SMARTPERFETTO_AGENT_RUNTIME`, then the default `claude-agent-sdk`. Do not enable both `ANTHROPIC_*` and `OPENAI_*` for first setup; if an advanced deployment does contain both without `SMARTPERFETTO_AGENT_RUNTIME=openai-agents-sdk`, analysis still uses Claude Agent SDK. An active Provider Manager profile overrides `.env` fallback; confirm the current source with `aiEngine.credentialSource` and `aiEngine.providerOverridesEnv` from authenticated `/api/runtime-health`.
+Perfetto UI Provider Management can store both endpoint families for the same provider: `claudeBaseUrl` / `claudeApiKey` / `claudeAuthToken` for the Anthropic-compatible API, and `openaiBaseUrl` / `openaiApiKey` / `openaiProtocol` for the OpenAI-compatible API; `apiSurface` (`claude` or `openai`) records which side Pi calls, defaulting to the type's former default (the Anthropic side for dual-surface providers). The API returns `supportedRuntimes: ["pi-agent-core"]` for every provider; writing a retired runtime value logs a warning and lands on Pi through the migration above. Custom providers can also set `piAgentCoreModelJson` with an optional module path/system prompt as an explicit override.
 
-Perfetto UI Provider Management can store both endpoint families for the same provider: `claudeBaseUrl` / `claudeApiKey` / `claudeAuthToken` for Claude Code SDK, and `openaiBaseUrl` / `openaiApiKey` / `openaiProtocol` for OpenAI SDK. Custom providers can also select `pi-agent-core` with `piAgentCoreModelJson` and an optional module path/system prompt, `opencode` with `openCodeModelJson` / `openCodeSdkModulePath` / `openCodeSystemPrompt`, or `qoder-agent-sdk` with `qoderAccessToken` / `qoderCliPath` and optional model/system prompt fields. The provider switcher beside the AI input shows the active runtime.
+Moving a provider's `apiSurface` to a different host, or changing an endpoint's
+origin, requires re-entering or clearing that provider's credential; the save is
+rejected otherwise, so a stored key is never sent to another host.
 
 In enterprise mode, remote Provider Manager endpoints must use public HTTPS by
 default, including DNS-result validation, and redirects must remain same-origin.
@@ -252,7 +301,7 @@ For an audited private Ollama instance or gateway, set
 host, and port), separated by commas. Wildcards, URL paths, and broad private
 network ranges are intentionally unsupported.
 
-For dual-surface providers such as DeepSeek, Qwen, Kimi, MiMo, TokenHub, MiniMax, StepFun, SiliconFlow, and custom gateways, the UI shows a shared Provider API Key plus optional runtime-specific key overrides. If the provider uses one key for both endpoint families, fill only the shared key. Change the runtime selector only when you intentionally want to switch between the Claude-compatible URL and the OpenAI-compatible URL.
+For dual-surface providers such as DeepSeek, Qwen, Kimi, MiMo, TokenHub, MiniMax, StepFun, SiliconFlow, and custom gateways, the UI shows a shared Provider API Key plus optional runtime-specific key overrides. If the provider uses one key for both endpoint families, fill only the shared key. `apiSurface` decides whether Pi calls the Claude-compatible URL or the OpenAI-compatible URL.
 
 Existing analysis sessions pin the credential source used at creation time. A session created with Provider A will try to resume with Provider A; a session created from `.env` fallback does not switch to a later active provider.
 
@@ -282,8 +331,7 @@ CLAUDE_LIGHT_MODEL=mimo-v2.5
 ```
 
 ```bash
-# OpenAI-compatible / OpenAI Agents SDK
-SMARTPERFETTO_AGENT_RUNTIME=openai-agents-sdk
+# OpenAI-compatible / OpenAI Responses or Chat Completions
 OPENAI_BASE_URL=https://token-plan-sgp.xiaomimimo.com/v1
 OPENAI_API_KEY=your_xiaomi_mimo_api_key_here
 OPENAI_AGENTS_PROTOCOL=chat_completions
@@ -319,7 +367,6 @@ Provider docs may use `ANTHROPIC_MODEL` / `ANTHROPIC_DEFAULT_HAIKU_MODEL`, but S
 OpenAI official API:
 
 ```bash
-SMARTPERFETTO_AGENT_RUNTIME=openai-agents-sdk
 OPENAI_API_KEY=sk-your-openai-key
 OPENAI_BASE_URL=https://api.openai.com/v1
 OPENAI_AGENTS_PROTOCOL=responses
@@ -329,10 +376,11 @@ OPENAI_LIGHT_MODEL=gpt-5.4-mini
 
 Keep official OpenAI direct connections on `OPENAI_AGENTS_PROTOCOL=responses`. `chat_completions` is a compatibility fallback for gateways, not the recommended official OpenAI path. Neither protocol resumes an earlier provider response: every question starts from fresh model context plus SmartPerfetto's bounded typed history.
 
+Optionally set `OPENAI_ANALYSIS_REASONING_EFFORT=low` for main analysis; omitting it preserves provider defaults. Accepted configuration values are `none/minimal/low/medium/high/xhigh/max`; legal combinations depend on the selected model, API and current SDK. GLM 5.3 Flash requires thinking and rejects `none`; recognized DeepSeek Chat maps `none` to disabled thinking. This adapter currently supports explicit `max` only on recognized supported Chat interfaces; `max` on unknown gateways or Responses is not yet supported by this adapter. The variable applies only to main analysis and ordinary continuation, leaving classification and timeout closeout purpose policies intact. Start a new session after changing it; active Provider Manager isolation takes precedence over ambient env. Lower effort may change accuracy and needs workload validation; a Flash model name does not establish latency.
+
 Ollama or OpenAI-compatible gateways:
 
 ```bash
-SMARTPERFETTO_AGENT_RUNTIME=openai-agents-sdk
 OPENAI_BASE_URL=http://localhost:11434/v1
 OPENAI_API_KEY=ollama
 OPENAI_AGENTS_PROTOCOL=chat_completions
@@ -340,12 +388,11 @@ OPENAI_MODEL=qwen3:30b
 OPENAI_LIGHT_MODEL=qwen3:30b
 ```
 
-If a third-party provider exposes both endpoint families, fill both in Provider Manager and use `agentRuntime` or the frontend switcher to choose the active side. With `.env` only, one side is active at a time through `SMARTPERFETTO_AGENT_RUNTIME`.
+If a third-party provider exposes both endpoint families, fill both in Provider Manager; `apiSurface` decides which side Pi calls. With `.env` only, enable one side at a time.
 
 Pi Agent Core:
 
 ```bash
-SMARTPERFETTO_AGENT_RUNTIME=pi-agent-core
 SMARTPERFETTO_PI_AGENT_CORE_MODEL_JSON='{"id":"your-model-id","name":"Your Model","api":"openai-responses","provider":"openai","baseUrl":"https://api.openai.com/v1","reasoning":false,"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":128000,"maxTokens":4096,"apiKeyEnv":"OPENAI_API_KEY"}'
 # Optional local checkout or unpacked package:
 # SMARTPERFETTO_PI_AGENT_CORE_MODULE_PATH=/absolute/path/to/@earendil-works/pi-agent-core/dist/index.js
@@ -374,7 +421,7 @@ SmartPerfetto does not start an interactive login during an analysis request;
 near-expiry credentials are refreshed serially through that provider's Pi OAuth
 contract in the instance-private credential store. The real model path uses
 SmartPerfetto's shared prompt, SQL/Skill,
-planning/hypothesis, and report/claim-verification pipeline.
+planning/hypothesis, and finalization/report pipeline.
 `SMARTPERFETTO_PI_AGENT_CORE_FAKE_STREAM=1` is smoke/test-only and does not
 represent real analysis quality.
 
@@ -392,89 +439,41 @@ For a managed custom provider, place provider-specific values such as
 `AZURE_OPENAI_*` in that profile's custom environment overrides. SmartPerfetto
 clears credentials from other profiles before constructing the runtime and
 passes only the selected runtime's provider-scoped cloud environment to Pi.
-To prevent the AWS SDK default credential chain from re-reading process-wide
-state, Bedrock accepts only a runtime-scoped `AWS_BEARER_TOKEN_BEDROCK`, or
-explicit `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` credentials (optionally
-with `AWS_SESSION_TOKEN`). `AWS_PROFILE`, ECS container credentials, web
-identity, and shared config/credentials files fail closed. Vertex service
-accounts check only the exact file explicitly selected through
-`GOOGLE_APPLICATION_CREDENTIALS`; SmartPerfetto does not probe user-home ADC.
+Bedrock credentials are resolved in-process into explicit keys before Pi
+receives them, so Pi's AWS client never re-reads process-wide state: a
+runtime-scoped `AWS_BEARER_TOKEN_BEDROCK`, an AWS profile (read strictly from
+that profile's shared config/credentials files on each request), or explicit
+`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (optionally with
+`AWS_SESSION_TOKEN`). When Bedrock is enabled without naming any credential, the
+AWS SDK default chain applies (shared files, SSO, web identity, container or
+instance role). That chain reads the process env, so an ambient AWS
+credential-chain variable that is not part of the selected configuration fails
+closed. Vertex uses the file the configuration names in
+`GOOGLE_APPLICATION_CREDENTIALS`, and Google ADC otherwise.
 
-Pi Agent Core is custom-only in Provider Manager. Removing the custom provider
-or switching `SMARTPERFETTO_AGENT_RUNTIME` back to `claude-agent-sdk` /
-`openai-agents-sdk` is the rollback path.
+Every Provider Manager profile runs on Pi; an explicit model JSON is needed only to override the automatic mapping.
 
-OpenCode:
+The OpenCode and Qoder engines are removed: `SMARTPERFETTO_AGENT_RUNTIME=opencode|qoder-agent-sdk`
+maps to Pi. An OpenCode configuration's OpenAI-compatible fields (or the `baseURL` / `modelID` /
+`apiKey` in its model JSON) become a Pi Chat Completions model; Qoder used its own service and
+cannot be translated, so switch it to an Anthropic- or OpenAI-compatible endpoint.
 
-```bash
-SMARTPERFETTO_AGENT_RUNTIME=opencode
-# Recommended when you want OpenCode-specific provider/model wiring:
-SMARTPERFETTO_OPENCODE_MODEL_JSON='{"providerID":"smartperfetto","modelID":"your-model-id","baseUrl":"https://api.openai.com/v1","apiKeyEnv":"OPENAI_API_KEY","smallModel":"your-light-model"}'
-OPENAI_API_KEY=sk-your-provider-key
-# Optional local checkout or unpacked package:
-# SMARTPERFETTO_OPENCODE_SDK_MODULE_PATH=/absolute/path/to/@opencode-ai/sdk/dist/index.js
-# Optional isolated project directory; otherwise SmartPerfetto creates a temp directory:
-# SMARTPERFETTO_OPENCODE_PROJECT_DIR=/absolute/path/to/empty/project
-# Optional runtime-level prompt; SmartPerfetto analysis contracts still come from strategies:
-# SMARTPERFETTO_OPENCODE_SYSTEM_PROMPT=
-```
+### Import A Provider From Local AI Tools
 
-Alternatively, omit `SMARTPERFETTO_OPENCODE_MODEL_JSON` and configure OpenCode
-through OpenAI-compatible fields:
+If Claude Code or Codex already uses a third-party key, including through CC Switch, choose **Import from local AI tools** in Provider Management. The button appears only on local source and portable installs.
 
-```bash
-SMARTPERFETTO_AGENT_RUNTIME=opencode
-OPENAI_BASE_URL=https://api.openai.com/v1
-OPENAI_API_KEY=sk-your-provider-key
-OPENAI_MODEL=your-model-id
-OPENAI_LIGHT_MODEL=your-light-model
-```
-
-OpenCode is custom-only in Provider Manager. SmartPerfetto starts OpenCode with
-isolated HOME/config/project state, disabled built-in file/shell/web/edit tools,
-and a request-scoped MCP bridge for SmartPerfetto trace tools. It does not read
-your personal OpenCode login or project extensions. Removing the custom provider
-or switching `SMARTPERFETTO_AGENT_RUNTIME` back to `claude-agent-sdk` /
-`openai-agents-sdk` is the rollback path.
+| Topic | Behavior |
+|---|---|
+| When files are read | Only after you read the notice and click **Scan**; never at startup |
+| What is read | `env` and `model` in `~/.claude/settings.json`; the model and `model_providers` in `~/.codex/config.toml`. `CLAUDE_CONFIG_DIR` and `CODEX_HOME` of the backend process are honored |
+| Never read | CC Switch databases, Keychain, `.credentials.json`, `auth.json`, environment variables; `apiKeyHelper` is not run |
+| Not importable | Subscription logins, keys supplied by `env_key` or `apiKeyHelper`, and CC Switch routing mode (the file only holds a `PROXY_MANAGED` placeholder). Add these manually |
+| Where the key goes | Never to the page. A native dialog shows the endpoint and model; after you confirm, the key is saved in plain text to the local `providers.json` with mode `0600` (on Windows, protected by the user directory's permissions) |
+| After import | The connection is tested and you decide whether to activate it. This is a one-time copy that does not follow later changes |
 
 ### Runtime and Provider Diagnostics
 
-SmartPerfetto does not read Codex CLI, Gemini CLI, or personal OpenCode login state; those tools manage their own config files. The `opencode` runtime is configured explicitly through Provider Manager or env. Qoder is an explicit runtime integration: after installing its optional SDK, `qoder-agent-sdk` can use the local `qodercli` login or an explicit PAT.
-
-Qoder Agent SDK:
-
-```bash
-# Review and accept the Qoder SDK/CLI terms before this opt-in install.
-# Set QODER_SKIP_DOWNLOAD=1 first when using a pre-installed compatible CLI.
-npm --prefix backend run qoder:install -- --accept-terms
-SMARTPERFETTO_AGENT_RUNTIME=qoder-agent-sdk
-# Optional PAT; omit it to use the local qodercli login.
-# QODER_PERSONAL_ACCESS_TOKEN=your_qoder_pat
-# Optional pre-installed executable override.
-# QODERCLI_PATH=/absolute/path/to/qodercli
-# Optional compatible SDK entry loaded from an absolute path.
-# SMARTPERFETTO_QODER_SDK_MODULE_PATH=/absolute/path/to/qoder-sdk/dist/index.js
-# Optional BYOK: set all three required values together; base URL, style, and
-# light model are optional. BYOK does not replace Qoder PAT/qodercli auth.
-# QODER_MODEL=deepseek-flash
-# QODER_LIGHT_MODEL=deepseek-flash
-# QODER_BYOK_API_KEY=your_model_provider_api_key
-# QODER_BYOK_PROVIDER=deepseek
-# QODER_BYOK_BASE_URL=https://api.deepseek.com/v1
-# QODER_BYOK_STYLE=openai
-```
-
-For the global npm CLI, install the peer beside SmartPerfetto with
-`npm install -g @gracker/smartperfetto @qoder-ai/qoder-agent-sdk`.
-
-The default Docker and portable artifacts do not install the Qoder SDK. To use
-this runtime there, build a deployment that explicitly installs the optional
-peer after accepting its terms. Provider Manager restricts Qoder to custom
-profiles and requires either `qoderAccessToken` or `qoderCliPath`; env mode can
-fall back to the local `qodercli` login. A custom Qoder profile may also set
-`QODER_BYOK_API_KEY`, `QODER_BYOK_PROVIDER`, `QODER_BYOK_BASE_URL`, and
-`QODER_BYOK_STYLE` through `custom.envOverrides`. Other runtimes reject these
-keys, and that entry point cannot override the CLI, SDK module, or worker path.
+SmartPerfetto does not read Codex CLI, Gemini CLI, OpenCode, or Qoder login state; those tools manage their own config files.
 
 Restart the backend after changing `.env`. Saving or activating a Provider Manager profile in the UI usually does not require a backend restart, but existing analysis sessions keep the provider source they were created with. Verify explicit env/proxy credentials with:
 
@@ -488,7 +487,7 @@ Read these `/api/runtime-health` fields before debugging provider complaints:
 |---|---|
 | `aiEngine.credentialSource` | `provider-manager` means UI profile is active; `env-or-default` means env/default configuration, not proof of configured credentials |
 | `aiEngine.providerOverridesEnv` | `true` means `.env` changes will not affect analysis until the active provider is disabled |
-| `aiEngine.runtime` | Must be `claude-agent-sdk`, `openai-agents-sdk`, `pi-agent-core`, `opencode`, or `qoder-agent-sdk`, not a provider name |
+| `aiEngine.runtime` | Normally `pi-agent-core`, not a provider name; `aiEngine.diagnostics.modelUnavailableReason` says why an old configuration cannot be translated |
 | `aiEngine.providerMode` | Shows the effective connection family, such as `anthropic_compatible_proxy` or `openai_chat_completions_compatible` |
 | `aiPolicy.aiEnabled` / `aiEngine.aiEnabled` | `false` means model-backed analysis is disabled; `aiPolicy.disabledReason` explains the source |
 
@@ -500,11 +499,9 @@ Read these `/api/runtime-health` fields before debugging provider complaints:
 | `anthropic_compatible_proxy` | Uses `ANTHROPIC_BASE_URL` for a Claude Code / Anthropic-compatible provider or proxy |
 | `aws_bedrock` | Uses AWS Bedrock |
 | `google_vertex` | Uses Google Vertex AI |
-| `openai_responses` | Uses OpenAI Agents SDK + Responses API |
-| `openai_chat_completions_compatible` | Uses OpenAI Agents SDK + Chat Completions-compatible endpoint |
-| `pi-agent-core` | Uses Pi Agent Core custom model JSON through the shared SmartPerfetto analysis pipeline |
-| `opencode` | Uses OpenCode custom model JSON or OpenAI-compatible fields through the shared SmartPerfetto analysis pipeline |
-| `qoder` | Uses the opt-in Qoder Agent SDK through a local `qodercli` login, PAT, or explicit CLI path |
+| `openai_responses` | Uses the OpenAI Responses API |
+| `openai_chat_completions_compatible` | Uses a Chat Completions-compatible endpoint |
+| `pi-agent-core` | Uses Pi Agent Core (a model from the provider, env, or an explicit model JSON) through the shared SmartPerfetto analysis pipeline |
 | `unconfigured` | No explicit provider credentials. Configure an API key/auth token or a supported cloud provider before analysis |
 
 ### Temporarily Disable Model-Backed Analysis
@@ -523,7 +520,7 @@ fail closed and are reported through authenticated `/api/runtime-health` as `aiP
 
 Still available while disabled: trace upload/read, SQL queries, capture config
 proposals, Android capture without `--analyze`, report reads, Provider profile
-list/edit/activate/runtime switching, and Skills (no Skill step calls a model).
+list/edit/activate, and Skills (no Skill step calls a model).
 Blocked: agent analyze/resume, cold scene reconstruction start, Provider
 connection tests, `smp provider test`, and `smp capture android --analyze`. Blocked responses include `code: "AI_DISABLED"` and
 `retryable: false`. Degraded rather than blocked: the Critical path wait-chain
@@ -544,9 +541,8 @@ persisted session) under the caller's Provider Manager profile:
 Besides the AI switch, a model call also needs the caller's `agent:run`
 permission (a viewer with only `trace:read` gets
 `fallbackReason: "permission_denied"`; the comparison conclusion keeps the
-`comparison:create` permission its route already requires), a Claude Agent SDK active runtime (the comparison
-conclusion also supports the OpenAI runtime; every other runtime degrades), and
-configured credentials. `SMARTPERFETTO_COMPARISON_AI_DISABLED=true` turns off
+`comparison:create` permission its route already requires), a provider that resolves
+to a Pi model, and configured credentials. `SMARTPERFETTO_COMPARISON_AI_DISABLED=true` turns off
 only the comparison conclusion and applies alongside the global switch.
 Timeouts: `CRITICAL_PATH_AI_TIMEOUT_MS` and `FLAMEGRAPH_AI_TIMEOUT_MS`
 (default 60000). Flamegraph hotspot analysis prefers the Rust analyzer
@@ -557,6 +553,8 @@ unavailable; see [Critical Path And Flamegraph](critical-path-and-flamegraph.en.
 ## Budgets and Timeouts
 
 Slow or local models usually need longer per-turn timeouts:
+
+Pi has no default total elapsed-time limit. Leave total/per-turn limits unset to allow long analyses. The examples below opt into explicit caps; turn/cost/context limits and provider stream-idle recovery remain active. Use **Summarize current results** to stop acquisition and summarize returned evidence; **Stop** cancels the run.
 
 ```bash
 AGENT_FULL_REQUEST_TIMEOUT_MS=1200000
@@ -579,13 +577,7 @@ OPENAI_QUICK_PER_TURN_MS=40000
 OPENAI_CLASSIFIER_TIMEOUT_MS=30000
 ```
 
-The shared `AGENT_*` safety limits apply to active Provider profiles;
-runtime-specific values can override them on direct environment-provider paths.
-`*_FULL_REQUEST_TIMEOUT_MS` is the absolute wall-clock cap for a full analysis
-(20 minutes by default), even when `maxTurns × per-turn timeout` is larger.
-`*_STREAM_IDLE_TIMEOUT_MS` limits how long a provider may emit no stream events
-(5 minutes by default); on expiry the backend cancels the SDK and active tool
-work, then completes the normal terminal event path with a `partial` result.
+The shared `AGENT_*` limits apply to active Provider profiles; runtime-specific values can override them on the direct env-provider path. Pi imposes a total `*_FULL_REQUEST_TIMEOUT_MS` cap only when explicitly configured; its default has no total elapsed-time limit. Explicit `maxTurns × per-turn timeout` estimates cannot exceed a configured total cap. `*_STREAM_IDLE_TIMEOUT_MS` defaults to five minutes without provider events: Pi aborts only the active SDK request, joins cleanup, and resumes the same transcript within bounded retry/turn/cost allowances, retaining completed tool results. Exhausted recovery returns a partial result. The following OpenAI/Claude legacy-runtime limits retain their original 20-minute default and extension/history semantics.
 In the OpenAI runtime, `maxTurns × per-turn timeout` (capped by the full-mode limit above)
 is only the initial deadline: each returned tool result moves it forward by the
 slowest of the recent rounds, and a deadline that arrives while the provider is
@@ -601,12 +593,12 @@ call also times out, the run ends without a deliverable conclusion.
 transcript a recovery or continuation call may resend; a larger transcript is never resent in full. It does not truncate Artifacts,
 DataEnvelopes, reports, or evidence provenance.
 
-`SMARTPERFETTO_REVIEW_STOP_WATCHDOG_MS` (default 15000, never below 10000, above
-the 5 s SQLite busy timeout) bounds how long a run may take to save its answer
-after the user stops its verification (Web, conversation, or CLI Ctrl-C). It
-starts only at such a stop. When it elapses, the answer the user read is kept as
-an unverified, incomplete turn (except for private knowledge or revoked
-authorization) and the run is stopped; the CLI stops the turn without saving.
+`SMARTPERFETTO_REVIEW_STOP_WATCHDOG_MS`, `SMARTPERFETTO_FINAL_SUBMISSION` and
+`SMARTPERFETTO_CONCLUSION_AUTHORING` are obsolete. Analyses deliver the plain
+assistant answer with no review step after it, and Stop cancels the run. The
+watchdog value is no longer read; a final-submission or declaration-syntax value
+logs one warning and falls back to `assistant_text`. None of them fails startup
+or a run; remove them from `.env`.
 
 | Mode | Behavior | Use case |
 |---|---|---|
@@ -617,8 +609,7 @@ authorization) and the run is stopped; the CLI stops the turn without saving.
 100/50 are safety budgets for one investigation, not targets to fill. A budget
 above one reserves one no-tool summary of findings, missing evidence and next steps;
 the result remains partial. Closeout cannot bypass cancellation, timeouts, permissions
-or cost limits. OpenCode observes turns asynchronously and may overshoot, with actual
-counts retained. See [Turn Budgets And Closeout](../architecture/agent-runtime.en.md#turn-budgets-and-closeout).
+or cost limits. See [Turn Budgets And Closeout](../architecture/agent-runtime.en.md#turn-budgets-and-closeout).
 
 Follow-up questions receive bounded history and can retrieve older turns on demand.
 History does not widen source, owner or trace permissions, and full older answers
@@ -888,9 +879,60 @@ For a public or shared deployment, enable [OIDC Browser Login](#oidc-browser-log
 API gateway. Enterprise workspace quotas on trace size, concurrent runs and
 monthly runs bound analysis resources; they are not per-request rate limits.
 
+## Perfetto Chat experiment
+
+This entry point is off by default. Use it from source on a trusted, single-user macOS arm64
+machine. The backend must bind to `127.0.0.1` in keyless local mode. Keep it off public networks,
+shared reverse proxies, and tunnels. The feature is unavailable in Docker, Portable, and
+enterprise OIDC deployments.
+
+| Backend environment variable | Value |
+|---|---|
+| `SMARTPERFETTO_PERFETTO_CHAT` | Set to `1` and restart with `./start.sh` or `./scripts/start-dev.sh`. |
+| `SMARTPERFETTO_PERFETTO_CHAT_BASE_URL` | OpenAI-compatible Chat Completions API base URL, with streaming and tool calling support. HTTPS and `http://127.0.0.1` are accepted. |
+| `SMARTPERFETTO_PERFETTO_CHAT_MODEL` | Model ID used by this experiment. |
+| `SMARTPERFETTO_PERFETTO_CHAT_API_KEY` | Server-side API key for the model. |
+| `SMARTPERFETTO_PERFETTO_CHAT_SKILL_DIR` | Absolute path to the complete `skills/perfetto-performance-analysis` directory from the [pinned Perfetto-Skills revision](https://github.com/Gracker/Perfetto-Skills/tree/3afbec19393b21dc2d83c4659327fd6440776ac6/skills/perfetto-performance-analysis). |
+| `SMARTPERFETTO_PERFETTO_CHAT_PYTHON` | Absolute path to a local Python 3.11 or newer executable. |
+| `SMARTPERFETTO_PERFETTO_CHAT_PROCESSOR` | Absolute path to a local Trace Processor matching the mac-arm64 SHA-256 in the pinned Skill’s `references/trace-processor-lock.json`. |
+
+Prepare the files and matching Processor using the public Skill instructions before startup.
+The backend verifies the complete Skill bundle and Processor and runs from a verified local
+copy. Restart after repairing prerequisites or changing configuration. General chat only
+requires the model configuration. Trace attachment requires the full runtime and a shareable,
+downloadable local single-file trace up to 256 MiB. The experiment has independent model
+configuration, conversations, and session limits.
+
+Select Perfetto Chat in the sidebar. With a trace open, it returns to the Viewer and opens
+the side panel, where you can attach the trace and choose a focus for the next question.
+Without a trace, it opens the standalone chat page. Type a question or choose an example, edit it, and send.
+Use general chat for concepts and instructions. Attach the trace to query the recording.
+Follow selection uses the event or range selected when you send, or the whole trace if neither is available.
+Visible range uses the time window shown on the timeline.
+The confirmation displays the model service address. The trace file stays on the machine. Query results and selection context
+may be sent to that service. Confirming starts a new conversation bound to this trace.
+Earlier messages remain visible in the panel. The new conversation receives only questions
+asked after attachment. Summaries that depend on earlier results, such as the startup evidence
+matrix, run as part of their Skill so that they receive the observed inputs.
+Expand Show recorded queries to see the retained query names and row counts for this turn. Zero rows means that the query found no matches. Check recording coverage before ruling out an event.
+Expand Timeline evidence and choose an observed interval by its time from
+the start of the recording and its query name to locate it in the Viewer.
+Conversations live in process memory. Start a new chat after reloading the page or restarting the backend.
+
 ## Runtime and Provider Boundary
 
-`SMARTPERFETTO_AGENT_RUNTIME` only selects the backend orchestration runtime and only accepts `claude-agent-sdk`, `openai-agents-sdk`, `pi-agent-core`, `opencode`, or `qoder-agent-sdk`. Do not put provider names here.
+The backend orchestration runtime is always Pi Agent Core; a provider decides only the endpoint, model, and credentials. `SMARTPERFETTO_AGENT_RUNTIME` is deprecated: it accepts only runtime names that were once valid (`claude-agent-sdk`, `openai-agents-sdk`, `pi-agent-core`, `opencode`, `qoder-agent-sdk`), maps them all to Pi with one deprecation warning, and still rejects unknown values such as a provider name like `deepseek`.
+
+## Pi Analysis Switches
+
+The defaults suit most deployments; change these only for troubleshooting or rollout:
+
+| Variable | Default | Effect |
+|---|---|---|
+| `SMARTPERFETTO_RUN_SUPPLEMENT` | On | Accept user supplements during a running analysis; `false` turns it off |
+| `SMARTPERFETTO_EVIDENCE_FIRST` | Off | With `true`, a scene that declares `evidence_first` runs its entry Skill first; only the ANR scene declares it |
+| `SMARTPERFETTO_INVESTIGATION_ACQUISITION_STATUS` | On | The first request's investigation requirements carry acquisition status; `false` turns it off |
+| `SMARTPERFETTO_SKILL_RESULT_FACTS` | On | Skill results carry column notes and rule facts; `false` turns them off |
 
 ## Runtime Concurrency Candidate Admission
 
@@ -899,22 +941,21 @@ Only maintainers who have completed the candidate's deterministic and real-
 provider A/B gates may set the following on the target backend process:
 
 ```bash
-SMARTPERFETTO_ADMITTED_RUNTIME_CANDIDATES=task4,task6
+SMARTPERFETTO_ADMITTED_RUNTIME_CANDIDATES=task4,task7
 ```
 
-The value accepts only a comma-separated list of `task4`, `task5`, `task6`,
-`task7`, `task8`, and `task9`. Leading, trailing, or item whitespace, duplicate
+The value accepts only a comma-separated list of `task4`, `task5`, `task6`, and
+`task7`; `task8` and `task9`, retired with the OpenCode and Qoder engines, are
+unknown items. Leading, trailing, or item whitespace, duplicate
 items, empty items, unknown items, or any malformed value invalidate the whole
 setting and admit nothing. This is a maintainer deployment boundary, not a
 Provider Manager, UI, or provider-credential env option. Benchmark artifacts
 never edit or activate it automatically.
 
-- `task4`: reuse quick-evidence/focus preflight across all five runtimes.
-- `task5`: permit bounded overlap for marked commutative reads across all five runtimes; other tools stay exclusive.
-- `task6`: overlap independent Claude/OpenAI preflights.
+- `task4`: reuse quick-evidence/focus preflight across every runtime.
+- `task5`: permit bounded overlap for marked commutative reads across every runtime; other tools stay exclusive.
+- `task6`: overlap independent Claude/OpenAI preflights (not applicable to Pi).
 - `task7`: load independent Pi SDK/provider startup concurrently and enable quick parallel-batch scheduling; descriptor/tool gates still serialize exclusive work.
-- `task8`: observe OpenCode messages/status together with adaptive polling.
-- `task9`: overlap Qoder Skill-registry and SDK startup.
 
 Once `task5` is admitted, safe read concurrency is on by default. The following
 setting can only roll it back to exclusive execution; it cannot enable the
@@ -925,7 +966,7 @@ SMARTPERFETTO_SAFE_TOOL_CONCURRENCY=false
 ```
 
 Current shipped defaults remain serial because genuine deterministic admission
-for all five adapters is `NOT CONFIGURED`, bounded real-provider base/candidate
+for every adapter is `NOT CONFIGURED`, bounded real-provider base/candidate
 A/B has not run, and the admission conclusion is `INCONCLUSIVE`. Correctness
 and observability fixes such as the execution guard, processor-creation
 single-flight, failed-cache retry, cancellation cleanup, and internal
@@ -945,8 +986,8 @@ cd backend
 npm run benchmark:agent-latency -- \
   --base-url http://127.0.0.1:10000 \
   --candidate-url http://127.0.0.1:10001 \
-  --runtime openai-agents-sdk \
-  --candidate task6 \
+  --runtime pi-agent-core \
+  --candidate task7 \
   --candidate-config-fingerprint <lowercase-hex-fingerprint> \
   --output-run-nonce <lowercase-hex-nonce> \
   --output-dir test-output/runtime-concurrency/<fresh-run> \
@@ -971,7 +1012,7 @@ cd backend
 npm run benchmark:agent-latency -- \
   --base-url http://127.0.0.1:10000 \
   --candidate-url http://127.0.0.1:10001 \
-  --runtime openai-agents-sdk \
+  --runtime pi-agent-core \
   --output-dir test-output/runtime-concurrency/<fresh-diagnostic>
 ```
 
@@ -979,6 +1020,4 @@ The RunManifest `RuntimePerformance` receipt is internal evidence. Public SSE
 does not include admission-grade model, provider snapshot, provider usage, or
 performance fields. Deterministic gates are not real-provider proof either:
 record unavailable credentials, SDKs, or local login state precisely as
-`NOT AVAILABLE` or `NOT CONFIGURED`. Qoder requires a PAT or local `qodercli`
-login in addition to a BYOK provider key; BYOK alone does not prove Qoder can
-run.
+`NOT AVAILABLE` or `NOT CONFIGURED`.

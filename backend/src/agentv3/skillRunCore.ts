@@ -43,6 +43,7 @@ import {
   type IdentityResolutionV1,
 } from '../types/identityContract';
 import type {QueryReviewV1} from '../types/queryReviewContract';
+import {locateDiagnosticBindings, skillResultFacts, type SkillResultFacts} from '../services/evidence/investigationFacts';
 import type {ArtifactStore} from './artifactStore';
 import {skillRequiresProcessSelector} from './entrySkillPolicy';
 import type {OutputLanguage} from './outputLanguage';
@@ -227,13 +228,7 @@ export function normalizeSkillRunParams(
   return p;
 }
 
-export function undeclaredSkillRunParams(
-  skill: SkillDefinition,
-  params: Record<string, any> | undefined,
-  beforeEnrichment = false,
-): string[] {
-  if (!params) return [];
-  const reserved = Object.keys(params).filter(key => key === '__process_scope' || key.startsWith('__process_scope.'));
+function allowedSkillRunParams(skill: SkillDefinition, beforeEnrichment: boolean): Set<string> {
   const selectors = getConsumableProcessIdentitySelectors(skill);
   const allowed = new Set([...(skill.inputs || []).map(input => input.name), ...selectors]);
   if (beforeEnrichment) {
@@ -244,6 +239,33 @@ export function undeclaredSkillRunParams(
       }
     }
   }
+  return allowed;
+}
+
+/** Discovery and refusal metadata use the same declaration/selector rules as invocation. */
+export function skillRunParameterContract(skill: SkillDefinition) {
+  const inputs = skill.inputs ?? [];
+  const required = inputs.filter(input => input.required && input.default === undefined);
+  return {
+    inputs,
+    requiredParams: required.map(input => input.name),
+    allowedParams: [...allowedSkillRunParams(skill, true)].sort(),
+    acceptsUndeclaredParams: !skill.inputs,
+    // Placeholders, deliberately not invented trace values or runnable defaults.
+    invocationTemplate: {tool: 'invoke_skill', arguments: {skillId: skill.name,
+      params: Object.fromEntries(required.map(input => [input.name, `<${input.type}: from selected evidence>`]))}},
+    templateNotice: 'Replace placeholders with actual evidence values; preserve units, target and window. This is metadata, not executed evidence.',
+  };
+}
+
+export function undeclaredSkillRunParams(
+  skill: SkillDefinition,
+  params: Record<string, any> | undefined,
+  beforeEnrichment = false,
+): string[] {
+  if (!params) return [];
+  const reserved = Object.keys(params).filter(key => key === '__process_scope' || key.startsWith('__process_scope.'));
+  const allowed = allowedSkillRunParams(skill, beforeEnrichment);
   // Legacy definitions without input schemas remain open for ordinary params,
   // but identity selectors still need a declared consumer.
   return [...new Set([...reserved, ...Object.keys(params).filter(key =>
@@ -270,6 +292,11 @@ export function appliedDefaultProcessField(
   if (!hasProcessIdentitySelector(normalized) || !packageName) return {appliedDefaultProcess: null};
   const {source = 'user', confidence} = packageProvenance(packageName, focusTarget);
   return {appliedDefaultProcess: {packageName, source, ...(confidence ? {confidence} : {})}};
+}
+
+/** Whether `invoke_skill` can run a Skill: the metadata-only types are refused before anything runs. */
+export function isInvocableSkill(skill: Pick<SkillDefinition, 'type'>): boolean {
+  return skill.type !== 'pipeline_definition' && skill.type !== 'comparison';
 }
 
 /** What one run's current trace supplies to a Skill run. */
@@ -322,8 +349,9 @@ export async function prepareSkillRun(
   const {skillId, params, signal} = input;
   const skillDef = input.registry.getSkill(skillId);
   if (!skillDef) return {status: 'refused', refusal: {kind: 'unavailable'}};
-  if (skillDef.type === 'pipeline_definition' || skillDef.type === 'comparison') {
-    return {status: 'refused', refusal: {kind: 'metadata_only', skillType: skillDef.type}};
+  if (!isInvocableSkill(skillDef)) {
+    return {status: 'refused', refusal: {kind: 'metadata_only',
+      skillType: skillDef.type as 'pipeline_definition' | 'comparison'}};
   }
   const normalizedParams = normalizeSkillRunParams(params, deps.packageName, skillDef);
   const explicitInvalidParams = undeclaredSkillRunParams(skillDef, params, true);
@@ -398,6 +426,8 @@ export type SkillRunOutcome =
     queryReviewsByDisplayIndex: Array<QueryReviewV1 | undefined>;
     diagnosticsArtifactId?: string;
     synthesizeArtifacts?: SkillRunSynthesizeArtifact[];
+    /** Fired rules with a stable id and their bound producer values; never their conclusion text. */
+    facts?: SkillResultFacts;
     /** Captures this run registered (display and synthesize witnesses). */
     captureCount: number;
   });
@@ -504,23 +534,33 @@ export async function executePreparedSkillRun(
     });
   }
 
+  // A bound value names where its source step's result was just stored.
+  const displayLocators = new Map<string, {artifactId: string; evidenceRefId: string}>();
+  (result.displayResults ?? []).forEach((dr, displayIndex) => {
+    const artifactId = artifactIdsByDisplayIndex[displayIndex];
+    const evidenceRefId = evidenceRefIdsByDisplayIndex[displayIndex];
+    if (artifactId && evidenceRefId && !displayLocators.has(dr.stepId)) displayLocators.set(dr.stepId, {artifactId, evidenceRefId});
+  });
+  const diagnostics = Array.isArray(result.diagnostics)
+    ? locateDiagnosticBindings(result.diagnostics, stepId => displayLocators.get(stepId)) : [];
+
   // Store diagnostics as a separate artifact if present, even for
   // diagnostics-only skill results that do not emit displayResults.
-  if (artifactStore && result.diagnostics && Array.isArray(result.diagnostics) && result.diagnostics.length > 0) {
+  if (artifactStore && diagnostics.length > 0) {
     diagnosticsArtifactId = artifactStore.store({
       skillId: result.skillId || skillId,
       stepId: '_diagnostics',
       layer: 'diagnosis',
       title: `${skillId} diagnostics`,
-      data: { columns: ['diagnostic'], rows: result.diagnostics.map((d: any) => [d]) },
-      diagnostics: result.diagnostics,
+      data: { columns: ['diagnostic'], rows: diagnostics.map(d => [d]) },
+      diagnostics,
       planPhaseId: producer.planPhaseId,
       planPhaseTitle: producer.planPhaseTitle,
       planPhaseGoal: producer.planPhaseGoal,
       sourceToolCallId: producer.sourceToolCallId,
       paramsHash: producer.paramsHash,
-      identityResolution: identityForScopeEvidence(mergeScopeProvenance(result.diagnostics.map(diagnostic => diagnostic.scopeProvenance)), result.identityResolution),
-      scopeProvenance: mergeScopeProvenance(result.diagnostics.map(diagnostic => diagnostic.scopeProvenance)),
+      identityResolution: identityForScopeEvidence(mergeScopeProvenance(diagnostics.map(diagnostic => diagnostic.scopeProvenance)), result.identityResolution),
+      scopeProvenance: mergeScopeProvenance(diagnostics.map(diagnostic => diagnostic.scopeProvenance)),
       traceProvenance: skillTraceProvenance,
     });
   }
@@ -573,6 +613,7 @@ export async function executePreparedSkillRun(
       });
   }
 
+  const facts = skillResultFacts(result.skillId || skillId, diagnostics, diagnosticsArtifactId);
   return {
     ...execution,
     status: 'committed',
@@ -581,6 +622,7 @@ export async function executePreparedSkillRun(
     queryReviewsByDisplayIndex,
     ...(diagnosticsArtifactId ? {diagnosticsArtifactId} : {}),
     ...(synthesizeArtifacts ? {synthesizeArtifacts} : {}),
+    ...(facts ? {facts} : {}),
     captureCount,
   };
 }

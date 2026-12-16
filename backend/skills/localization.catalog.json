@@ -7,11 +7,11 @@
     "authoredNarrativeRemainsVerbatim": true
   },
   "inventory": {
-    "skillCount": 252,
-    "pipelineDefinitionCount": 31,
+    "skillCount": 258,
+    "pipelineDefinitionCount": 35,
     "moduleExpertCount": 18,
-    "stepCount": 1373,
-    "explicitColumnCount": 5197
+    "stepCount": 1409,
+    "explicitColumnCount": 5485
   },
   "skills": {
     "ams_module": {
@@ -472,7 +472,7 @@
         "en": "Android Bitmap Memory Per Process"
       },
       "description": {
-        "zh-CN": "每进程 Bitmap counter、heap graph metadata 和跨进程来源归因",
+        "zh-CN": "每进程 Bitmap counter 峰值与存活集增长形状、heap graph metadata 和跨进程来源归因",
         "en": "Analyzes Android Bitmap Memory Per Process using trace metrics and supporting evidence."
       },
       "type": "atomic",
@@ -483,6 +483,105 @@
             "en": "Insight Summary"
           },
           "columns": {},
+          "synthesizeLabels": {}
+        },
+        "bitmap_live_shape": {
+          "title": {
+            "zh-CN": "Bitmap 存活集增长形状",
+            "en": "Bitmap Live-Set Growth Shape"
+          },
+          "columns": {
+            "process_name": {
+              "label": {
+                "zh-CN": "进程",
+                "en": "Process Name"
+              }
+            },
+            "upid": {
+              "label": {
+                "zh-CN": "UPID",
+                "en": "UPID"
+              }
+            },
+            "samples": {
+              "label": {
+                "zh-CN": "样本数",
+                "en": "Samples"
+              }
+            },
+            "span_s": {
+              "label": {
+                "zh-CN": "覆盖时长(s)",
+                "en": "Span S"
+              }
+            },
+            "first_mb": {
+              "label": {
+                "zh-CN": "初始 Bitmap 内存(MB)",
+                "en": "First MB"
+              }
+            },
+            "last_mb": {
+              "label": {
+                "zh-CN": "结束 Bitmap 内存(MB)",
+                "en": "Last MB"
+              }
+            },
+            "net_growth_mb": {
+              "label": {
+                "zh-CN": "净增长(MB)",
+                "en": "Net Growth MB"
+              }
+            },
+            "rise_steps": {
+              "label": {
+                "zh-CN": "上升步数",
+                "en": "Rise Steps"
+              }
+            },
+            "drop_steps": {
+              "label": {
+                "zh-CN": "回落步数",
+                "en": "Drop Steps"
+              }
+            },
+            "max_single_drop_mb": {
+              "label": {
+                "zh-CN": "最大单次回落(MB)",
+                "en": "Max Single Drop MB"
+              }
+            },
+            "first_count": {
+              "label": {
+                "zh-CN": "初始 Bitmap 数",
+                "en": "First Count"
+              }
+            },
+            "last_count": {
+              "label": {
+                "zh-CN": "结束 Bitmap 数",
+                "en": "Last Count"
+              }
+            },
+            "gcs_in_span": {
+              "label": {
+                "zh-CN": "期间 GC 次数",
+                "en": "Gcs In Span"
+              }
+            },
+            "shape": {
+              "label": {
+                "zh-CN": "形状",
+                "en": "Shape"
+              }
+            },
+            "process_identity": {
+              "label": {
+                "zh-CN": "进程身份",
+                "en": "Process Identity"
+              }
+            }
+          },
           "synthesizeLabels": {}
         },
         "bitmap_memory": {
@@ -2775,6 +2874,33 @@
             }
           }
         },
+        "anr_event_brief": {
+          "title": {
+            "zh-CN": "ANR 事件摘要",
+            "en": "ANR Event Brief"
+          },
+          "columns": {
+            "process_name": {
+              "label": {
+                "zh-CN": "进程名",
+                "en": "Process Name"
+              }
+            },
+            "anr_type": {
+              "label": {
+                "zh-CN": "ANR 类型",
+                "en": "ANR Type"
+              }
+            },
+            "subject_preview": {
+              "label": {
+                "zh-CN": "主题",
+                "en": "Subject Preview"
+              }
+            }
+          },
+          "synthesizeLabels": {}
+        },
         "anr_overview": {
           "title": {
             "zh-CN": "ANR 概览",
@@ -2922,6 +3048,14 @@
           },
           "synthesizeLabels": {}
         },
+        "first_anr_binder_pool_saturation": {
+          "title": {
+            "zh-CN": "首个 ANR 窗口 Binder 线程池饱和",
+            "en": "First ANR Binder Pool Saturation"
+          },
+          "columns": {},
+          "synthesizeLabels": {}
+        },
         "futex_wait_probe": {
           "title": {
             "zh-CN": "首个 ANR 窗口锁等待分布（专家探针）",
@@ -3011,6 +3145,12 @@
                 "en": "ANR Dur ms"
               }
             },
+            "timer_delay": {
+              "label": {
+                "zh-CN": "ANR 计时器到期→ANR 记录延迟（非超时时长）",
+                "en": "ANR timer expiry → ANR record delay (not the ANR timeout)"
+              }
+            },
             "anr_ts": {
               "label": {
                 "zh-CN": "ANR 时间",
@@ -3051,6 +3191,24 @@
               "label": {
                 "zh-CN": "候选提示",
                 "en": "Root Cause Pattern Hints"
+              }
+            },
+            "upid": {
+              "label": {
+                "zh-CN": "UPID",
+                "en": "upid"
+              }
+            },
+            "perfetto_end": {
+              "label": {
+                "zh-CN": "PerfettoEnd",
+                "en": "perfetto_end"
+              }
+            },
+            "timer_delay_status": {
+              "label": {
+                "zh-CN": "TimerDelayStatus",
+                "en": "timer_delay_status"
               }
             }
           },
@@ -3412,6 +3570,12 @@
                 "en": "Timeout Source"
               }
             },
+            "timer_delay": {
+              "label": {
+                "zh-CN": "ANR 计时器到期→ANR 记录延迟（非超时时长）",
+                "en": "ANR timer expiry → ANR record delay (not the ANR timeout)"
+              }
+            },
             "process_name": {
               "label": {
                 "zh-CN": "进程名",
@@ -3428,6 +3592,12 @@
               "label": {
                 "zh-CN": "ANR 类型",
                 "en": "ANR Type"
+              }
+            },
+            "timer_delay_status": {
+              "label": {
+                "zh-CN": "TimerDelayStatus",
+                "en": "timer_delay_status"
               }
             }
           },
@@ -3682,6 +3852,14 @@
           "title": {
             "zh-CN": "Binder 调用",
             "en": "Binder Calls"
+          },
+          "columns": {},
+          "synthesizeLabels": {}
+        },
+        "binder_pool_saturation": {
+          "title": {
+            "zh-CN": "Binder 线程池饱和",
+            "en": "Binder Pool Saturation"
           },
           "columns": {},
           "synthesizeLabels": {}
@@ -4175,6 +4353,14 @@
           "columns": {},
           "synthesizeLabels": {}
         },
+        "system_runnable_cpu_occupancy": {
+          "title": {
+            "zh-CN": "Runnable 等待期间目标 CPU 占用",
+            "en": "System Runnable CPU Occupancy"
+          },
+          "columns": {},
+          "synthesizeLabels": {}
+        },
         "system_task_handoffs": {
           "title": {
             "zh-CN": "目标任务调度交接",
@@ -4319,6 +4505,14 @@
           "columns": {},
           "synthesizeLabels": {}
         },
+        "analysis_window": {
+          "title": {
+            "zh-CN": "分析窗口",
+            "en": "Analysis Window"
+          },
+          "columns": {},
+          "synthesizeLabels": {}
+        },
         "binder_blocking": {
           "title": {
             "zh-CN": "主线程 Binder 同步调用",
@@ -4354,8 +4548,40 @@
                 "zh-CN": "服务端线程",
                 "en": "Server Thread"
               }
+            },
+            "end_ts": {
+              "label": {
+                "zh-CN": "EndTs",
+                "en": "end_ts"
+              }
+            },
+            "dur_ns": {
+              "label": {
+                "zh-CN": "Durns",
+                "en": "dur_ns"
+              }
+            },
+            "upid": {
+              "label": {
+                "zh-CN": "UPID",
+                "en": "upid"
+              }
+            },
+            "wait_evidence": {
+              "label": {
+                "zh-CN": "WaitEvidence",
+                "en": "wait_evidence"
+              }
             }
           },
+          "synthesizeLabels": {}
+        },
+        "binder_pool_saturation": {
+          "title": {
+            "zh-CN": "Binder 线程池饱和（目标进程与主线程同步调用对端）",
+            "en": "Binder thread pool saturation (target and main-thread sync binder servers)"
+          },
+          "columns": {},
           "synthesizeLabels": {}
         },
         "blocked_functions": {
@@ -5083,7 +5309,7 @@
         "en": "Battery Doze State Timeline"
       },
       "description": {
-        "zh-CN": "Deep/Light idle 区间时间线",
+        "zh-CN": "Deep/Light Doze 状态机区间（含状态）与全 trace 状态序列汇总",
         "en": "Analyzes Battery Doze State Timeline using trace metrics and supporting evidence."
       },
       "type": "atomic",
@@ -5098,8 +5324,8 @@
         },
         "deep_idle_intervals": {
           "title": {
-            "zh-CN": "Deep Idle 时间段",
-            "en": "Deep Idle Intervals"
+            "zh-CN": "Deep Doze 状态区间",
+            "en": "Deep Doze State Intervals"
           },
           "columns": {
             "ts": {
@@ -5112,6 +5338,81 @@
               "label": {
                 "zh-CN": "时长(秒)",
                 "en": "Dur Sec"
+              }
+            },
+            "deep_idle_state": {
+              "label": {
+                "zh-CN": "Deep Doze 状态",
+                "en": "Deep Doze State"
+              }
+            }
+          },
+          "synthesizeLabels": {}
+        },
+        "doze_state_summary": {
+          "title": {
+            "zh-CN": "Doze 状态机汇总",
+            "en": "Doze State Machine Summary"
+          },
+          "columns": {
+            "state_machine": {
+              "label": {
+                "zh-CN": "状态机",
+                "en": "State Machine"
+              }
+            },
+            "trace_intervals": {
+              "label": {
+                "zh-CN": "全 trace 区间数",
+                "en": "Trace Intervals"
+              }
+            },
+            "window_intervals": {
+              "label": {
+                "zh-CN": "窗口内区间数",
+                "en": "Window Intervals"
+              }
+            },
+            "outside_window_intervals": {
+              "label": {
+                "zh-CN": "窗口外区间数",
+                "en": "Outside Window Intervals"
+              }
+            },
+            "idle_entries": {
+              "label": {
+                "zh-CN": "进入 idle 次数",
+                "en": "Idle Entries"
+              }
+            },
+            "first_idle_ts": {
+              "label": {
+                "zh-CN": "首次进入 idle",
+                "en": "First Idle Ts"
+              }
+            },
+            "idle_total_s": {
+              "label": {
+                "zh-CN": "idle 总时长(s)",
+                "en": "Idle Total S"
+              }
+            },
+            "min_dwell_ms": {
+              "label": {
+                "zh-CN": "最短状态驻留(ms)",
+                "en": "Min Dwell ms"
+              }
+            },
+            "state_sequence": {
+              "label": {
+                "zh-CN": "状态序列",
+                "en": "State Sequence"
+              }
+            },
+            "last_state": {
+              "label": {
+                "zh-CN": "trace 末状态",
+                "en": "Last State"
               }
             }
           },
@@ -5119,8 +5420,8 @@
         },
         "light_idle_intervals": {
           "title": {
-            "zh-CN": "Light Idle 时间段",
-            "en": "Light Idle Intervals"
+            "zh-CN": "Light Doze 状态区间",
+            "en": "Light Doze State Intervals"
           },
           "columns": {
             "ts": {
@@ -5133,6 +5434,12 @@
               "label": {
                 "zh-CN": "时长(秒)",
                 "en": "Dur Sec"
+              }
+            },
+            "light_idle_state": {
+              "label": {
+                "zh-CN": "Light Doze 状态",
+                "en": "Light Doze State"
               }
             }
           },
@@ -6335,6 +6642,434 @@
         }
       }
     },
+    "binder_pool_saturation_in_range": {
+      "displayName": {
+        "zh-CN": "Binder 线程池饱和",
+        "en": "Binder thread pool saturation"
+      },
+      "description": {
+        "zh-CN": "窗口内目标进程及其主线程同步 Binder 对端的线程池：观测池大小、并发忙碌峰值、全部忙碌时长、进行中的 reply 与等待中的同步调用",
+        "en": "Binder pools of the target process and its main thread's sync binder servers in a window: observed pool size, peak concurrent busy threads, all-busy time, in-progress replies and waiting sync calls"
+      },
+      "type": "atomic",
+      "steps": {
+        "__synthesize_summary__": {
+          "title": {
+            "zh-CN": "洞见摘要",
+            "en": "Insight Summary"
+          },
+          "columns": {},
+          "synthesizeLabels": {}
+        },
+        "in_progress_replies": {
+          "title": {
+            "zh-CN": "目标线程池中最长的进行中 reply",
+            "en": "Longest in-progress replies in the target pools"
+          },
+          "columns": {
+            "upid": {
+              "label": {
+                "zh-CN": "UPID",
+                "en": "upid"
+              }
+            },
+            "process_name": {
+              "label": {
+                "zh-CN": "进程Name",
+                "en": "process_name"
+              }
+            },
+            "target_role": {
+              "label": {
+                "zh-CN": "TargetRole",
+                "en": "target_role"
+              }
+            },
+            "server_utid": {
+              "label": {
+                "zh-CN": "ServerUTID",
+                "en": "server_utid"
+              }
+            },
+            "server_tid": {
+              "label": {
+                "zh-CN": "ServerTID",
+                "en": "server_tid"
+              }
+            },
+            "server_thread_name": {
+              "label": {
+                "zh-CN": "Server线程Name",
+                "en": "server_thread_name"
+              }
+            },
+            "reply_slice_id": {
+              "label": {
+                "zh-CN": "ReplySliceId",
+                "en": "reply_slice_id"
+              }
+            },
+            "reply_ts": {
+              "label": {
+                "zh-CN": "ReplyTs",
+                "en": "reply_ts"
+              }
+            },
+            "reply_dur": {
+              "label": {
+                "zh-CN": "ReplyDur",
+                "en": "reply_dur"
+              }
+            },
+            "is_unfinished": {
+              "label": {
+                "zh-CN": "IsUnfinished",
+                "en": "is_unfinished"
+              }
+            },
+            "busy_in_window_ns": {
+              "label": {
+                "zh-CN": "BusyInWindowns",
+                "en": "busy_in_window_ns"
+              }
+            },
+            "client_utid": {
+              "label": {
+                "zh-CN": "ClientUTID",
+                "en": "client_utid"
+              }
+            },
+            "client_tid": {
+              "label": {
+                "zh-CN": "ClientTID",
+                "en": "client_tid"
+              }
+            },
+            "client_thread_name": {
+              "label": {
+                "zh-CN": "Client线程Name",
+                "en": "client_thread_name"
+              }
+            },
+            "client_upid": {
+              "label": {
+                "zh-CN": "ClientUPID",
+                "en": "client_upid"
+              }
+            },
+            "client_process_name": {
+              "label": {
+                "zh-CN": "Client进程Name",
+                "en": "client_process_name"
+              }
+            }
+          },
+          "synthesizeLabels": {}
+        },
+        "pool_saturation": {
+          "title": {
+            "zh-CN": "Binder 线程池饱和",
+            "en": "Binder thread pool saturation"
+          },
+          "columns": {
+            "window_start_ts": {
+              "label": {
+                "zh-CN": "WindowStartTs",
+                "en": "window_start_ts"
+              }
+            },
+            "window_end_ts": {
+              "label": {
+                "zh-CN": "WindowEndTs",
+                "en": "window_end_ts"
+              }
+            },
+            "window_dur_ns": {
+              "label": {
+                "zh-CN": "WindowDurns",
+                "en": "window_dur_ns"
+              }
+            },
+            "upid": {
+              "label": {
+                "zh-CN": "UPID",
+                "en": "upid"
+              }
+            },
+            "pid": {
+              "label": {
+                "zh-CN": "PID",
+                "en": "pid"
+              }
+            },
+            "process_name": {
+              "label": {
+                "zh-CN": "进程Name",
+                "en": "process_name"
+              }
+            },
+            "target_role": {
+              "label": {
+                "zh-CN": "TargetRole",
+                "en": "target_role"
+              }
+            },
+            "pool_size": {
+              "label": {
+                "zh-CN": "PoolSize",
+                "en": "pool_size"
+              }
+            },
+            "pool_size_basis": {
+              "label": {
+                "zh-CN": "PoolSizeBasis",
+                "en": "pool_size_basis"
+              }
+            },
+            "named_binder_threads": {
+              "label": {
+                "zh-CN": "NamedBinderThreads",
+                "en": "named_binder_threads"
+              }
+            },
+            "inactive_binder_threads": {
+              "label": {
+                "zh-CN": "InactiveBinderThreads",
+                "en": "inactive_binder_threads"
+              }
+            },
+            "reply_serving_threads": {
+              "label": {
+                "zh-CN": "ReplyServingThreads",
+                "en": "reply_serving_threads"
+              }
+            },
+            "busy_basis": {
+              "label": {
+                "zh-CN": "BusyBasis",
+                "en": "busy_basis"
+              }
+            },
+            "peak_busy_threads": {
+              "label": {
+                "zh-CN": "PeakBusyThreads",
+                "en": "peak_busy_threads"
+              }
+            },
+            "saturated_ns": {
+              "label": {
+                "zh-CN": "Saturatedns",
+                "en": "saturated_ns"
+              }
+            },
+            "busy_thread_ns": {
+              "label": {
+                "zh-CN": "Busy线程ns",
+                "en": "busy_thread_ns"
+              }
+            },
+            "busy_slices": {
+              "label": {
+                "zh-CN": "BusySlices",
+                "en": "busy_slices"
+              }
+            },
+            "unfinished_busy_slices": {
+              "label": {
+                "zh-CN": "UnfinishedBusySlices",
+                "en": "unfinished_busy_slices"
+              }
+            },
+            "in_progress_replies": {
+              "label": {
+                "zh-CN": "InProgressReplies",
+                "en": "in_progress_replies"
+              }
+            },
+            "unfinished_replies": {
+              "label": {
+                "zh-CN": "UnfinishedReplies",
+                "en": "unfinished_replies"
+              }
+            },
+            "waiting_sync_calls": {
+              "label": {
+                "zh-CN": "WaitingSyncCalls",
+                "en": "waiting_sync_calls"
+              }
+            },
+            "unreplied_sync_calls": {
+              "label": {
+                "zh-CN": "UnrepliedSyncCalls",
+                "en": "unreplied_sync_calls"
+              }
+            },
+            "unreceived_sync_calls": {
+              "label": {
+                "zh-CN": "UnreceivedSyncCalls",
+                "en": "unreceived_sync_calls"
+              }
+            },
+            "max_sync_wait_ns": {
+              "label": {
+                "zh-CN": "MaxSyncWaitns",
+                "en": "max_sync_wait_ns"
+              }
+            },
+            "saturation_evidence": {
+              "label": {
+                "zh-CN": "SaturationEvidence",
+                "en": "saturation_evidence"
+              }
+            },
+            "evidence_scope": {
+              "label": {
+                "zh-CN": "EvidenceScope",
+                "en": "evidence_scope"
+              }
+            },
+            "pool_evidence_status": {
+              "label": {
+                "zh-CN": "PoolEvidenceStatus",
+                "en": "pool_evidence_status"
+              }
+            }
+          },
+          "synthesizeLabels": {}
+        },
+        "root": {
+          "title": {
+            "zh-CN": "Binder 线程池饱和",
+            "en": "Binder thread pool saturation"
+          },
+          "columns": {},
+          "synthesizeLabels": {}
+        },
+        "waiting_sync_calls": {
+          "title": {
+            "zh-CN": "调用目标线程池的最长同步等待",
+            "en": "Longest synchronous calls waiting on the target pools"
+          },
+          "columns": {
+            "server_upid": {
+              "label": {
+                "zh-CN": "ServerUPID",
+                "en": "server_upid"
+              }
+            },
+            "server_process_name": {
+              "label": {
+                "zh-CN": "Server进程Name",
+                "en": "server_process_name"
+              }
+            },
+            "target_role": {
+              "label": {
+                "zh-CN": "TargetRole",
+                "en": "target_role"
+              }
+            },
+            "call_slice_id": {
+              "label": {
+                "zh-CN": "CallSliceId",
+                "en": "call_slice_id"
+              }
+            },
+            "call_ts": {
+              "label": {
+                "zh-CN": "CallTs",
+                "en": "call_ts"
+              }
+            },
+            "call_dur": {
+              "label": {
+                "zh-CN": "CallDur",
+                "en": "call_dur"
+              }
+            },
+            "is_unfinished": {
+              "label": {
+                "zh-CN": "IsUnfinished",
+                "en": "is_unfinished"
+              }
+            },
+            "waited_in_window_ns": {
+              "label": {
+                "zh-CN": "WaitedInWindowns",
+                "en": "waited_in_window_ns"
+              }
+            },
+            "call_state": {
+              "label": {
+                "zh-CN": "CallState",
+                "en": "call_state"
+              }
+            },
+            "client_utid": {
+              "label": {
+                "zh-CN": "ClientUTID",
+                "en": "client_utid"
+              }
+            },
+            "client_tid": {
+              "label": {
+                "zh-CN": "ClientTID",
+                "en": "client_tid"
+              }
+            },
+            "client_thread_name": {
+              "label": {
+                "zh-CN": "Client线程Name",
+                "en": "client_thread_name"
+              }
+            },
+            "client_upid": {
+              "label": {
+                "zh-CN": "ClientUPID",
+                "en": "client_upid"
+              }
+            },
+            "client_process_name": {
+              "label": {
+                "zh-CN": "Client进程Name",
+                "en": "client_process_name"
+              }
+            },
+            "client_is_main_thread": {
+              "label": {
+                "zh-CN": "ClientIsMain线程",
+                "en": "client_is_main_thread"
+              }
+            },
+            "server_utid": {
+              "label": {
+                "zh-CN": "ServerUTID",
+                "en": "server_utid"
+              }
+            },
+            "server_tid": {
+              "label": {
+                "zh-CN": "ServerTID",
+                "en": "server_tid"
+              }
+            },
+            "server_thread_name": {
+              "label": {
+                "zh-CN": "Server线程Name",
+                "en": "server_thread_name"
+              }
+            },
+            "reply_dur": {
+              "label": {
+                "zh-CN": "ReplyDur",
+                "en": "reply_dur"
+              }
+            }
+          },
+          "synthesizeLabels": {}
+        }
+      }
+    },
     "binder_root_cause": {
       "displayName": {
         "zh-CN": "Binder 根因归因",
@@ -7276,7 +8011,7 @@
         "en": "Buffer Transaction Lifecycle"
       },
       "description": {
-        "zh-CN": "追踪 BLAST Transaction 在 SF 侧的真实计数点（S01 §⑥），区分 queueBuffer 与 Transaction 到达时机",
+        "zh-CN": "观察 SF 全局事务事件、目标进程提交事件与逐轨 BufferTX pending；缺少 buffer/layer/transaction 身份时不计算跨阶段延迟",
         "en": "Analyzes Buffer Transaction Lifecycle using trace metrics and supporting evidence."
       },
       "type": "composite",
@@ -7291,38 +8026,131 @@
         },
         "apply_transaction_summary": {
           "title": {
-            "zh-CN": "SF Transaction 真实计数点",
+            "zh-CN": "SF 全局事件与目标进程提交事件（未关联单个 buffer）",
             "en": "Apply Transaction Summary"
           },
           "columns": {
             "total_apply_transactions": {
               "label": {
-                "zh-CN": "applyTransaction 总次数",
+                "zh-CN": "SF 全局 applyTransaction 事件数",
                 "en": "Total Apply Transactions"
               }
             },
             "total_set_transaction_state": {
               "label": {
-                "zh-CN": "setTransactionState 总次数",
+                "zh-CN": "SF 全局 setTransactionState 事件数",
                 "en": "Total Set Transaction State"
               }
             },
             "total_blast_bq": {
               "label": {
-                "zh-CN": "BLASTBufferQueue slice 总次数",
+                "zh-CN": "所选进程 BLASTBufferQueue 事件数",
                 "en": "Total Blast Bq"
               }
             },
             "total_queue_buffer": {
               "label": {
-                "zh-CN": "queueBuffer 总次数",
+                "zh-CN": "所选进程 queueBuffer 事件数（非显示帧数）",
                 "en": "Total Queue Buffer"
               }
             },
             "avg_apply_to_latch_ms": {
               "label": {
-                "zh-CN": "平均 Transaction→Latch 间隔",
+                "zh-CN": "Transaction→Latch 延迟（缺身份关联，不可用）",
                 "en": "Avg Apply To Latch ms"
+              }
+            },
+            "pairing_status": {
+              "label": {
+                "zh-CN": "跨阶段关联状态",
+                "en": "Pairing Status"
+              }
+            },
+            "sf_event_scope": {
+              "label": {
+                "zh-CN": "SF 事件范围",
+                "en": "Sf Event Scope"
+              }
+            },
+            "app_event_scope": {
+              "label": {
+                "zh-CN": "应用事件范围",
+                "en": "App Event Scope"
+              }
+            }
+          },
+          "synthesizeLabels": {}
+        },
+        "buffer_tx_pending_observations": {
+          "title": {
+            "zh-CN": "SF server pending 增减与水位（不等于 GPU ready 或显示帧）",
+            "en": "Buffer Tx Pending Observations"
+          },
+          "columns": {
+            "track_id": {
+              "label": {
+                "zh-CN": "Counter 轨道 ID",
+                "en": "Track Id"
+              }
+            },
+            "track_name": {
+              "label": {
+                "zh-CN": "BufferTX 轨道名",
+                "en": "Track Name"
+              }
+            },
+            "sample_count": {
+              "label": {
+                "zh-CN": "窗口内样本数",
+                "en": "Sample Count"
+              }
+            },
+            "received_updates": {
+              "label": {
+                "zh-CN": "Pending 上升量（收到 buffer update）",
+                "en": "Received Updates"
+              }
+            },
+            "removed_updates": {
+              "label": {
+                "zh-CN": "Pending 下降量（latch 或 drop）",
+                "en": "Removed Updates"
+              }
+            },
+            "min_pending_updates": {
+              "label": {
+                "zh-CN": "采样最低 pending 水位",
+                "en": "Min Pending Updates"
+              }
+            },
+            "max_pending_updates": {
+              "label": {
+                "zh-CN": "采样最高 pending 水位",
+                "en": "Max Pending Updates"
+              }
+            },
+            "last_pending_updates": {
+              "label": {
+                "zh-CN": "窗口末次采样 pending 水位",
+                "en": "Last Pending Updates"
+              }
+            },
+            "coverage_status": {
+              "label": {
+                "zh-CN": "增量观测覆盖",
+                "en": "Coverage Status"
+              }
+            },
+            "evidence_scope": {
+              "label": {
+                "zh-CN": "归属口径",
+                "en": "Evidence Scope"
+              }
+            },
+            "claim_boundary": {
+              "label": {
+                "zh-CN": "结论边界",
+                "en": "Claim Boundary"
               }
             }
           },
@@ -7330,10 +8158,22 @@
         },
         "per_layer_transactions": {
           "title": {
-            "zh-CN": "Per-layer Transaction 分布",
+            "zh-CN": "完整 FrameTimeline 记录（非 Transaction 或新 buffer 计数）",
             "en": "Per Layer Transactions"
           },
           "columns": {
+            "upid": {
+              "label": {
+                "zh-CN": "进程实例 UPID",
+                "en": "UPID"
+              }
+            },
+            "process_name": {
+              "label": {
+                "zh-CN": "进程名",
+                "en": "Process Name"
+              }
+            },
             "layer_name": {
               "label": {
                 "zh-CN": "Layer 名",
@@ -7342,20 +8182,26 @@
             },
             "frame_count": {
               "label": {
-                "zh-CN": "帧数",
+                "zh-CN": "完整 FrameTimeline 记录数（非去重 App 帧）",
                 "en": "Frame Count"
               }
             },
             "jank_count": {
               "label": {
-                "zh-CN": "Jank 数",
+                "zh-CN": "带 Jank 标记的记录数",
                 "en": "Jank Count"
               }
             },
             "avg_dur_ms": {
               "label": {
-                "zh-CN": "平均帧耗时",
+                "zh-CN": "记录平均时长",
                 "en": "Avg Dur ms"
+              }
+            },
+            "evidence_scope": {
+              "label": {
+                "zh-CN": "证据口径",
+                "en": "Evidence Scope"
               }
             }
           },
@@ -7363,20 +8209,26 @@
         },
         "queue_to_transaction_delay": {
           "title": {
-            "zh-CN": "App queueBuffer 到 SF Transaction 真实到达的延迟",
+            "zh-CN": "缺少 buffer/layer/transaction 身份，跨阶段延迟不可用",
             "en": "Queue To Transaction Delay"
           },
           "columns": {
             "bucket": {
               "label": {
-                "zh-CN": "延迟区间",
+                "zh-CN": "延迟统计可用性",
                 "en": "Bucket"
               }
             },
             "count": {
               "label": {
-                "zh-CN": "次数",
+                "zh-CN": "已关联样本数（不可用）",
                 "en": "Count"
+              }
+            },
+            "pairing_status": {
+              "label": {
+                "zh-CN": "跨阶段关联状态",
+                "en": "Pairing Status"
               }
             }
           },
@@ -7390,20 +8242,26 @@
           "columns": {
             "apply_transaction_summary": {
               "label": {
-                "zh-CN": "Transaction 概览（S01 §⑥ 真实计数点）",
+                "zh-CN": "SF 全局事件与所选进程提交事件",
                 "en": "Apply Transaction Summary"
               }
             },
             "queue_to_transaction_delay": {
               "label": {
-                "zh-CN": "queueBuffer → Transaction 延迟分布",
+                "zh-CN": "queueBuffer→Transaction 关联能力（缺身份时不可用）",
                 "en": "Queue To Transaction Delay"
               }
             },
             "per_layer_transactions": {
               "label": {
-                "zh-CN": "Per-layer Transaction 分布",
+                "zh-CN": "Per-layer FrameTimeline 记录（空结果不证明流畅）",
                 "en": "Per Layer Transactions"
+              }
+            },
+            "buffer_tx_pending_observations": {
+              "label": {
+                "zh-CN": "逐轨 BufferTX pending 增减与水位",
+                "en": "Buffer Tx Pending Observations"
               }
             }
           },
@@ -7754,7 +8612,7 @@
         "en": "Camera Trace Evidence"
       },
       "description": {
-        "zh-CN": "枚举 Camera 相关 identity、slice、Binder、系统上下文、DMA-BUF/legacy ION 与可选 Pixel stage 证据",
+        "zh-CN": "Camera/preview 的独立 callback 节奏、SF layer/DisplayFrame 呈现端关联、Binder wall/Running 与内存证据；不测 app arrival→present 时延",
         "en": "Analyzes Camera Trace Evidence using trace metrics and supporting evidence."
       },
       "type": "composite",
@@ -7766,6 +8624,120 @@
           },
           "columns": {},
           "synthesizeLabels": {}
+        },
+        "camera_binder_execution": {
+          "title": {
+            "zh-CN": "Camera Binder wall / 线程 Running（不测余量）",
+            "en": "Camera Binder Execution"
+          },
+          "columns": {
+            "client_upid": {
+              "label": {
+                "zh-CN": "ClientUPID",
+                "en": "Client UPID"
+              }
+            },
+            "server_upid": {
+              "label": {
+                "zh-CN": "ServerUPID",
+                "en": "Server UPID"
+              }
+            },
+            "client_process": {
+              "label": {
+                "zh-CN": "Client 进程",
+                "en": "Client Process"
+              }
+            },
+            "server_process": {
+              "label": {
+                "zh-CN": "Server 进程",
+                "en": "Server Process"
+              }
+            },
+            "transactions": {
+              "label": {
+                "zh-CN": "完整同步事务数",
+                "en": "Transactions"
+              }
+            },
+            "avg_client_wall_ns": {
+              "label": {
+                "zh-CN": "Client 平均 wall",
+                "en": "Avg Client Wall ns"
+              }
+            },
+            "avg_server_wall_ns": {
+              "label": {
+                "zh-CN": "Server 平均 wall",
+                "en": "Avg Server Wall ns"
+              }
+            },
+            "server_state_observed_txns": {
+              "label": {
+                "zh-CN": "有 server 线程状态的事务数",
+                "en": "Server State Observed Txns"
+              }
+            },
+            "avg_server_running_ns": {
+              "label": {
+                "zh-CN": "对应 server 线程平均 Running",
+                "en": "Avg Server Running ns"
+              }
+            },
+            "avg_server_state_observed_ns": {
+              "label": {
+                "zh-CN": "对应 server 线程平均状态覆盖",
+                "en": "Avg Server State Observed ns"
+              }
+            },
+            "headroom_status": {
+              "label": {
+                "zh-CN": "余量测量状态",
+                "en": "Headroom Status"
+              }
+            },
+            "limitation": {
+              "label": {
+                "zh-CN": "边界",
+                "en": "Limitation"
+              }
+            }
+          },
+          "synthesizeLabels": {
+            "field:client_upid": {
+              "zh-CN": "ClientUPID",
+              "en": "Client UPID"
+            },
+            "field:server_upid": {
+              "zh-CN": "ServerUPID",
+              "en": "Server UPID"
+            },
+            "field:client_process": {
+              "zh-CN": "Client 进程",
+              "en": "Client Process"
+            },
+            "field:server_process": {
+              "zh-CN": "Server 进程",
+              "en": "Server Process"
+            },
+            "field:transactions": {
+              "zh-CN": "完整同步事务数",
+              "en": "Transactions"
+            },
+            "field:avg_client_wall_ns": {
+              "zh-CN": "Client 平均 wall",
+              "en": "Avg Client Wall ns"
+            },
+            "field:avg_server_wall_ns": {
+              "zh-CN": "Server 平均 wall",
+              "en": "Avg Server Wall ns"
+            },
+            "field:server_state_observed_txns": {
+              "zh-CN": "有 server 线程状态的事务数",
+              "en": "Server State Observed Txns"
+            }
+          }
         },
         "camera_binder_summary": {
           "title": {
@@ -7871,6 +8843,348 @@
             }
           }
         },
+        "camera_buffer_delivery": {
+          "title": {
+            "zh-CN": "SF buffer latch → commit → DisplayFrame 明细",
+            "en": "Camera Buffer Delivery"
+          },
+          "columns": {
+            "sf_upid": {
+              "label": {
+                "zh-CN": "SfUPID",
+                "en": "SF UPID"
+              }
+            },
+            "bindable_surface": {
+              "label": {
+                "zh-CN": "完整 SF layer marker",
+                "en": "Bindable Surface"
+              }
+            },
+            "buffer_number": {
+              "label": {
+                "zh-CN": "SF Buffer 编号",
+                "en": "Buffer Number"
+              }
+            },
+            "latch_id": {
+              "label": {
+                "zh-CN": "LatchId",
+                "en": "Latch slice ID"
+              }
+            },
+            "commit_id": {
+              "label": {
+                "zh-CN": "CommitId",
+                "en": "Commit slice ID"
+              }
+            },
+            "display_token": {
+              "label": {
+                "zh-CN": "DisplayToken",
+                "en": "Display token"
+              }
+            },
+            "display_id": {
+              "label": {
+                "zh-CN": "DisplayId",
+                "en": "DisplayFrame slice ID"
+              }
+            },
+            "latch_ts": {
+              "label": {
+                "zh-CN": "LatchTs",
+                "en": "Latch"
+              }
+            },
+            "display_present_ts": {
+              "label": {
+                "zh-CN": "DisplayFrame 呈现端",
+                "en": "Display Present Ts"
+              }
+            },
+            "binding_status": {
+              "label": {
+                "zh-CN": "SF 关联状态",
+                "en": "Binding Status"
+              }
+            },
+            "arrival_binding_status": {
+              "label": {
+                "zh-CN": "App 到达关联状态",
+                "en": "Arrival Binding Status"
+              }
+            },
+            "limitation": {
+              "label": {
+                "zh-CN": "边界",
+                "en": "Limitation"
+              }
+            }
+          },
+          "synthesizeLabels": {
+            "field:sf_upid": {
+              "zh-CN": "SfUPID",
+              "en": "SF UPID"
+            },
+            "field:bindable_surface": {
+              "zh-CN": "完整 SF layer marker",
+              "en": "Bindable Surface"
+            },
+            "field:buffer_number": {
+              "zh-CN": "SF Buffer 编号",
+              "en": "Buffer Number"
+            },
+            "field:latch_id": {
+              "zh-CN": "LatchId",
+              "en": "Latch slice ID"
+            },
+            "field:commit_id": {
+              "zh-CN": "CommitId",
+              "en": "Commit slice ID"
+            },
+            "field:display_token": {
+              "zh-CN": "DisplayToken",
+              "en": "Display token"
+            },
+            "field:display_present_ts": {
+              "zh-CN": "DisplayFrame 呈现端",
+              "en": "Display Present Ts"
+            },
+            "field:arrival_binding_status": {
+              "zh-CN": "App 到达关联状态",
+              "en": "Arrival Binding Status"
+            }
+          }
+        },
+        "camera_callback_cadence": {
+          "title": {
+            "zh-CN": "App buffer callback 观测节奏（跨线程合并）",
+            "en": "Camera Callback Cadence"
+          },
+          "columns": {
+            "source_upid": {
+              "label": {
+                "zh-CN": "观测进程 UPID",
+                "en": "Source UPID"
+              }
+            },
+            "source_process": {
+              "label": {
+                "zh-CN": "观测进程",
+                "en": "Source Process"
+              }
+            },
+            "source_surface": {
+              "label": {
+                "zh-CN": "原始 surface 标识",
+                "en": "Source Surface"
+              }
+            },
+            "callback_count": {
+              "label": {
+                "zh-CN": "Callback 数",
+                "en": "Callback Count"
+              }
+            },
+            "callback_threads": {
+              "label": {
+                "zh-CN": "Callback 线程数",
+                "en": "Callback Threads"
+              }
+            },
+            "observed_intervals": {
+              "label": {
+                "zh-CN": "观测间隔数",
+                "en": "Observed Intervals"
+              }
+            },
+            "avg_interval_ns": {
+              "label": {
+                "zh-CN": "平均到达间隔",
+                "en": "Avg Interval ns"
+              }
+            },
+            "p95_interval_ns": {
+              "label": {
+                "zh-CN": "P95到达间隔",
+                "en": "P95 Interval ns"
+              }
+            },
+            "max_interval_ns": {
+              "label": {
+                "zh-CN": "最大到达间隔",
+                "en": "Max Interval ns"
+              }
+            },
+            "observed_callback_fps": {
+              "label": {
+                "zh-CN": "观测到达 FPS",
+                "en": "Observed Callback FPS"
+              }
+            },
+            "configured_target_status": {
+              "label": {
+                "zh-CN": "配置目标状态",
+                "en": "Configured Target Status"
+              }
+            },
+            "scope": {
+              "label": {
+                "zh-CN": "范围",
+                "en": "Scope"
+              }
+            },
+            "limitation": {
+              "label": {
+                "zh-CN": "边界",
+                "en": "Limitation"
+              }
+            }
+          },
+          "synthesizeLabels": {
+            "field:source_upid": {
+              "zh-CN": "观测进程 UPID",
+              "en": "Source UPID"
+            },
+            "field:source_process": {
+              "zh-CN": "观测进程",
+              "en": "Source Process"
+            },
+            "field:source_surface": {
+              "zh-CN": "原始 surface 标识",
+              "en": "Source Surface"
+            },
+            "field:callback_count": {
+              "zh-CN": "Callback 数",
+              "en": "Callback Count"
+            },
+            "field:callback_threads": {
+              "zh-CN": "Callback 线程数",
+              "en": "Callback Threads"
+            },
+            "field:observed_intervals": {
+              "zh-CN": "观测间隔数",
+              "en": "Observed Intervals"
+            },
+            "field:avg_interval_ns": {
+              "zh-CN": "平均到达间隔",
+              "en": "Avg Interval ns"
+            },
+            "field:p95_interval_ns": {
+              "zh-CN": "P95到达间隔",
+              "en": "P95 Interval ns"
+            }
+          }
+        },
+        "camera_display_cadence": {
+          "title": {
+            "zh-CN": "SF DisplayFrame 呈现端间隔（SF 上下文）",
+            "en": "Camera Display Cadence"
+          },
+          "columns": {
+            "upid": {
+              "label": {
+                "zh-CN": "UPID",
+                "en": "SF UPID"
+              }
+            },
+            "process_name": {
+              "label": {
+                "zh-CN": "SF 进程",
+                "en": "Process Name"
+              }
+            },
+            "presented_display_frames": {
+              "label": {
+                "zh-CN": "完成呈现的 DisplayFrame 数",
+                "en": "Presented Display Frames"
+              }
+            },
+            "observed_intervals": {
+              "label": {
+                "zh-CN": "呈现端间隔数",
+                "en": "Observed Intervals"
+              }
+            },
+            "avg_present_interval_ns": {
+              "label": {
+                "zh-CN": "平均呈现端间隔",
+                "en": "Avg Present Interval ns"
+              }
+            },
+            "p50_present_interval_ns": {
+              "label": {
+                "zh-CN": "P50呈现端间隔",
+                "en": "P50 Present Interval ns"
+              }
+            },
+            "p95_present_interval_ns": {
+              "label": {
+                "zh-CN": "P95呈现端间隔",
+                "en": "P95 Present Interval ns"
+              }
+            },
+            "max_present_interval_ns": {
+              "label": {
+                "zh-CN": "最大呈现端间隔",
+                "en": "Max Present Interval ns"
+              }
+            },
+            "scope": {
+              "label": {
+                "zh-CN": "范围",
+                "en": "Scope"
+              }
+            },
+            "source": {
+              "label": {
+                "zh-CN": "来源",
+                "en": "Source"
+              }
+            },
+            "limitation": {
+              "label": {
+                "zh-CN": "边界",
+                "en": "Limitation"
+              }
+            }
+          },
+          "synthesizeLabels": {
+            "field:upid": {
+              "zh-CN": "UPID",
+              "en": "SF UPID"
+            },
+            "field:process_name": {
+              "zh-CN": "SF 进程",
+              "en": "Process Name"
+            },
+            "field:presented_display_frames": {
+              "zh-CN": "完成呈现的 DisplayFrame 数",
+              "en": "Presented Display Frames"
+            },
+            "field:observed_intervals": {
+              "zh-CN": "呈现端间隔数",
+              "en": "Observed Intervals"
+            },
+            "field:avg_present_interval_ns": {
+              "zh-CN": "平均呈现端间隔",
+              "en": "Avg Present Interval ns"
+            },
+            "field:p50_present_interval_ns": {
+              "zh-CN": "P50呈现端间隔",
+              "en": "P50 Present Interval ns"
+            },
+            "field:p95_present_interval_ns": {
+              "zh-CN": "P95呈现端间隔",
+              "en": "P95 Present Interval ns"
+            },
+            "field:max_present_interval_ns": {
+              "zh-CN": "最大呈现端间隔",
+              "en": "Max Present Interval ns"
+            }
+          }
+        },
         "camera_dmabuf_summary": {
           "title": {
             "zh-CN": "相机Dmabuf摘要",
@@ -7968,6 +9282,118 @@
             "field:limitation": {
               "zh-CN": "限制",
               "en": "Limitation"
+            }
+          }
+        },
+        "camera_frame_population": {
+          "title": {
+            "zh-CN": "FrameTimeline 人口（DisplayFrame / SurfaceFrame 分开）",
+            "en": "Camera Frame Population"
+          },
+          "columns": {
+            "frame_kind": {
+              "label": {
+                "zh-CN": "帧类型",
+                "en": "Frame Kind"
+              }
+            },
+            "upid": {
+              "label": {
+                "zh-CN": "UPID",
+                "en": "UPID"
+              }
+            },
+            "process_name": {
+              "label": {
+                "zh-CN": "进程",
+                "en": "Process Name"
+              }
+            },
+            "layer_name": {
+              "label": {
+                "zh-CN": "Surface layer（DisplayFrame 为空）",
+                "en": "Layer Name"
+              }
+            },
+            "frame_count": {
+              "label": {
+                "zh-CN": "原始条目数",
+                "en": "Frame Count"
+              }
+            },
+            "dropped_frames": {
+              "label": {
+                "zh-CN": "Dropped 条目数",
+                "en": "Dropped Frames"
+              }
+            },
+            "incomplete_frames": {
+              "label": {
+                "zh-CN": "未完成条目数",
+                "en": "Incomplete Frames"
+              }
+            },
+            "window_excluded_endpoints": {
+              "label": {
+                "zh-CN": "完成但呈现端在窗外的条目数",
+                "en": "Window Excluded Endpoints"
+              }
+            },
+            "prediction_error_frames": {
+              "label": {
+                "zh-CN": "Prediction Error 条目数",
+                "en": "Prediction Error Frames"
+              }
+            },
+            "scope": {
+              "label": {
+                "zh-CN": "范围",
+                "en": "Scope"
+              }
+            },
+            "limitation": {
+              "label": {
+                "zh-CN": "边界",
+                "en": "Limitation"
+              }
+            }
+          },
+          "synthesizeLabels": {
+            "field:frame_kind": {
+              "zh-CN": "帧类型",
+              "en": "Frame Kind"
+            },
+            "field:upid": {
+              "zh-CN": "UPID",
+              "en": "UPID"
+            },
+            "field:process_name": {
+              "zh-CN": "进程",
+              "en": "Process Name"
+            },
+            "field:layer_name": {
+              "zh-CN": "Surface layer（DisplayFrame 为空）",
+              "en": "Layer Name"
+            },
+            "field:frame_count": {
+              "zh-CN": "原始条目数",
+              "en": "Frame Count"
+            },
+            "field:dropped_frames": {
+              "zh-CN": "Dropped 条目数",
+              "en": "Dropped Frames"
+            },
+            "field:incomplete_frames": {
+              "zh-CN": "未完成条目数",
+              "en": "Incomplete Frames"
+            },
+            "field:window_excluded_endpoints": {
+              "zh-CN": "完成但呈现端在窗外的条目数",
+              "en": "Window Excluded Endpoints"
+            },
+            "field:prediction_error_frames": {
+              "zh-CN": "Prediction Error 条目数",
+              "en": "Prediction Error Frames"
             }
           }
         },
@@ -8128,6 +9554,114 @@
             "field:source": {
               "zh-CN": "来源",
               "en": "Source"
+            }
+          }
+        },
+        "camera_surface_cadence": {
+          "title": {
+            "zh-CN": "同 surface marker 的呈现节奏与关联覆盖",
+            "en": "Camera Surface Cadence"
+          },
+          "columns": {
+            "sf_upid": {
+              "label": {
+                "zh-CN": "SfUPID",
+                "en": "SF UPID"
+              }
+            },
+            "bindable_surface": {
+              "label": {
+                "zh-CN": "BindableSurface",
+                "en": "Surface marker"
+              }
+            },
+            "observed_buffer_keys": {
+              "label": {
+                "zh-CN": "观测 buffer 键数",
+                "en": "Observed Buffer Keys"
+              }
+            },
+            "presented_buffers": {
+              "label": {
+                "zh-CN": "关联到呈现端的 buffer 数",
+                "en": "Presented Buffers"
+              }
+            },
+            "unavailable_bindings": {
+              "label": {
+                "zh-CN": "缺失或歧义关联数",
+                "en": "Unavailable Bindings"
+              }
+            },
+            "observed_intervals": {
+              "label": {
+                "zh-CN": "同 surface 呈现间隔数",
+                "en": "Observed Intervals"
+              }
+            },
+            "p95_present_interval_ns": {
+              "label": {
+                "zh-CN": "P95同 surface 呈现间隔",
+                "en": "P95 Present Interval ns"
+              }
+            },
+            "max_present_interval_ns": {
+              "label": {
+                "zh-CN": "最大同 surface 呈现间隔",
+                "en": "Max Present Interval ns"
+              }
+            },
+            "arrival_binding_status": {
+              "label": {
+                "zh-CN": "App 到达关联状态",
+                "en": "Arrival Binding Status"
+              }
+            },
+            "scope": {
+              "label": {
+                "zh-CN": "范围",
+                "en": "Scope"
+              }
+            },
+            "limitation": {
+              "label": {
+                "zh-CN": "边界",
+                "en": "Limitation"
+              }
+            }
+          },
+          "synthesizeLabels": {
+            "field:sf_upid": {
+              "zh-CN": "SfUPID",
+              "en": "SF UPID"
+            },
+            "field:bindable_surface": {
+              "zh-CN": "BindableSurface",
+              "en": "Surface marker"
+            },
+            "field:observed_buffer_keys": {
+              "zh-CN": "观测 buffer 键数",
+              "en": "Observed Buffer Keys"
+            },
+            "field:presented_buffers": {
+              "zh-CN": "关联到呈现端的 buffer 数",
+              "en": "Presented Buffers"
+            },
+            "field:unavailable_bindings": {
+              "zh-CN": "缺失或歧义关联数",
+              "en": "Unavailable Bindings"
+            },
+            "field:observed_intervals": {
+              "zh-CN": "同 surface 呈现间隔数",
+              "en": "Observed Intervals"
+            },
+            "field:p95_present_interval_ns": {
+              "zh-CN": "P95同 surface 呈现间隔",
+              "en": "P95 Present Interval ns"
+            },
+            "field:arrival_binding_status": {
+              "zh-CN": "App 到达关联状态",
+              "en": "Arrival Binding Status"
             }
           }
         },
@@ -10112,6 +11646,14 @@
           "title": {
             "zh-CN": "窗口 CPU 系统上下文",
             "en": "System CPU Context"
+          },
+          "columns": {},
+          "synthesizeLabels": {}
+        },
+        "system_runnable_cpu_occupancy": {
+          "title": {
+            "zh-CN": "Runnable 等待期间目标 CPU 占用",
+            "en": "System Runnable CPU Occupancy"
           },
           "columns": {},
           "synthesizeLabels": {}
@@ -23452,7 +24994,7 @@
         "en": "Linux Perf Counter Hotspots"
       },
       "description": {
-        "zh-CN": "基于 linux.perf.counters stdlib 汇总 perf sample counter 热点；无 PMU 数据时返回空",
+        "zh-CN": "按采样周期差值汇总 linux.perf 硬件计数器热点，并按进程给出 IPC、cache miss 比例和 MPKI；无 PMU 数据时返回空",
         "en": "Analyzes Linux Perf Counter Hotspots using trace metrics and supporting evidence."
       },
       "type": "atomic",
@@ -23495,16 +25037,91 @@
                 "en": "Sample Count"
               }
             },
-            "total_counter_value": {
+            "total_counter_delta": {
               "label": {
-                "zh-CN": "累计值",
-                "en": "Total Counter Value"
+                "zh-CN": "事件总数",
+                "en": "Total Events"
               }
             },
-            "avg_counter_value": {
+            "avg_counter_delta": {
               "label": {
-                "zh-CN": "平均值",
-                "en": "Avg Counter Value"
+                "zh-CN": "每样本事件数",
+                "en": "Events per Sample"
+              }
+            }
+          },
+          "synthesizeLabels": {}
+        },
+        "perf_counter_ratios": {
+          "title": {
+            "zh-CN": "PMU 派生比值（按进程）",
+            "en": "PMU Derived Ratios by Process"
+          },
+          "columns": {
+            "process_name": {
+              "label": {
+                "zh-CN": "进程",
+                "en": "Process Name"
+              }
+            },
+            "upid": {
+              "label": {
+                "zh-CN": "UPID",
+                "en": "UPID"
+              }
+            },
+            "samples": {
+              "label": {
+                "zh-CN": "样本数",
+                "en": "Samples"
+              }
+            },
+            "cycles_share_pct": {
+              "label": {
+                "zh-CN": "cycles 占比",
+                "en": "Cycles Share Pct"
+              }
+            },
+            "cycles_m": {
+              "label": {
+                "zh-CN": "cycles(百万)",
+                "en": "Cycles (M)"
+              }
+            },
+            "instructions_m": {
+              "label": {
+                "zh-CN": "instructions(百万)",
+                "en": "Instructions (M)"
+              }
+            },
+            "ipc": {
+              "label": {
+                "zh-CN": "IPC",
+                "en": "IPC"
+              }
+            },
+            "cache_references_m": {
+              "label": {
+                "zh-CN": "cache-references(百万)",
+                "en": "Cache References (M)"
+              }
+            },
+            "cache_misses_m": {
+              "label": {
+                "zh-CN": "cache-misses(百万)",
+                "en": "Cache Misses (M)"
+              }
+            },
+            "cache_miss_pct": {
+              "label": {
+                "zh-CN": "cache miss 比例",
+                "en": "Cache Miss Ratio"
+              }
+            },
+            "mpki": {
+              "label": {
+                "zh-CN": "Mpki",
+                "en": "MPKI"
               }
             }
           },
@@ -26441,6 +28058,14 @@
           "title": {
             "zh-CN": "窗口 CPU 系统上下文",
             "en": "System CPU Context"
+          },
+          "columns": {},
+          "synthesizeLabels": {}
+        },
+        "system_runnable_cpu_occupancy": {
+          "title": {
+            "zh-CN": "Runnable 等待期间目标 CPU 占用",
+            "en": "System Runnable CPU Occupancy"
           },
           "columns": {},
           "synthesizeLabels": {}
@@ -29962,6 +31587,35 @@
         }
       }
     },
+    "pipeline_aosp_standard": {
+      "displayName": {
+        "zh-CN": "标准 Android 窗口",
+        "en": "Pipeline Aosp Standard"
+      },
+      "description": {
+        "zh-CN": "目标应用由 HWUI 绘制并提交宿主窗口。",
+        "en": "Analyzes Pipeline Aosp Standard using trace metrics and supporting evidence."
+      },
+      "type": "pipeline_definition",
+      "steps": {
+        "__synthesize_summary__": {
+          "title": {
+            "zh-CN": "洞见摘要",
+            "en": "Insight Summary"
+          },
+          "columns": {},
+          "synthesizeLabels": {}
+        },
+        "root": {
+          "title": {
+            "zh-CN": "标准 Android 窗口",
+            "en": "Pipeline Aosp Standard"
+          },
+          "columns": {},
+          "synthesizeLabels": {}
+        }
+      }
+    },
     "pipeline_camera_pipeline": {
       "displayName": {
         "zh-CN": "相机管线",
@@ -30043,6 +31697,35 @@
           "title": {
             "zh-CN": "管线ComposeStandard",
             "en": "Jetpack Compose (Standard)"
+          },
+          "columns": {},
+          "synthesizeLabels": {}
+        }
+      }
+    },
+    "pipeline_flutter_surfaceview": {
+      "displayName": {
+        "zh-CN": "Flutter SurfaceView 输出",
+        "en": "Pipeline Flutter Surfaceview"
+      },
+      "description": {
+        "zh-CN": "Flutter raster 路径向独立 SurfaceView 提交图像。",
+        "en": "Analyzes Pipeline Flutter Surfaceview using trace metrics and supporting evidence."
+      },
+      "type": "pipeline_definition",
+      "steps": {
+        "__synthesize_summary__": {
+          "title": {
+            "zh-CN": "洞见摘要",
+            "en": "Insight Summary"
+          },
+          "columns": {},
+          "synthesizeLabels": {}
+        },
+        "root": {
+          "title": {
+            "zh-CN": "Flutter SurfaceView 输出",
+            "en": "Pipeline Flutter Surfaceview"
           },
           "columns": {},
           "synthesizeLabels": {}
@@ -30495,6 +32178,35 @@
         }
       }
     },
+    "pipeline_surfaceview": {
+      "displayName": {
+        "zh-CN": "独立 SurfaceView 输出",
+        "en": "Pipeline Surfaceview"
+      },
+      "description": {
+        "zh-CN": "生产者向目标应用的独立 SurfaceView 提交内容。",
+        "en": "Analyzes Pipeline Surfaceview using trace metrics and supporting evidence."
+      },
+      "type": "pipeline_definition",
+      "steps": {
+        "__synthesize_summary__": {
+          "title": {
+            "zh-CN": "洞见摘要",
+            "en": "Insight Summary"
+          },
+          "columns": {},
+          "synthesizeLabels": {}
+        },
+        "root": {
+          "title": {
+            "zh-CN": "独立 SurfaceView 输出",
+            "en": "Pipeline Surfaceview"
+          },
+          "columns": {},
+          "synthesizeLabels": {}
+        }
+      }
+    },
     "pipeline_surfaceview_blast": {
       "displayName": {
         "zh-CN": "管线SurfaceviewBlast",
@@ -30611,6 +32323,35 @@
         }
       }
     },
+    "pipeline_video_playback": {
+      "displayName": {
+        "zh-CN": "视频播放输出",
+        "en": "Pipeline Video Playback"
+      },
+      "description": {
+        "zh-CN": "解码器输出视频帧，沿目标视频层追踪 SurfaceFlinger 消费。合成方式需查看该层逐帧的合成记录。",
+        "en": "Analyzes Pipeline Video Playback using trace metrics and supporting evidence."
+      },
+      "type": "pipeline_definition",
+      "steps": {
+        "__synthesize_summary__": {
+          "title": {
+            "zh-CN": "洞见摘要",
+            "en": "Insight Summary"
+          },
+          "columns": {},
+          "synthesizeLabels": {}
+        },
+        "root": {
+          "title": {
+            "zh-CN": "视频播放输出",
+            "en": "Pipeline Video Playback"
+          },
+          "columns": {},
+          "synthesizeLabels": {}
+        }
+      }
+    },
     "pipeline_vulkan_native": {
       "displayName": {
         "zh-CN": "管线VulkanNative",
@@ -30646,7 +32387,7 @@
         "en": "WebView GL Functor"
       },
       "description": {
-        "zh-CN": "传统 WebView 渲染，App RenderThread 同步等待",
+        "zh-CN": "WebView GLES/Vulkan functor 在宿主 RenderThread 消费网页资源并绘制",
         "en": "Analyzes Pipeline Webview Gl Functor using trace metrics and supporting evidence."
       },
       "type": "pipeline_definition",
@@ -30675,7 +32416,7 @@
         "en": "WebView Surface Control"
       },
       "description": {
-        "zh-CN": "现代 WebView + Viz/OOP-R，独立合成",
+        "zh-CN": "WebView 媒体/overlay 的独立 SurfaceControl，网页主体仍可经宿主 functor",
         "en": "Analyzes Pipeline Webview Surface Control using trace metrics and supporting evidence."
       },
       "type": "pipeline_definition",
@@ -32000,7 +33741,7 @@
         },
         "layer_signals": {
           "title": {
-            "zh-CN": "Layer 信号",
+            "zh-CN": "目标图层与缓冲区",
             "en": "Layer Signals"
           },
           "columns": {},
@@ -32079,7 +33820,7 @@
         },
         "score_pipelines": {
           "title": {
-            "zh-CN": "管线类型评分",
+            "zh-CN": "候选特征评分",
             "en": "Score Pipelines"
           },
           "columns": {},
@@ -32307,6 +34048,258 @@
             "en": "Rn Fabric Render Jank"
           },
           "columns": {},
+          "synthesizeLabels": {}
+        }
+      }
+    },
+    "runnable_cpu_occupancy_in_range": {
+      "displayName": {
+        "zh-CN": "Runnable 等待期间目标 CPU 的占用者",
+        "en": "Occupants of the waited-for CPU during Runnable waits"
+      },
+      "description": {
+        "zh-CN": "目标线程 R/R+ 等待期间，其随后运行的 CPU 上实际运行的任务、idle 与未覆盖时间；观测不等于抢占原因",
+        "en": "Tasks, idle and uncovered time on the CPU each target thread later ran on, during its R/R+ waits; an observation, not a preemption cause"
+      },
+      "type": "atomic",
+      "steps": {
+        "__synthesize_summary__": {
+          "title": {
+            "zh-CN": "洞见摘要",
+            "en": "Insight Summary"
+          },
+          "columns": {},
+          "synthesizeLabels": {}
+        },
+        "root": {
+          "title": {
+            "zh-CN": "Runnable 等待期间目标 CPU 的占用者",
+            "en": "Occupants of the waited-for CPU during Runnable waits"
+          },
+          "columns": {
+            "window_id": {
+              "label": {
+                "zh-CN": "WindowId",
+                "en": "window_id"
+              }
+            },
+            "window_start_ts": {
+              "label": {
+                "zh-CN": "WindowStartTs",
+                "en": "window_start_ts"
+              }
+            },
+            "window_end_ts": {
+              "label": {
+                "zh-CN": "WindowEndTs",
+                "en": "window_end_ts"
+              }
+            },
+            "window_dur_ns": {
+              "label": {
+                "zh-CN": "WindowDurns",
+                "en": "window_dur_ns"
+              }
+            },
+            "upid": {
+              "label": {
+                "zh-CN": "UPID",
+                "en": "upid"
+              }
+            },
+            "pid": {
+              "label": {
+                "zh-CN": "PID",
+                "en": "pid"
+              }
+            },
+            "process_name": {
+              "label": {
+                "zh-CN": "进程Name",
+                "en": "process_name"
+              }
+            },
+            "utid": {
+              "label": {
+                "zh-CN": "UTID",
+                "en": "utid"
+              }
+            },
+            "tid": {
+              "label": {
+                "zh-CN": "TID",
+                "en": "tid"
+              }
+            },
+            "thread_name": {
+              "label": {
+                "zh-CN": "线程Name",
+                "en": "thread_name"
+              }
+            },
+            "role": {
+              "label": {
+                "zh-CN": "Role",
+                "en": "role"
+              }
+            },
+            "runnable_ns": {
+              "label": {
+                "zh-CN": "Runnablens",
+                "en": "runnable_ns"
+              }
+            },
+            "targets_with_runnable": {
+              "label": {
+                "zh-CN": "TargetsWithRunnable",
+                "en": "targets_with_runnable"
+              }
+            },
+            "targets_omitted": {
+              "label": {
+                "zh-CN": "TargetsOmitted",
+                "en": "targets_omitted"
+              }
+            },
+            "ucpu": {
+              "label": {
+                "zh-CN": "Ucpu",
+                "en": "ucpu"
+              }
+            },
+            "cpu": {
+              "label": {
+                "zh-CN": "CPU",
+                "en": "cpu"
+              }
+            },
+            "cpu_basis": {
+              "label": {
+                "zh-CN": "CPUBasis",
+                "en": "cpu_basis"
+              }
+            },
+            "cpu_runnable_ns": {
+              "label": {
+                "zh-CN": "CPURunnablens",
+                "en": "cpu_runnable_ns"
+              }
+            },
+            "cpu_segment_count": {
+              "label": {
+                "zh-CN": "CPUSegmentCount",
+                "en": "cpu_segment_count"
+              }
+            },
+            "idle_ns": {
+              "label": {
+                "zh-CN": "Idlens",
+                "en": "idle_ns"
+              }
+            },
+            "unattributed_ns": {
+              "label": {
+                "zh-CN": "Unattributedns",
+                "en": "unattributed_ns"
+              }
+            },
+            "occupant_kind": {
+              "label": {
+                "zh-CN": "OccupantKind",
+                "en": "occupant_kind"
+              }
+            },
+            "occupant_rank": {
+              "label": {
+                "zh-CN": "OccupantRank",
+                "en": "occupant_rank"
+              }
+            },
+            "occupant_utid": {
+              "label": {
+                "zh-CN": "OccupantUTID",
+                "en": "occupant_utid"
+              }
+            },
+            "occupant_tid": {
+              "label": {
+                "zh-CN": "OccupantTID",
+                "en": "occupant_tid"
+              }
+            },
+            "occupant_thread_name": {
+              "label": {
+                "zh-CN": "Occupant线程Name",
+                "en": "occupant_thread_name"
+              }
+            },
+            "occupant_upid": {
+              "label": {
+                "zh-CN": "OccupantUPID",
+                "en": "occupant_upid"
+              }
+            },
+            "occupant_pid": {
+              "label": {
+                "zh-CN": "OccupantPID",
+                "en": "occupant_pid"
+              }
+            },
+            "occupant_process_name": {
+              "label": {
+                "zh-CN": "Occupant进程Name",
+                "en": "occupant_process_name"
+              }
+            },
+            "occupant_is_kernel": {
+              "label": {
+                "zh-CN": "OccupantIsKernel",
+                "en": "occupant_is_kernel"
+              }
+            },
+            "occupant_count": {
+              "label": {
+                "zh-CN": "OccupantCount",
+                "en": "occupant_count"
+              }
+            },
+            "occupied_ns": {
+              "label": {
+                "zh-CN": "Occupiedns",
+                "en": "occupied_ns"
+              }
+            },
+            "segment_count": {
+              "label": {
+                "zh-CN": "SegmentCount",
+                "en": "segment_count"
+              }
+            },
+            "share_of_runnable": {
+              "label": {
+                "zh-CN": "ShareOfRunnable",
+                "en": "share_of_runnable"
+              }
+            },
+            "occupancy_evidence": {
+              "label": {
+                "zh-CN": "OccupancyEvidence",
+                "en": "occupancy_evidence"
+              }
+            },
+            "kernel_thread_source": {
+              "label": {
+                "zh-CN": "Kernel线程Source",
+                "en": "kernel_thread_source"
+              }
+            },
+            "evidence_scope": {
+              "label": {
+                "zh-CN": "EvidenceScope",
+                "en": "evidence_scope"
+              }
+            }
+          },
           "synthesizeLabels": {}
         }
       }
@@ -34272,6 +36265,14 @@
           "columns": {},
           "synthesizeLabels": {}
         },
+        "system_runnable_cpu_occupancy": {
+          "title": {
+            "zh-CN": "Runnable 等待期间目标 CPU 占用",
+            "en": "System Runnable CPU Occupancy"
+          },
+          "columns": {},
+          "synthesizeLabels": {}
+        },
         "system_task_handoffs": {
           "title": {
             "zh-CN": "目标任务调度交接",
@@ -34452,7 +36453,7 @@
             },
             "frame_timeline_to_buffer_tx_ratio": {
               "label": {
-                "zh-CN": "FrameTimeline/BufferTX 帧数比",
+                "zh-CN": "FrameTimeline事件/BufferTX接收更新比（启发式）",
                 "en": "Frame Timeline To Buffer Tx Ratio"
               }
             },
@@ -34932,7 +36933,7 @@
         },
         "buffer_tx_coverage_probe": {
           "title": {
-            "zh-CN": "BufferTX / FrameTimeline 覆盖探针",
+            "zh-CN": "BufferTX / FrameTimeline 来源事件探针",
             "en": "Buffer Tx Coverage Probe"
           },
           "columns": {},
@@ -34940,19 +36941,37 @@
         },
         "buffer_tx_performance_fallback": {
           "title": {
-            "zh-CN": "滑动帧率概览（BufferTX 回退）",
+            "zh-CN": "BufferTX 接收更新概览（帧指标不可用）",
             "en": "Buffer Tx Performance Fallback"
           },
           "columns": {
+            "received_buffer_updates": {
+              "label": {
+                "zh-CN": "BufferTX 接收更新数",
+                "en": "Received Buffer Updates"
+              }
+            },
+            "received_update_rate_hz": {
+              "label": {
+                "zh-CN": "接收更新速率",
+                "en": "Received Update Rate Hz"
+              }
+            },
+            "received_update_span_ns": {
+              "label": {
+                "zh-CN": "接收更新观测时长",
+                "en": "Received Update Span ns"
+              }
+            },
             "total_frames": {
               "label": {
-                "zh-CN": "BufferTX 产出帧",
+                "zh-CN": "总帧数（未测量）",
                 "en": "Total Frames"
               }
             },
             "actual_fps": {
               "label": {
-                "zh-CN": "实际 FPS",
+                "zh-CN": "实际 FPS（未测量）",
                 "en": "Actual FPS"
               }
             },
@@ -34970,7 +36989,7 @@
             },
             "fps_source": {
               "label": {
-                "zh-CN": "帧率来源",
+                "zh-CN": "兼容来源标识",
                 "en": "FPS Source"
               }
             },
@@ -34988,8 +37007,20 @@
             },
             "frame_timeline_to_buffer_tx_ratio": {
               "label": {
-                "zh-CN": "FrameTimeline/BufferTX 帧数比",
+                "zh-CN": "来源事件数比（兼容字段）",
                 "en": "Frame Timeline To Buffer Tx Ratio"
+              }
+            },
+            "source_event_ratio": {
+              "label": {
+                "zh-CN": "FrameTimeline事件/BufferTX接收更新比（启发式）",
+                "en": "Source Event Ratio"
+              }
+            },
+            "source_event_ratio_status": {
+              "label": {
+                "zh-CN": "来源事件比较范围",
+                "en": "Source Event Ratio Status"
               }
             },
             "coverage_status": {
@@ -35018,16 +37049,16 @@
             }
           },
           "synthesizeLabels": {
-            "field:total_frames": {
-              "zh-CN": "BufferTX 产出帧",
-              "en": "Total Frames"
+            "field:received_buffer_updates": {
+              "zh-CN": "BufferTX 接收更新数",
+              "en": "Received Buffer Updates"
             },
-            "field:actual_fps": {
-              "zh-CN": "平均 FPS",
-              "en": "Actual FPS"
+            "field:received_update_rate_hz": {
+              "zh-CN": "接收更新速率(Hz)",
+              "en": "Received Update Rate Hz"
             },
             "field:fps_source": {
-              "zh-CN": "帧率来源",
+              "zh-CN": "兼容来源标识",
               "en": "FPS Source"
             },
             "field:duration_sec": {
@@ -35042,9 +37073,9 @@
               "zh-CN": "FrameTimeline 覆盖状态",
               "en": "Coverage Status"
             },
-            "field:frame_timeline_to_buffer_tx_ratio": {
-              "zh-CN": "FrameTimeline 覆盖率",
-              "en": "Frame Timeline To Buffer Tx Ratio"
+            "field:source_event_ratio": {
+              "zh-CN": "来源事件数比（启发式）",
+              "en": "Source Event Ratio"
             },
             "field:vsync_source": {
               "zh-CN": "VSync 证据来源",
@@ -35086,6 +37117,93 @@
               "label": {
                 "zh-CN": "建议",
                 "en": "Suggestion"
+              }
+            }
+          },
+          "synthesizeLabels": {}
+        },
+        "flutter_swap_touch_gaps": {
+          "title": {
+            "zh-CN": "Flutter 换帧间隔与触摸边界",
+            "en": "Flutter swap gaps and touch boundaries"
+          },
+          "columns": {
+            "process_name": {
+              "label": {
+                "zh-CN": "进程",
+                "en": "Process Name"
+              }
+            },
+            "swap_count": {
+              "label": {
+                "zh-CN": "换帧次数",
+                "en": "Swap count"
+              }
+            },
+            "complete_contacts": {
+              "label": {
+                "zh-CN": "已配对触摸",
+                "en": "Paired touch contacts"
+              }
+            },
+            "gap_budget_ns": {
+              "label": {
+                "zh-CN": "间隔阈值（1.5 倍 VSync）",
+                "en": "Gap threshold (1.5x VSync)"
+              }
+            },
+            "gap_class": {
+              "label": {
+                "zh-CN": "触摸时间归类",
+                "en": "Touch timing classification"
+              }
+            },
+            "gaps": {
+              "label": {
+                "zh-CN": "间隔数",
+                "en": "Gaps"
+              }
+            },
+            "max_gap_ns": {
+              "label": {
+                "zh-CN": "最长完整换帧间隔",
+                "en": "Longest full swap gap"
+              }
+            },
+            "max_touch_overlap_ns": {
+              "label": {
+                "zh-CN": "最长连续触摸内间隔",
+                "en": "Longest gap within a single touch"
+              }
+            },
+            "touch_over_budget_gaps": {
+              "label": {
+                "zh-CN": "触摸内超预算间隔数",
+                "en": "Over-budget gaps during touch"
+              }
+            },
+            "between_contact_gaps": {
+              "label": {
+                "zh-CN": "手势间及起手间隔数",
+                "en": "Gaps between contacts or at touch onset"
+              }
+            },
+            "unresolved_touch_gaps": {
+              "label": {
+                "zh-CN": "触摸状态未知间隔数",
+                "en": "Gaps with unresolved touch state"
+              }
+            },
+            "longest_touch_gap_ns": {
+              "label": {
+                "zh-CN": "触摸内最长超预算间隔",
+                "en": "Longest over-budget interval within touch"
+              }
+            },
+            "longest_unresolved_gap_ns": {
+              "label": {
+                "zh-CN": "触摸状态未知的最长间隔",
+                "en": "Longest gap with unresolved touch state"
               }
             }
           },
@@ -35258,6 +37376,12 @@
                 "en": "Move Events"
               }
             },
+            "move_event_source": {
+              "label": {
+                "zh-CN": "MOVE事件来源",
+                "en": "MOVE event source"
+              }
+            },
             "frame_matched_events": {
               "label": {
                 "zh-CN": "关联帧事件",
@@ -35397,14 +37521,14 @@
             },
             "real_jank_count": {
               "label": {
-                "zh-CN": "实际掉帧",
-                "en": "Real Jank Count"
+                "zh-CN": "Skill 混合掉帧帧数",
+                "en": "Skill hybrid jank frame count"
               }
             },
             "false_positive": {
               "label": {
-                "zh-CN": "假阳性",
-                "en": "False Positive"
+                "zh-CN": "混合口径未计入的标签帧",
+                "en": "Tagged frames excluded by the hybrid rule"
               }
             },
             "total_dur": {
@@ -35433,7 +37557,7 @@
             },
             "frame_timeline_to_buffer_tx_ratio": {
               "label": {
-                "zh-CN": "FrameTimeline/BufferTX 帧数比",
+                "zh-CN": "FrameTimeline事件/BufferTX接收更新比（启发式）",
                 "en": "Frame Timeline To Buffer Tx Ratio"
               }
             },
@@ -36234,14 +38358,14 @@
             },
             "perceived_jank_frames": {
               "label": {
-                "zh-CN": "感知掉帧",
-                "en": "Perceived Jank Frames"
+                "zh-CN": "Skill 感知掉帧（混合信号）",
+                "en": "Skill perceived jank (hybrid signal)"
               }
             },
             "jank_rate": {
               "label": {
-                "zh-CN": "感知掉帧率",
-                "en": "Jank Rate"
+                "zh-CN": "Skill 感知掉帧率（混合信号）",
+                "en": "Skill perceived jank rate (hybrid signal)"
               }
             },
             "buffer_stuffing_frames": {
@@ -36297,12 +38421,6 @@
                 "zh-CN": "呈现间隔来源",
                 "en": "Present Interval Source"
               }
-            },
-            "rating": {
-              "label": {
-                "zh-CN": "评级",
-                "en": "Rating"
-              }
             }
           },
           "synthesizeLabels": {
@@ -36311,8 +38429,8 @@
               "en": "Total Frames"
             },
             "field:perceived_jank_frames": {
-              "zh-CN": "感知掉帧",
-              "en": "Perceived Jank Frames"
+              "zh-CN": "Skill 感知掉帧（混合信号）",
+              "en": "Skill perceived jank (hybrid signal)"
             },
             "field:buffer_stuffing_frames": {
               "zh-CN": "BufferStuffing帧",
@@ -36342,7 +38460,7 @@
         },
         "root_cause_classification": {
           "title": {
-            "zh-CN": "🎯 分析结论",
+            "zh-CN": "掉帧相关观测",
             "en": "Root Cause Classification"
           },
           "columns": {
@@ -36489,13 +38607,13 @@
             },
             "janky_count": {
               "label": {
-                "zh-CN": "感知掉帧",
+                "zh-CN": "Skill 感知掉帧（混合信号）",
                 "en": "Janky Count"
               }
             },
             "jank_rate": {
               "label": {
-                "zh-CN": "感知掉帧率",
+                "zh-CN": "Skill 感知掉帧率（混合信号）",
                 "en": "Jank Rate"
               }
             },
@@ -36552,8 +38670,8 @@
         },
         "smoothness_basis": {
           "title": {
-            "zh-CN": "流畅度口径：呈现间隔 vs 帧时长 vs Buffer Stuffing",
-            "en": "Smoothness basis: present gaps vs frame duration vs Buffer Stuffing"
+            "zh-CN": "流畅度评级与口径对照",
+            "en": "Smoothness rating and measurement bases"
           },
           "columns": {
             "process_name": {
@@ -36578,6 +38696,66 @@
               "label": {
                 "zh-CN": "流畅度判定依据",
                 "en": "Smoothness verdict basis"
+              }
+            },
+            "primary_layer": {
+              "label": {
+                "zh-CN": "主图层",
+                "en": "Primary layer"
+              }
+            },
+            "smoothness_rating": {
+              "label": {
+                "zh-CN": "呈现节奏评级（图层全区间）",
+                "en": "Presentation cadence rating across layer sessions"
+              }
+            },
+            "layer_frames": {
+              "label": {
+                "zh-CN": "图层全区间帧数",
+                "en": "Layer frames across sessions"
+              }
+            },
+            "layer_tagged_frames": {
+              "label": {
+                "zh-CN": "FrameTimeline 掉帧标签帧",
+                "en": "FrameTimeline jank-tagged frames"
+              }
+            },
+            "layer_tagged_pct": {
+              "label": {
+                "zh-CN": "FrameTimeline 掉帧标签率",
+                "en": "FrameTimeline jank-tag rate"
+              }
+            },
+            "layer_hybrid_frames": {
+              "label": {
+                "zh-CN": "Skill 感知掉帧（混合信号）",
+                "en": "Skill perceived jank (hybrid signal)"
+              }
+            },
+            "layer_hybrid_pct": {
+              "label": {
+                "zh-CN": "Skill 感知掉帧率（混合信号）",
+                "en": "Skill perceived jank rate (hybrid signal)"
+              }
+            },
+            "layer_present_gap_count": {
+              "label": {
+                "zh-CN": "图层呈现间隔数",
+                "en": "Layer present intervals"
+              }
+            },
+            "layer_over_budget_gaps": {
+              "label": {
+                "zh-CN": "图层超 1.5 倍预算间隔数",
+                "en": "Layer gaps over 1.5x budget"
+              }
+            },
+            "layer_over_budget_pct": {
+              "label": {
+                "zh-CN": "图层超 1.5 倍预算间隔率",
+                "en": "Layer gap rate over 1.5x budget"
               }
             },
             "cadence_metric": {
@@ -36739,6 +38917,14 @@
           "title": {
             "zh-CN": "窗口 CPU 系统上下文",
             "en": "System CPU Context"
+          },
+          "columns": {},
+          "synthesizeLabels": {}
+        },
+        "system_runnable_cpu_occupancy": {
+          "title": {
+            "zh-CN": "Runnable 等待期间目标 CPU 占用",
+            "en": "System Runnable CPU Occupancy"
           },
           "columns": {},
           "synthesizeLabels": {}
@@ -37575,8 +39761,68 @@
             },
             "original_type": {
               "label": {
-                "zh-CN": "原始类型",
-                "en": "Original Type"
+                "zh-CN": "Stdlib 类型",
+                "en": "Stdlib type"
+              }
+            },
+            "stdlib_platform_marker": {
+              "label": {
+                "zh-CN": "匹配的平台启动类型标记",
+                "en": "Matched platform startup type marker"
+              }
+            },
+            "classification_basis": {
+              "label": {
+                "zh-CN": "Skill 分类依据",
+                "en": "Skill classification basis"
+              }
+            },
+            "bind_application_dur_ms": {
+              "label": {
+                "zh-CN": "bindApplication 累计耗时",
+                "en": "bindApplication total duration"
+              }
+            },
+            "activity_start_dur_ms": {
+              "label": {
+                "zh-CN": "activityStart 累计耗时",
+                "en": "activityStart total duration"
+              }
+            },
+            "activity_resume_dur_ms": {
+              "label": {
+                "zh-CN": "activityResume 累计耗时",
+                "en": "activityResume total duration"
+              }
+            },
+            "bind_app_start_ts": {
+              "label": {
+                "zh-CN": "bindApplication 开始",
+                "en": "bindApplication start"
+              }
+            },
+            "bind_app_end_ts": {
+              "label": {
+                "zh-CN": "bindApplication 结束",
+                "en": "bindApplication end"
+              }
+            },
+            "process_start_ts": {
+              "label": {
+                "zh-CN": "进程创建时间",
+                "en": "Process creation time"
+              }
+            },
+            "process_first_state_ts": {
+              "label": {
+                "zh-CN": "进程首个线程状态观测",
+                "en": "First observed process thread state"
+              }
+            },
+            "first_state_before_start_ms": {
+              "label": {
+                "zh-CN": "首个状态早于启动",
+                "en": "First state before startup"
               }
             },
             "type_reclassified": {
@@ -40972,8 +43218,68 @@
             },
             "original_type": {
               "label": {
-                "zh-CN": "原始类型",
-                "en": "Original Type"
+                "zh-CN": "Stdlib 类型",
+                "en": "Stdlib type"
+              }
+            },
+            "stdlib_platform_marker": {
+              "label": {
+                "zh-CN": "匹配的平台启动类型标记",
+                "en": "Matched platform startup type marker"
+              }
+            },
+            "classification_basis": {
+              "label": {
+                "zh-CN": "Skill 分类依据",
+                "en": "Skill classification basis"
+              }
+            },
+            "bind_application_dur_ms": {
+              "label": {
+                "zh-CN": "bindApplication 累计耗时",
+                "en": "bindApplication total duration"
+              }
+            },
+            "activity_start_dur_ms": {
+              "label": {
+                "zh-CN": "activityStart 累计耗时",
+                "en": "activityStart total duration"
+              }
+            },
+            "activity_resume_dur_ms": {
+              "label": {
+                "zh-CN": "activityResume 累计耗时",
+                "en": "activityResume total duration"
+              }
+            },
+            "bind_app_start_ts": {
+              "label": {
+                "zh-CN": "bindApplication 开始",
+                "en": "bindApplication start"
+              }
+            },
+            "bind_app_end_ts": {
+              "label": {
+                "zh-CN": "bindApplication 结束",
+                "en": "bindApplication end"
+              }
+            },
+            "process_start_ts": {
+              "label": {
+                "zh-CN": "进程创建时间",
+                "en": "Process creation time"
+              }
+            },
+            "process_first_state_ts": {
+              "label": {
+                "zh-CN": "进程首个线程状态观测",
+                "en": "First observed process thread state"
+              }
+            },
+            "first_state_before_start_ms": {
+              "label": {
+                "zh-CN": "首个状态早于启动",
+                "en": "First state before startup"
               }
             },
             "type_reclassified": {
@@ -46274,6 +48580,12 @@
                 "en": "runnable_preempted_ns"
               }
             },
+            "runnable_non_preempted_ns": {
+              "label": {
+                "zh-CN": "RunnableNonPreemptedns",
+                "en": "runnable_non_preempted_ns"
+              }
+            },
             "sleeping_ns": {
               "label": {
                 "zh-CN": "Sleepingns",
@@ -46963,7 +49275,7 @@
       },
       "description": {
         "zh-CN": "基于 Trace 指标与证据分析VsyncPeriod检测。",
-        "en": "Detect VSync period from trace data using median of VSYNC-sf intervals."
+        "en": "Detect VSync period from trace data using in-window VSync counter intervals."
       },
       "type": "atomic",
       "steps": {
@@ -47710,7 +50022,7 @@
         "en": "Webview Drawfunctor Jank Chain"
       },
       "description": {
-        "zh-CN": "关联 WebView/Chromium JS 长任务、GL Functor 绘制和宿主帧掉帧窗口",
+        "zh-CN": "关联 WebView/Chromium JS 工作、GLES/Vulkan functor 阶段与宿主帧重叠；事件次数不等于显示帧数，重叠不单独证明因果",
         "en": "Analyzes Webview Drawfunctor Jank Chain using trace metrics and supporting evidence."
       },
       "type": "composite",
@@ -47824,7 +50136,7 @@
             },
             "slice_count": {
               "label": {
-                "zh-CN": "次数",
+                "zh-CN": "事件次数（非显示帧数）",
                 "en": "Slice Count"
               }
             },

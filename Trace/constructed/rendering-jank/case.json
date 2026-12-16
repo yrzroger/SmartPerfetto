@@ -50,7 +50,7 @@
     "generator_version": 1,
     "seed": "rendering-jank-v1",
     "output": "Trace/.generated/constructed/rendering-jank/trace.pftrace",
-    "runtime_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d"
+    "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
   },
   "coverage": {
     "skills": [
@@ -158,12 +158,14 @@
         "required_steps": [
           "apply_transaction_summary",
           "queue_to_transaction_delay",
-          "per_layer_transactions"
+          "per_layer_transactions",
+          "buffer_tx_pending_observations"
         ],
         "required_sql_steps": [
           "apply_transaction_summary",
           "queue_to_transaction_delay",
-          "per_layer_transactions"
+          "per_layer_transactions",
+          "buffer_tx_pending_observations"
         ],
         "forced_sql_steps": [],
         "isolated_sql_probes": [],
@@ -174,9 +176,29 @@
           "total_set_transaction_state",
           "total_blast_bq",
           "total_queue_buffer",
-          "avg_apply_to_latch_ms"
+          "avg_apply_to_latch_ms",
+          "pairing_status",
+          "sf_event_scope",
+          "app_event_scope"
         ],
-        "required_marker": "SmartPerfetto::CASE::rendering-jank"
+        "required_marker": "SmartPerfetto::CASE::rendering-jank",
+        "assertions": [
+          {
+            "column": "avg_apply_to_latch_ms",
+            "operator": "eq",
+            "value": null
+          },
+          {
+            "column": "pairing_status",
+            "operator": "eq",
+            "value": "unsupported_missing_identity"
+          },
+          {
+            "column": "sf_event_scope",
+            "operator": "eq",
+            "value": "global_surfaceflinger"
+          }
+        ]
       },
       {
         "id": "execute-choreographer_module",
@@ -1039,21 +1061,21 @@
         "parameters": {},
         "required_steps": [
           "score_pipelines",
+          "layer_signals",
           "determine_pipeline",
           "subvariants",
           "trace_requirements",
           "active_rendering_processes",
-          "layer_signals",
           "extra_rhythm_signals",
           "bufferqueue_path_signals"
         ],
         "required_sql_steps": [
           "score_pipelines",
+          "layer_signals",
           "determine_pipeline",
           "subvariants",
           "trace_requirements",
           "active_rendering_processes",
-          "layer_signals",
           "extra_rhythm_signals",
           "bufferqueue_path_signals"
         ],
@@ -1065,13 +1087,37 @@
           "primary_pipeline_id",
           "primary_rendering_type_id",
           "primary_confidence",
+          "primary_basis",
+          "target_process",
+          "hwui_draw_frames",
+          "host_submissions",
+          "surfaceview_submissions",
+          "texture_submissions",
+          "sf_host_frames",
+          "sf_surfaceview_frames",
+          "sf_surface_latches",
+          "camera_latches",
+          "video_latches",
+          "webview_draw_frames",
           "candidates_list",
           "rendering_type_candidates_list",
           "related_rendering_type_candidates_list",
           "features_list",
           "doc_path"
         ],
-        "required_marker": "SmartPerfetto::CASE::rendering-jank"
+        "required_marker": "SmartPerfetto::CASE::rendering-jank",
+        "assertions": [
+          {
+            "column": "primary_pipeline_id",
+            "operator": "eq",
+            "value": "UNKNOWN"
+          },
+          {
+            "column": "primary_confidence",
+            "operator": "eq",
+            "value": 0
+          }
+        ]
       },
       {
         "id": "execute-rn_bridge_to_frame_jank",
@@ -1253,6 +1299,7 @@
           "performance_summary",
           "buffer_tx_performance_fallback",
           "smoothness_basis",
+          "flutter_swap_touch_gaps",
           "input_data_fallback_view",
           "input_data_check",
           "input_latency_summary",
@@ -1284,6 +1331,7 @@
           "performance_summary",
           "buffer_tx_performance_fallback",
           "smoothness_basis",
+          "flutter_swap_touch_gaps",
           "input_data_fallback_view",
           "input_data_check",
           "input_latency_summary",
@@ -1462,7 +1510,10 @@
                 "target_process_status",
                 "frame_timeline_frames",
                 "buffer_tx_frames",
+                "received_buffer_updates",
                 "frame_timeline_to_buffer_tx_ratio",
+                "source_event_ratio",
+                "source_event_ratio_status",
                 "buffer_tx_track_id",
                 "frame_source_track",
                 "buffer_tx_effective_span_ns",
@@ -1489,6 +1540,21 @@
                 },
                 {
                   "column": "buffer_tx_status",
+                  "operator": "eq",
+                  "value": "unavailable_exact_upid"
+                },
+                {
+                  "column": "received_buffer_updates",
+                  "operator": "eq",
+                  "value": null
+                },
+                {
+                  "column": "source_event_ratio",
+                  "operator": "eq",
+                  "value": null
+                },
+                {
+                  "column": "source_event_ratio_status",
                   "operator": "eq",
                   "value": "unavailable_exact_upid"
                 },
@@ -2056,6 +2122,7 @@
           "performance_summary",
           "buffer_tx_performance_fallback",
           "smoothness_basis",
+          "flutter_swap_touch_gaps",
           "input_data_fallback_view",
           "input_data_check",
           "input_latency_summary",
@@ -2087,6 +2154,7 @@
           "performance_summary",
           "buffer_tx_performance_fallback",
           "smoothness_basis",
+          "flutter_swap_touch_gaps",
           "input_data_fallback_view",
           "input_data_check",
           "input_latency_summary",

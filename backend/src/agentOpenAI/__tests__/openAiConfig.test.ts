@@ -9,11 +9,18 @@ import path from 'path';
 import { createOpenAIEnv, getOpenAIRuntimeDiagnostics, loadOpenAIConfig } from '../openAiConfig';
 import { getProviderService, resetProviderService } from '../../services/providerManager';
 
+const SMARTPERFETTO_FINAL_SUBMISSION_ENV = 'SMARTPERFETTO_FINAL_SUBMISSION';
+const CONCLUSION_AUTHORING_ENV = 'SMARTPERFETTO_CONCLUSION_AUTHORING';
+
 const ORIGINAL_ENV = {
+  [SMARTPERFETTO_FINAL_SUBMISSION_ENV]: process.env[SMARTPERFETTO_FINAL_SUBMISSION_ENV],
+  [CONCLUSION_AUTHORING_ENV]: process.env[CONCLUSION_AUTHORING_ENV],
   PROVIDER_DATA_DIR_OVERRIDE: process.env.PROVIDER_DATA_DIR_OVERRIDE,
+  SMARTPERFETTO_LEGACY_AGENT_RUNTIME: process.env.SMARTPERFETTO_LEGACY_AGENT_RUNTIME,
   OPENAI_API_KEY: process.env.OPENAI_API_KEY,
   OPENAI_BASE_URL: process.env.OPENAI_BASE_URL,
   OPENAI_MAX_OUTPUT_TOKENS: process.env.OPENAI_MAX_OUTPUT_TOKENS,
+  OPENAI_ANALYSIS_REASONING_EFFORT: process.env.OPENAI_ANALYSIS_REASONING_EFFORT,
   OPENAI_MAX_TURNS: process.env.OPENAI_MAX_TURNS,
   OPENAI_QUICK_MAX_TURNS: process.env.OPENAI_QUICK_MAX_TURNS,
   OPENAI_FULL_REQUEST_TIMEOUT_MS: process.env.OPENAI_FULL_REQUEST_TIMEOUT_MS,
@@ -45,6 +52,11 @@ describe('createOpenAIEnv', () => {
     dir = path.join(os.tmpdir(), `openai-config-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
     await fsp.mkdir(dir, { recursive: true });
     process.env.PROVIDER_DATA_DIR_OVERRIDE = dir;
+    // The OpenAI engine runs only behind the hidden legacy opt-in.
+    process.env.SMARTPERFETTO_LEGACY_AGENT_RUNTIME = 'openai-agents-sdk';
+    delete process.env.OPENAI_ANALYSIS_REASONING_EFFORT;
+    delete process.env[SMARTPERFETTO_FINAL_SUBMISSION_ENV];
+    delete process.env[CONCLUSION_AUTHORING_ENV];
     resetProviderService();
   });
 
@@ -54,11 +66,42 @@ describe('createOpenAIEnv', () => {
     await fsp.rm(dir, { recursive: true, force: true });
   });
 
+  it.each(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])(
+    'captures explicit analysis effort %s without changing the selected models', effort => {
+      process.env.OPENAI_ANALYSIS_REASONING_EFFORT = effort;
+      expect(loadOpenAIConfig(null).analysisReasoningEffort).toBe(effort);
+      expect(getOpenAIRuntimeDiagnostics(null).analysisReasoningEffort).toBe(effort);
+    });
+
+  it('keeps analysis effort absent by default', () => {
+    expect(loadOpenAIConfig(null).analysisReasoningEffort).toBeUndefined();
+  });
+
+  it.each([
+    [SMARTPERFETTO_FINAL_SUBMISSION_ENV, 'authored_claim_document_v1'],
+    [SMARTPERFETTO_FINAL_SUBMISSION_ENV, 'authored_claim_document_v2_dual'],
+    [SMARTPERFETTO_FINAL_SUBMISSION_ENV, 'PRIVATE_FINAL_MODE_CANARY'],
+    [CONCLUSION_AUTHORING_ENV, 'authoring_v2'],
+    [CONCLUSION_AUTHORING_ENV, 'PRIVATE_SYNTAX_CANARY'],
+  ])('ignores retired output selector %s=%s instead of failing the run', (name, value) => {
+    process.env[name] = value;
+    const config = loadOpenAIConfig(null);
+    expect(config).not.toHaveProperty('outputConfig');
+    expect(JSON.stringify(config)).not.toContain(value);
+  });
+
+  it.each(['', ' low', 'low ', 'LOW', 'PRIVATE_EFFORT_CANARY', 'ultra'])(
+    'rejects invalid analysis effort without reflecting its value', effort => {
+      process.env.OPENAI_ANALYSIS_REASONING_EFFORT = effort;
+      expect(() => loadOpenAIConfig(null)).toThrow(/^invalid_configuration:openai_analysis_reasoning_effort$/);
+    });
+
   it('isolates active provider env from unrelated global LLM credentials', () => {
     process.env.OPENAI_API_KEY = 'sk-global-openai';
     process.env.OPENAI_BASE_URL = 'https://global-openai.example/v1';
     process.env.ANTHROPIC_API_KEY = 'sk-global-anthropic';
     process.env.CLAUDE_MODEL = 'global-claude-model';
+    process.env.OPENAI_ANALYSIS_REASONING_EFFORT = 'PRIVATE_EFFORT_CANARY';
 
     const svc = getProviderService();
     const p = svc.create({
@@ -80,9 +123,12 @@ describe('createOpenAIEnv', () => {
     expect(env.OPENAI_API_KEY).toBeUndefined();
     expect(env.ANTHROPIC_API_KEY).toBeUndefined();
     expect(env.CLAUDE_MODEL).toBeUndefined();
+    expect(loadOpenAIConfig(p.id).analysisReasoningEffort).toBeUndefined();
   });
 
-  it('ignores an active Claude provider when resolving OpenAI env without an explicit providerId', () => {
+  it('ignores an active provider on another runtime when resolving OpenAI env without an explicit providerId', () => {
+    // The active provider runs on Pi (no legacy opt-in), so this engine's env ignores it.
+    delete process.env.SMARTPERFETTO_LEGACY_AGENT_RUNTIME;
     process.env.OPENAI_API_KEY = 'sk-global-openai';
     process.env.OPENAI_BASE_URL = 'https://global-openai.example/v1';
 
@@ -139,7 +185,7 @@ describe('createOpenAIEnv', () => {
     );
   });
 
-  it('throws instead of falling back when explicit providerId targets a Claude runtime', () => {
+  it('throws instead of falling back when explicit providerId runs on another runtime', () => {
     const svc = getProviderService();
     const p = svc.create({
       name: 'Claude Provider',
@@ -152,8 +198,9 @@ describe('createOpenAIEnv', () => {
       },
     });
 
+    delete process.env.SMARTPERFETTO_LEGACY_AGENT_RUNTIME;
     expect(() => createOpenAIEnv(p.id)).toThrow(
-      `Provider ${p.id} is configured for claude-agent-sdk, not openai-agents-sdk`,
+      `Provider ${p.id} is configured for pi-agent-core, not openai-agents-sdk`,
     );
   });
 

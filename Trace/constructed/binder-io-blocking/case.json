@@ -50,7 +50,7 @@
     "generator_version": 1,
     "seed": "binder-io-blocking-v1",
     "output": "Trace/.generated/constructed/binder-io-blocking/trace.pftrace",
-    "runtime_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d"
+    "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a"
   },
   "coverage": {
     "skills": [
@@ -123,6 +123,7 @@
           "init_cpu_topology",
           "get_anr_context",
           "anr_detection",
+          "anr_event_brief",
           "trigger_classification",
           "system_cpu_health",
           "memory_pressure",
@@ -136,6 +137,7 @@
         ],
         "required_sql_steps": [
           "anr_detection",
+          "anr_event_brief",
           "trigger_classification",
           "system_cpu_health",
           "memory_pressure",
@@ -147,6 +149,7 @@
           "top_cpu_processes"
         ],
         "forced_sql_steps": [
+          "anr_event_brief",
           "trigger_classification",
           "system_cpu_health",
           "memory_pressure",
@@ -192,9 +195,11 @@
           "timeout_ns",
           "timeout_ms",
           "timeout_source",
+          "timer_delay",
           "process_name",
           "upid",
-          "anr_type"
+          "anr_type",
+          "timer_delay_status"
         ],
         "required_marker": "SmartPerfetto::CASE::binder-io-blocking"
       },
@@ -291,13 +296,16 @@
           "process_name": "com.smartperfetto.fixture"
         },
         "required_steps": [
+          "analysis_window",
           "main_thread_state",
           "blocked_functions",
           "wakeup_chain",
           "binder_blocking",
+          "binder_pool_saturation",
           "lock_contention"
         ],
         "required_sql_steps": [
+          "analysis_window",
           "main_thread_state",
           "blocked_functions",
           "wakeup_chain",

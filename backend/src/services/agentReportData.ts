@@ -123,6 +123,7 @@ interface ReportResultLike {
   findings: Finding[];
   hypotheses: AgentDrivenReportData['hypotheses'];
   conclusion: string;
+  conclusionEvidence?: AnalysisResult['conclusionEvidence'];
   sceneTimeline?: AnalysisResult['sceneTimeline'];
   sceneReport?: AnalysisResult['sceneReport'];
   turnIntent?: AgentDrivenReportData['result']['turnIntent'];
@@ -147,6 +148,7 @@ interface ReportResultLike {
   terminationMessage?: string;
   analysisReceipt?: AgentDrivenReportData['result']['analysisReceipt'];
   uiActionProposals?: AgentDrivenReportData['result']['uiActionProposals'];
+  runSupplements?: AgentDrivenReportData['result']['runSupplements'];
 }
 
 export interface BuildAgentReportDataInput {

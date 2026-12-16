@@ -3,6 +3,7 @@
 // This file is part of SmartPerfetto. See LICENSE for details.
 
 import {resolveRuntimePerformanceRecorder} from './runtimePerformanceContext';
+import type {RuntimeModelCallStart} from './runtimePerformance';
 import type {ComplexityClassifierInput, QueryComplexity} from '../agentv3/types';
 import {buildAnalysisTurnIntentPrompt} from '../agentv3/queryComplexityPrompt';
 import {
@@ -20,12 +21,14 @@ import {currentRunManifestAttributionSink} from '../services/selfEvolution/runMa
 import type {AnalysisOptions} from '../agent/core/orchestratorTypes';
 import {resolveSceneProductScope} from '../agent/scene/sceneRuntimeBinding';
 import {SOURCE_NEEDS, type SourceNeed} from '../types/sourceNeed';
+import {parseStrictJsonObject} from '../utils/llmJson';
 
 const TASK_KINDS = ['acknowledgement', 'fact', 'investigation', 'comparison'] as const;
 const SCOPES = ['bounded_question', 'scene_wide'] as const;
 const COMPLEXITIES = ['quick', 'full'] as const;
 const DELIVERABLES = ['answer', 'report'] as const;
 const EVIDENCE_ACCESS = ['existing_only', 'read_new'] as const;
+const TARGET_USES = ['current_selection', 'other_target', 'unknown'] as const;
 
 /** The model supplies a decision, never the authority or status of that decision. */
 export interface AnalysisTurnIntentDecision {
@@ -36,6 +39,8 @@ export interface AnalysisTurnIntentDecision {
   recommendedComplexity: QueryComplexity;
   deliverable: typeof DELIVERABLES[number];
   evidenceAccess: typeof EVIDENCE_ACCESS[number];
+  /** Semantic use of the current selection; absence stays unknown and grants no acquisition authority. */
+  targetUse?: typeof TARGET_USES[number];
   /** Asked only when the run has source selected; absent otherwise or when the model omitted it. */
   sourceNeed?: SourceNeed;
   reason?: string;
@@ -52,8 +57,12 @@ export type AnalysisTurnIntent = Readonly<AnalysisTurnIntentDecision & {
 
 const OUTPUT_BYTE_LIMIT = 8192;
 const PROMPT_BYTE_LIMIT = 64 * 1024;
+// A whole-turn request with no frame, metric, comparison or selection qualifier.
+const WHOLE_SCROLLING_QUESTION = /^(?:应用(?:[\p{Script=Han}]{1,12}下)?滑动|(?:WebView\s*)?页面滑动|(?:视频)?信息流滑动|朋友圈应用)流畅吗[？?]\s*(?:如有卡顿[，,]?\s*请分析原因[。？?]?|渲染性能如何[？?]?)$/iu;
 
-function member<T extends string>(value: unknown, values: readonly T[]): value is T {
+const SHORT_SCROLLING_QUESTION = /^(?:(?:应用|页面)?滑动(?:卡顿吗|流畅吗|流畅度怎么样)|流畅度怎么样)[？?]?$/u;
+
+export function member<T extends string>(value: unknown, values: readonly T[]): value is T {
   return typeof value === 'string' && values.includes(value as T);
 }
 
@@ -63,20 +72,14 @@ export function parseAnalysisTurnIntentDecision(
   registry: ReadonlyStrategyRegistrySnapshot,
   options: {sourceSelected?: boolean} = {},
 ): AnalysisTurnIntentDecision | undefined {
-  if (Buffer.byteLength(text, 'utf8') > OUTPUT_BYTE_LIMIT) return undefined;
-  const trimmed = text.trim();
-  const fenced = /^```(?:json)?\s*\n([\s\S]*)\n```$/.exec(trimmed);
-  let value: Record<string, unknown>;
-  try {
-    const parsed: unknown = JSON.parse(fenced ? fenced[1] : trimmed);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
-    value = parsed as Record<string, unknown>;
-  } catch { return undefined; }
+  const value = parseStrictJsonObject(text, OUTPUT_BYTE_LIMIT);
+  if (!value) return undefined;
   const keys = ['schemaVersion', 'taskKind', 'sceneId', 'scope', 'recommendedComplexity', 'deliverable', 'evidenceAccess',
-    'reason', ...(options.sourceSelected ? ['sourceNeed'] : [])];
+    'reason', 'targetUse', ...(options.sourceSelected ? ['sourceNeed'] : [])];
   if (Object.keys(value).some(key => !keys.includes(key))) return undefined;
   // A missing source need leaves the rest of the decision valid; the depth then follows the budget.
   if (value.sourceNeed !== undefined && !member(value.sourceNeed, SOURCE_NEEDS)) return undefined;
+  if (value.targetUse !== undefined && !member(value.targetUse, TARGET_USES)) return undefined;
   const scene = typeof value.sceneId === 'string' ? registry.getStrategy(value.sceneId) : undefined;
   if (value.schemaVersion !== 1 || !scene || scene.strategyKind === 'contract_only'
     || !member(value.taskKind, TASK_KINDS) || !member(value.scope, SCOPES)
@@ -96,13 +99,14 @@ export function parseAnalysisTurnIntentDecision(
     recommendedComplexity: value.recommendedComplexity,
     deliverable: value.deliverable,
     evidenceAccess: value.evidenceAccess,
+    ...(value.targetUse === undefined ? {} : {targetUse: value.targetUse}),
     ...(value.sourceNeed === undefined ? {} : {sourceNeed: value.sourceNeed}),
     ...(value.reason === undefined ? {} : {reason: value.reason as string}),
   };
 }
 
 /** Whether a run's request selects source, which is when its intent judges the source need. */
-function analysisOptionsSelectSource(options: Pick<AnalysisOptions, 'codeAwareMode' | 'codebaseIds'> | undefined): boolean {
+export function analysisOptionsSelectSource(options: Pick<AnalysisOptions, 'codeAwareMode' | 'codebaseIds'> | undefined): boolean {
   return Boolean(options?.codeAwareMode && options.codeAwareMode !== 'off' && options.codebaseIds?.length);
 }
 
@@ -118,6 +122,8 @@ export interface AnalysisTurnIntentResolverInput {
   signal?: AbortSignal;
   deadlineMs: number;
   dispatch: (input: IntentTransportInput) => Promise<IntentTransportResult>;
+  /** Internal classifier configuration, for observation only; never selects a model or provider. */
+  modelCallAttribution?: Pick<RuntimeModelCallStart, 'model' | 'providerOrigin'>;
   /** Reuse this pin for all later strategy loads in the same run. */
   strategyRegistry?: ReadonlyStrategyRegistrySnapshot;
   template?: string;
@@ -133,6 +139,11 @@ export function createAnalysisTurnIntentResolver(input: AnalysisTurnIntentResolv
   resolve: () => Promise<AnalysisTurnIntent>;
 } {
   const {signal, deadlineMs, dispatch, evidenceAccessLimit} = input;
+  const {model, providerOrigin} = input.modelCallAttribution ?? {};
+  const modelCallAttribution = {
+    ...(typeof model === 'string' ? {model} : {}),
+    ...(typeof providerOrigin === 'string' ? {providerOrigin} : {}),
+  };
   const strategyRegistry = input.strategyRegistry ?? currentEffectiveRuntimeRegistrySnapshot()?.strategyRegistry
     ?? buildStrategyRegistrySnapshotFromDefinitions({definitions: getRegisteredScenes(), overlayGeneration: 'builtin'});
   const template = input.template ?? loadPromptTemplate('prompt-analysis-turn-intent');
@@ -140,6 +151,16 @@ export function createAnalysisTurnIntentResolver(input: AnalysisTurnIntentResolv
   const sceneIds = strategyRegistry.getAllStrategies()
     .filter(scene => scene.strategyKind !== 'contract_only').map(scene => scene.scene);
   const sourceSelected = analysisOptionsSelectSource(input.productRun?.options);
+  const query = context.query.trim();
+  // Short questions can refer back to a preceding investigation or a different selected scene.
+  const shortScrolling = (context.sceneType === 'general' || context.sceneType === 'scrolling')
+    && !context.historyContext && !context.previousQueries?.length && !context.hasExistingFindings
+    && SHORT_SCROLLING_QUESTION.test(query);
+  const scrolling = !context.hasSelectionContext && !context.hasReferenceTrace &&
+    (WHOLE_SCROLLING_QUESTION.test(query) || shortScrolling) ? strategyRegistry.getStrategy('scrolling') : undefined;
+  const scrollingScope = scrolling && scrolling.strategyKind !== 'contract_only' ? {
+    sceneId: scrolling.scene, taskKind: 'investigation', scope: 'scene_wide', deliverable: 'report',
+  } as const : undefined;
   const requiredProperties = {
     schemaVersion: {type: 'integer', const: 1},
     taskKind: {type: 'string', enum: TASK_KINDS},
@@ -155,7 +176,7 @@ export function createAnalysisTurnIntentResolver(input: AnalysisTurnIntentResolv
     type: 'object',
     additionalProperties: false,
     required: Object.keys(requiredProperties),
-    properties: {...requiredProperties, reason: {type: 'string', maxLength: 800}},
+    properties: {...requiredProperties, targetUse: {type: 'string', enum: TARGET_USES}, reason: {type: 'string', maxLength: 800}},
     allOf: [{
       if: {properties: {taskKind: {const: 'acknowledgement'}}},
       then: {properties: {scope: {const: 'bounded_question'}, recommendedComplexity: {const: 'quick'},
@@ -163,7 +184,7 @@ export function createAnalysisTurnIntentResolver(input: AnalysisTurnIntentResolv
         ...(sourceSelected ? {sourceNeed: {const: 'none'}} : {})}},
     }],
   };
-  const unavailable = (reason: NonNullable<AnalysisTurnIntent['unavailableReason']>): AnalysisTurnIntent => Object.freeze({
+  const unavailable = (reason: NonNullable<AnalysisTurnIntent['unavailableReason']>, useScrollingFallback = true): AnalysisTurnIntent => Object.freeze({
     schemaVersion: 1,
     status: 'unavailable',
     source: 'fallback',
@@ -172,6 +193,7 @@ export function createAnalysisTurnIntentResolver(input: AnalysisTurnIntentResolv
     scope: 'bounded_question',
     recommendedComplexity: 'quick',
     deliverable: 'answer',
+    ...(useScrollingFallback && scrollingScope ? {...scrollingScope, status: 'resolved' as const} : {}),
     evidenceAccess: evidenceAccessLimit ?? 'read_new',
     registryFingerprint: strategyRegistry.registryFingerprint,
     unavailableReason: reason,
@@ -180,8 +202,8 @@ export function createAnalysisTurnIntentResolver(input: AnalysisTurnIntentResolv
   let promise: Promise<AnalysisTurnIntent> | undefined;
   const resolve = () => promise ??= (async () => {
     throwIfCancelled();
-    if (!Number.isFinite(deadlineMs)) return unavailable('invalid_configuration');
-    if (Date.now() >= deadlineMs) return unavailable('timeout');
+    if (!Number.isFinite(deadlineMs)) return unavailable('invalid_configuration', false);
+    if (Date.now() >= deadlineMs) return unavailable('timeout', false);
     const product = input.productRun;
     if (product && resolveSceneProductScope(product.options, product)) {
       const scene = strategyRegistry.getStrategy('scene_reconstruction');
@@ -200,7 +222,7 @@ export function createAnalysisTurnIntentResolver(input: AnalysisTurnIntentResolv
     let result: IntentTransportResult;
     try {
       const recorder = resolveRuntimePerformanceRecorder(product?.options.runManifestAttributionSink, currentRunManifestAttributionSink());
-      result = await dispatchWithModelCallRecord(recorder, {purpose: 'classification'}, {prompt, systemPrompt: '', signal,
+      result = await dispatchWithModelCallRecord(recorder, {...modelCallAttribution, purpose: 'classification'}, {prompt, systemPrompt: '', signal,
         deadlineMs, outputByteLimit: OUTPUT_BYTE_LIMIT}, dispatch);
     } catch {
       throwIfCancelled();
@@ -213,6 +235,7 @@ export function createAnalysisTurnIntentResolver(input: AnalysisTurnIntentResolv
     if (!decision) return unavailable('invalid_response');
     return Object.freeze({
       ...decision,
+      ...(scrollingScope && decision.taskKind !== 'comparison' ? scrollingScope : {}),
       ...(evidenceAccessLimit ? {evidenceAccess: evidenceAccessLimit} : {}),
       status: 'resolved' as const,
       source: 'semantic' as const,

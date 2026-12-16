@@ -2,10 +2,12 @@
 // Copyright (C) 2024-2026 Gracker (Chris)
 // This file is part of SmartPerfetto. See LICENSE for details.
 
+import {ANALYSIS_OUTPUT_CONFIG} from '../../finalSubmissionConfig';
+import {randomUUID} from 'node:crypto';
 import type {OpenAIAgentConfig} from './openAiConfig';
 import {
   buildOpenAIChatCompletionsTokenLimit,
-  buildOpenAITextRequestPurposeOptions,
+  resolveOpenAITextRequestPurpose,
   isOpenAITextRequestPurpose,
   readOpenAIChatCompletionsOutput,
   type OpenAITextRequestPurpose,
@@ -19,9 +21,19 @@ import {
   type IntentTransportScope,
 } from '../../intentTransport';
 import {readChatCompletionStream, readResponsesStream} from './openAiIntentStream';
+import {createModelRequestMetricsFetch} from '../../modelRequestMetrics';
+import {withModelRequestPurpose} from '../../runtimePerformanceContext';
+import {buildRuntimeAppliedModelControls, buildRuntimeCommonModelConfig, buildRuntimeExecutionProfileObservation,
+  recordRuntimeFinalTransportEvent, runtimeObservationHash} from '../../runtimePerformance';
+import type {ModelEffectiveSettings, ResolveModelExecutionProfileInput} from '../../../services/providerManager/modelExecutionProfile';
+import type {ModelExecutionPolicyReceipt} from '../../modelExecutionPolicy';
+import {currentRunManifestAttributionSink} from '../../../services/selfEvolution/runManifestLifecycle';
 
 export interface OpenAiIntentTransportInput extends IntentTransportInput {
-  config: Pick<OpenAIAgentConfig, 'baseURL' | 'apiKey' | 'lightModel' | 'protocol'>;
+  config: Pick<OpenAIAgentConfig, 'baseURL' | 'apiKey' | 'lightModel' | 'protocol'> & Partial<OpenAIAgentConfig>;
+  authoredReasoning?: ModelEffectiveSettings['authoredReasoning'];
+  sdkIdentity?: ResolveModelExecutionProfileInput['sdk'];
+  onExecutionPolicy?: (receipt: ModelExecutionPolicyReceipt) => void;
   maxOutputTokens?: number;
   fetchImpl?: typeof fetch;
   purpose?: OpenAITextRequestPurpose;
@@ -53,6 +65,8 @@ function chatResult(body: Record<string, unknown>, input: OpenAiIntentTransportI
   }
   return intentTransportTextResult(output.text, input, {
     ...(typeof body.model === 'string' ? {actualModel: body.model} : {}),
+    ...(typeof body.model === 'string' && body.model.length > 0 && body.model.trim() === body.model
+      ? {modelSource: 'provider_reported' as const} : {}),
     finishReason: output.finishReason,
   });
 }
@@ -88,6 +102,8 @@ function responsesResult(body: Record<string, unknown>, input: OpenAiIntentTrans
   }
   return intentTransportTextResult(text.join(''), input, {
     ...(typeof body.model === 'string' ? {actualModel: body.model} : {}),
+    ...(typeof body.model === 'string' && body.model.length > 0 && body.model.trim() === body.model
+      ? {modelSource: 'provider_reported' as const} : {}),
     finishReason: body.status,
   });
 }
@@ -129,32 +145,53 @@ type ValidatedIntentConfig = {
   apiKey?: string;
   lightModel: string;
   protocol: 'chat_completions' | 'responses';
+  purpose?: OpenAITextRequestPurpose;
+  maxOutputTokens?: number;
+  url: URL;
+  execution: ReturnType<typeof resolveOpenAITextRequestPurpose>;
+  stageCallKey?: string;
 };
 
 /**
  * One request in the pinned native protocol; truncation never starts another
  * call. A transient provider failure (5xx, 408/425/429, a thrown connection
  * error, a stream closed before its terminal event) is retried once inside the
- * same deadline, so the single semantic-review call
- * per captured context survives endpoint hiccups without ever extending the
- * run budget.
+ * same deadline, so a single no-tool call survives endpoint hiccups without
+ * ever extending the run budget.
  */
 export function runOpenAiIntentTransport(input: OpenAiIntentTransportInput) {
   return runIntentTransport(input, async scope => {
     const {config} = input;
+    const maxOutputTokens = input.maxOutputTokens !== undefined ? input.maxOutputTokens : config.maxOutputTokens;
     if (!config.baseURL || !config.lightModel?.trim()
       || (input.purpose !== undefined && !isOpenAITextRequestPurpose(input.purpose))
-      || (input.maxOutputTokens !== undefined
-        && (!Number.isSafeInteger(input.maxOutputTokens) || input.maxOutputTokens <= 0))
+      || (maxOutputTokens !== undefined
+        && (!Number.isSafeInteger(maxOutputTokens) || maxOutputTokens <= 0))
       || (config.protocol !== 'chat_completions' && config.protocol !== 'responses')) {
       return {status: 'unavailable', reason: 'invalid_configuration'};
     }
-    const validated: ValidatedIntentConfig = {
-      baseURL: config.baseURL,
-      apiKey: config.apiKey,
-      lightModel: config.lightModel,
-      protocol: config.protocol,
-    };
+    let validated: ValidatedIntentConfig;
+    try {
+      const purpose = input.purpose;
+      const url = new URL(config.protocol === 'responses' ? 'responses' : 'chat/completions', config.baseURL.replace(/\/?$/, '/'));
+      const execution = resolveOpenAITextRequestPurpose({requestUrl: url, protocol: config.protocol,
+        model: config.lightModel, runtimeKind: 'openai-agents-sdk', purpose,
+        ...(purpose === 'continuation' ? {outputOnly: true} : {}),
+        sdkIdentity: input.sdkIdentity ?? {packageName: 'node:fetch', version: process.versions.node, adapterContractVersion: 'openai-text-http@1'},
+        sdkCapabilities: {surface: config.protocol === 'responses' ? 'openai_responses' : 'openai_chat',
+          thinking: 'optional', efforts: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+          reasoningRoundtrip: 'unknown', source: 'contract_test'},
+        effective: {authoredReasoning: input.authoredReasoning, maxOutputTokens,
+          maxTurns: config.maxTurns, quickMaxTurns: config.quickMaxTurns, quickTargetTurns: config.quickTargetTurns,
+          fullPerTurnMs: config.fullPathPerTurnMs, quickPerTurnMs: config.quickPathPerTurnMs,
+          fullRequestTimeoutMs: config.fullRequestTimeoutMs, streamIdleTimeoutMs: config.streamIdleTimeoutMs,
+          maxRunTimeoutMs: config.maxRunTimeoutMs, classifierTimeoutMs: config.classifierTimeoutMs,
+          maxHistoryBytes: config.maxHistoryBytes}});
+      validated = {baseURL: config.baseURL, apiKey: config.apiKey, lightModel: config.lightModel,
+        protocol: config.protocol, purpose, maxOutputTokens, url, execution};
+    } catch {return {status: 'unavailable', reason: 'invalid_configuration'};}
+    try {validated.stageCallKey = runtimeObservationHash(randomUUID());}
+    catch { /* Missing observation identity cannot refuse an otherwise valid request. */ }
     for (let attempt = 1; ; attempt++) {
       // A thrown fetch error (connection reset, gateway drop) is as transient
       // as a 5xx; runIntentTransport's outer catch would otherwise swallow it
@@ -187,11 +224,17 @@ async function dispatchOneRequest(
   config: ValidatedIntentConfig,
   scope: IntentTransportScope,
 ): Promise<IntentTransportResult> {
-  const endpoint = config.protocol === 'responses' ? 'responses' : 'chat/completions';
-  const url = new URL(endpoint, config.baseURL.replace(/\/?$/, '/'));
-  const purposeOptions = buildOpenAITextRequestPurposeOptions({requestUrl: url, protocol: config.protocol, purpose: input.purpose});
+  const {url, execution} = config;
+  const purposeOptions = execution.options;
   try {
-    input.observer?.reasoning?.('thinking' in purposeOptions || 'reasoning' in purposeOptions ? 'disabled' : 'provider_default');
+    if (execution.policy) input.onExecutionPolicy?.(execution.policy);
+  } catch { /* Policy observation never changes the request. */ }
+  try {
+    if (purposeOptions.thinking?.type === 'disabled' || purposeOptions.reasoning?.effort === 'none') input.observer?.reasoning?.('disabled');
+    else if (purposeOptions.thinking?.type === 'enabled' || purposeOptions.reasoning?.effort !== undefined) {
+      const effort = purposeOptions.reasoning_effort ?? purposeOptions.reasoning?.effort;
+      input.observer?.reasoning?.('enabled', effort);
+    } else input.observer?.reasoning?.('provider_default');
   } catch { /* Observers never change the request. */ }
   const body = config.protocol === 'responses' ? {
     model: config.lightModel,
@@ -199,23 +242,47 @@ async function dispatchOneRequest(
     input: [{role: 'user', content: input.prompt}],
     tools: [], store: false, stream: true,
     ...purposeOptions,
-    ...(input.maxOutputTokens !== undefined ? {max_output_tokens: input.maxOutputTokens} : {}),
+    ...(config.maxOutputTokens !== undefined ? {max_output_tokens: config.maxOutputTokens} : {}),
   } : {
     model: config.lightModel,
     messages: [{role: 'system', content: input.systemPrompt}, {role: 'user', content: input.prompt}],
     temperature: 0, stream: true,
     ...purposeOptions,
-    ...(input.maxOutputTokens !== undefined
-      ? buildOpenAIChatCompletionsTokenLimit(config.lightModel, input.maxOutputTokens) : {}),
+    ...(config.maxOutputTokens !== undefined
+      ? buildOpenAIChatCompletionsTokenLimit(config.lightModel, config.maxOutputTokens) : {}),
   };
-  const response = await (input.fetchImpl ?? fetch)(url, {
-    method: 'POST', signal: scope.signal,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(config.apiKey ? {Authorization: `Bearer ${config.apiKey}`} : {}),
-    },
-    body: JSON.stringify(body),
-  });
+  // Injected fetch owns its observation (the runtime fences it after compat).
+  // The standalone no-tool path uses the same final-body observer directly.
+  const response = await withModelRequestPurpose({purpose: config.purpose},
+    () => {
+      try {
+        const purpose = config.purpose;
+        if (purpose && config.stageCallKey) {
+          const commonConfig = buildRuntimeCommonModelConfig(input.config, {
+            runtime: 'openai-agents-sdk', sdk: execution.profile.sdk,
+          });
+          const profile = buildRuntimeExecutionProfileObservation(execution.profile, {role: 'stage_policy', purpose});
+          const appliedSettings = Object.fromEntries(Object.entries(body)
+            .filter(([key]) => !['messages', 'input', 'instructions'].includes(key)));
+          const controls = commonConfig && profile ? buildRuntimeAppliedModelControls({
+            requestedOutput: ANALYSIS_OUTPUT_CONFIG, commonConfig, appliedSettings, profiles: [profile],
+          }) : undefined;
+          if (controls) recordRuntimeFinalTransportEvent(currentRunManifestAttributionSink(), {
+            kind: 'stage_dispatch', stageCallKey: config.stageCallKey, purpose,
+            configuredModelHash: runtimeObservationHash(config.lightModel),
+            providerOriginHash: runtimeObservationHash(url.origin), controls,
+          });
+        }
+      } catch { /* Observe the built request without changing policy, retries or transport. */ }
+      return (input.fetchImpl ?? createModelRequestMetricsFetch(fetch))(url, {
+        method: 'POST', signal: scope.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          ...(config.apiKey ? {Authorization: `Bearer ${config.apiKey}`} : {}),
+        },
+        body: JSON.stringify(body),
+      });
+    });
   scope.throwIfInactive();
   if (!response.ok) return {status: 'unavailable', reason: 'provider_error',
     // Only 4xx/5xx carry triage value; anything else stays codeless so exact

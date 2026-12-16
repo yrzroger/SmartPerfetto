@@ -2,16 +2,13 @@
 // Copyright (C) 2024-2026 Gracker (Chris)
 // This file is part of SmartPerfetto. See LICENSE for details.
 
-import { DUAL_SURFACE_PROVIDER_TYPES } from '../services/providerManager/providerTypes';
+import { DUAL_SURFACE_PROVIDER_TYPES, PROVIDER_TYPES } from '../services/providerManager/providerTypes';
 import type { AgentRuntimeKind } from './runtimeKinds';
 import {
   CLAUDE_AGENT_RUNTIME_KIND,
   OPENAI_AGENT_RUNTIME_KIND,
-  OPENCODE_RUNTIME_KIND,
   PI_AGENT_CORE_RUNTIME_KIND,
-  QODER_AGENT_RUNTIME_KIND,
   isProductionAgentRuntimeKind,
-  listProductionRuntimeKinds,
 } from './runtimeKinds';
 import type {
   EngineCapabilities,
@@ -35,13 +32,16 @@ const OPENAI_PROVIDER_TYPES = [
   'custom',
 ] as const;
 
-const CUSTOM_ONLY_PROVIDER_TYPES = ['custom'] as const;
+// Pi resolves every provider type: a pi-ai catalog route where one keeps the
+// provider's endpoint, otherwise a model synthesized on the endpoint the
+// provider used before (services/providerManager/piProviderCatalog.ts).
+const PI_PROVIDER_TYPES = PROVIDER_TYPES;
 
 function createCapabilities<K extends AgentRuntimeKind>(
   kind: K,
   displayName: string,
-  {systemPromptDynamicBoundary = false, draftAnswerStreaming = false}:
-    {systemPromptDynamicBoundary?: boolean; draftAnswerStreaming?: boolean} = {},
+  {systemPromptDynamicBoundary = false, draftAnswerStreaming = false, runSupplement = false}:
+    {systemPromptDynamicBoundary?: boolean; draftAnswerStreaming?: boolean; runSupplement?: boolean} = {},
 ): RuntimeEngineDescriptor<K>['capabilities'] {
   return {
     kind,
@@ -50,6 +50,7 @@ function createCapabilities<K extends AgentRuntimeKind>(
     publicRuntime: true,
     promptCache: { systemPromptDynamicBoundary },
     draftAnswerStreaming,
+    runSupplement,
   };
 }
 
@@ -103,8 +104,8 @@ export const PRODUCTION_RUNTIME_DESCRIPTORS = [
     displayName: 'Pi Agent Core',
     production: true,
     publicRuntime: true,
-    providerTypes: CUSTOM_ONLY_PROVIDER_TYPES,
-    capabilities: createCapabilities(PI_AGENT_CORE_RUNTIME_KIND, 'Pi Agent Core'),
+    providerTypes: PI_PROVIDER_TYPES,
+    capabilities: createCapabilities(PI_AGENT_CORE_RUNTIME_KIND, 'Pi Agent Core', {draftAnswerStreaming: true, runSupplement: true}),
     createOrchestrator: input => {
       // eslint-disable-next-line @typescript-eslint/no-var-requires
       const { createPiAgentCoreRuntime } = require('./engines/pi/piAgentCoreRuntime') as typeof import('./engines/pi/piAgentCoreRuntime');
@@ -116,47 +117,10 @@ export const PRODUCTION_RUNTIME_DESCRIPTORS = [
       return getPiAgentCoreRuntimeDiagnostics(env, kind);
     },
   },
-  {
-    kind: OPENCODE_RUNTIME_KIND,
-    displayName: 'OpenCode',
-    production: true,
-    publicRuntime: true,
-    providerTypes: CUSTOM_ONLY_PROVIDER_TYPES,
-    capabilities: createCapabilities(OPENCODE_RUNTIME_KIND, 'OpenCode'),
-    createOrchestrator: input => {
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      const { OpenCodeRuntime } = require('./engines/opencode/openCodeRuntime') as typeof import('./engines/opencode/openCodeRuntime');
-      return new OpenCodeRuntime(input, { env: input.env });
-    },
-    getDiagnostics: ({ env, kind, selectedProviderId }: RuntimeDiagnosticsInput<typeof OPENCODE_RUNTIME_KIND>) => {
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      const { getOpenCodeRuntimeDiagnostics } = require('./engines/opencode/openCodeRuntime') as typeof import('./engines/opencode/openCodeRuntime');
-      return getOpenCodeRuntimeDiagnostics(env, kind, selectedProviderId);
-    },
-  },
-  {
-    kind: QODER_AGENT_RUNTIME_KIND,
-    displayName: 'Qoder Agent SDK',
-    production: true,
-    publicRuntime: true,
-    providerTypes: CUSTOM_ONLY_PROVIDER_TYPES,
-    capabilities: createCapabilities(QODER_AGENT_RUNTIME_KIND, 'Qoder Agent SDK'),
-    createOrchestrator: input => {
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      const { QoderRuntime } = require('./engines/qoder/qoderRuntime') as typeof import('./engines/qoder/qoderRuntime');
-      return new QoderRuntime(input);
-    },
-    getDiagnostics: ({ env, kind }: RuntimeDiagnosticsInput<typeof QODER_AGENT_RUNTIME_KIND>) => {
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      const { getQoderRuntimeDiagnostics } = require('./engines/qoder/qoderConfig') as typeof import('./engines/qoder/qoderConfig');
-      return getQoderRuntimeDiagnostics(env, kind);
-    },
-  },
 ] as const satisfies readonly RuntimeEngineDescriptor[];
 
 export {
   isProductionAgentRuntimeKind,
-  listProductionRuntimeKinds,
   type AgentRuntimeKind,
   type EngineCapabilities,
   type RuntimeDiagnosticsInput,
@@ -182,6 +146,12 @@ export function getProductionEngineCapabilities(kind: string): EngineCapabilitie
 export function runtimeSupportsDraftAnswerStreaming(kind: string | undefined): boolean {
   return kind !== undefined && isProductionAgentRuntimeKind(kind) &&
     getProductionEngineCapabilities(kind).draftAnswerStreaming;
+}
+
+/** Discovered from the capability table; unknown or unpinned runtimes accept none. */
+export function runtimeSupportsRunSupplement(kind: string | undefined): boolean {
+  return kind !== undefined && isProductionAgentRuntimeKind(kind) &&
+    getProductionEngineCapabilities(kind).runSupplement;
 }
 
 export function getProviderTypesForRuntime(kind: AgentRuntimeKind): readonly string[] {

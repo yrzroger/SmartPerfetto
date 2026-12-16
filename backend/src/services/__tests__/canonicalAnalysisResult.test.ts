@@ -2,11 +2,10 @@
 // Copyright (C) 2024-2026 Gracker (Chris)
 // This file is part of SmartPerfetto. See LICENSE for details.
 
-import {compactSemanticEvidenceSnapshot, expandSemanticEvidenceSnapshot} from '../evidence/semanticEvidenceSnapshot';
-import {compactSemanticSourceSnapshot, expandSemanticSourceSnapshot} from '../evidence/semanticSourceSnapshot';
 import type {AnalysisResult} from '../../agent/core/orchestratorTypes';
 import {renderConclusionContractSidecar, wrapConclusionContractSidecarPayload, parseConclusionContractDeclaration, type ConclusionContract,
-  type ConclusionContractClaimItem} from '../../agent/core/conclusionContract';
+  type ConclusionContractClaimItem, wrapConclusionAuthoringPayload} from '../../agent/core/conclusionContract';
+import {deriveConclusionContract} from '../../agent/core/conclusionGenerator';
 import {analysisDeliveryFingerprint, type AnalysisCompletion, type AnalysisDeliveryContext} from '../../types/analysisDelivery';
 import {canonicalizeAnalysisResult, isIssuedCanonicalAnalysisProjection, inspectCandidateProtocol,
   buildCandidateProtocolDiagnostic, sanitizeCandidateProtocolDiagnostic} from '../canonicalAnalysisResult';
@@ -16,12 +15,8 @@ import {createDataEnvelope, type DataEnvelope} from '../../types/dataContract';
 import {ArtifactStore} from '../../agentv3/artifactStore';
 import {captureEvidenceTable} from '../evidence/evidenceCapture';
 import {runPreparedAnalysisClaimVerification} from '../evidence/analysisRelationPreparation';
-import {finalizeSourceAwareAnalysisResultWithProjection} from '../codebase/sourceClaimVerifier';
-import {claimConclusionProtocolProjection, readConclusionProtocolProjection, releaseConclusionProtocolProjection,
-  projectConclusionSemanticInput} from '../security/conclusionProtocolProjection';
-import {registerOnDemandSourceLookupForEcho, registerCodeAwareCanary, registerPrivateAnalysisQueryForEcho,
-  revokeCodeAwareOutputGuards, clearCodeAwareOutputGuards, withOwnerCodeAwareProjection} from '../security/codeAwareOutputRegistry';
-import {prepareClaimEvidence, preparedClaimEvidenceSnapshot} from '../evidence/claimEvidencePreparation';
+import {projectConclusionProtocol} from '../security/conclusionProtocolProjection';
+import {prepareClaimEvidence} from '../evidence/claimEvidencePreparation';
 
 function declaration(value = 999): ConclusionContract {
   return {schemaVersion: 'conclusion_contract_v1', mode: 'focused_answer', conclusions: [], clusters: [],
@@ -46,161 +41,89 @@ function contextFor(source: AnalysisResult, status: AnalysisCompletion['status']
       deliverable, evidenceAccess: 'read_new'}};
 }
 
-const control = '<!-- smartperfetto:conversation-control {"kind":"needs_user_input","question":"Which trace?"} -->';
+describe('authoring wire and canonical privacy boundaries', () => {
+  const authoring = (invalidReference = false) => {
+    const full = declaration(33);
+    const reference = {...full.claims![0].references[0], ...(invalidReference ? {unrecognized: 'PRIVATE_AUTHORING_RAW'} : {})};
+    return {authoringVersion: 'conclusion_authoring@1', referenceDictionary: [reference],
+      contract: {...full, claims: [{...full.claims![0], references: [{$ref: 0}]}]}};
+  };
 
-async function proseFixture(attach = true) {
-  const marker = 'source_native_prose_marker_unique';
-  const prose = (field: string) => `${field}: ${marker}`;
-  const contract: ConclusionContract = {schemaVersion: 'conclusion_contract_v1', mode: 'focused_answer',
-    conclusions: [{rank: 1, statement: prose('statement'), trigger: prose('trigger'), supply: prose('supply'), amplification: prose('amplification')}],
-    clusters: [{cluster: prose('cluster'), description: prose('description')}],
-    evidenceChain: [{conclusionId: 'C1', text: prose('evidence')}], uncertainties: [prose('uncertainty')], nextSteps: [prose('next')],
-    claims: [{id: 'c1', conclusionId: 'C1', kind: 'inference', text: prose('claim'), references: [],
-      semantics: {schemaVersion: 'claim_semantics@1', predicate: 'source.prose', polarity: 'affirmed', discourse: 'asserted',
-        quantifier: 'one', modality: 'possible', conditions: [prose('condition')], scope: {population: 'codebase'}}}]};
-  const source = result(`Visible ${marker}.\n${renderConclusionContractSidecar(contract)}`);
-  registerOnDemandSourceLookupForEcho(source.sessionId, [{id: 'prose-read', codebaseId: 'cb-prose',
-    filePath: 'src/Prose.kt', lineRange: {start: 1, end: 1}, text: `val marker = "${marker}"`}]);
-  const projected = finalizeSourceAwareAnalysisResultWithProjection(source, undefined, {context: contextFor(source)});
-  const token = projected.protocolProjection!;
-  if (attach) claimConclusionProtocolProjection(token);
-  if (!projected.deliveryContext || projected.deliveryContext.entry === 'historical_restore') throw new Error('Unexpected fixture entry');
-  const native = readConclusionProtocolProjection(token, {result: source,
-    candidate: projected.deliveryContext.acceptedCandidate, runId: 'run-a'});
-  const canonical = canonicalizeAnalysisResult(source, {context: projected.deliveryContext, nativeDeclaration: native});
-  const prepared = await prepareClaimEvidence({conclusionContract: canonical.validationContract, bindingEligibility: canonical.bindingEligibility});
-  const input = {sessionId: source.sessionId, nativeDeclaration: native, canonicalProjection: canonical.projection,
-    canonicalCandidate: canonical.projection.candidate!, runId: 'run-a', prepared,
-    snapshot: {inputCoverage: 'complete' as const, declarationBindingEligibility: canonical.bindingEligibility,
-      query: 'Review these declarations', body: canonical.result.conclusion,
-      conclusionContract: structuredClone(canonical.validationContract), evidenceSnapshot: preparedClaimEvidenceSnapshot(prepared)}};
-  return {input, marker, source, canonical, token,
-    cleanup: () => {releaseConclusionProtocolProjection(token); clearCodeAwareOutputGuards(source.sessionId);}};
-}
-
-describe('exact native prose semantic input receipt', () => {
-  it('restores only the exact issued selection and fails closed on protected metadata', async () => {
-    const target = await proseFixture();
-    const selection = {present: true as const, kind: 'track_event' as const,
-      context: {kind: 'track_event' as const, eventId: 7, ts: 42, trackUri: 'track://ordinary'},
-      sideResolution: {status: 'unknown' as const}};
-    try {
-      const input: Parameters<typeof projectConclusionSemanticInput>[0] = {...target.input,
-        snapshot: {...target.input.snapshot, selectionScope: selection}};
-      const exact = withOwnerCodeAwareProjection(() => projectConclusionSemanticInput({...input,
-        providerSelection: selection}));
-      expect(exact.changed).toBe(false);
-      expect(exact.value.selectionScope).toEqual(selection);
-
-      const mismatch = withOwnerCodeAwareProjection(() => projectConclusionSemanticInput({...input,
-        providerSelection: {...selection, context: {...selection.context, eventId: 8}}}));
-      expect(mismatch.changed).toBe(true);
-      expect(mismatch.value.selectionScope).toBeUndefined();
-
-      registerCodeAwareCanary(target.input.sessionId, 'SELECTION_CANARY');
-      input.snapshot.selectionScope = {...selection,
-        context: {...selection.context, trackUri: 'track://SELECTION_CANARY'}};
-      const protectedInput = withOwnerCodeAwareProjection(() => projectConclusionSemanticInput({...input,
-        providerSelection: input.snapshot.selectionScope}));
-      expect(protectedInput.changed).toBe(true);
-      expect(JSON.stringify(protectedInput.value)).not.toContain('SELECTION_CANARY');
-    } finally {target.cleanup();}
+  it('strips a stray authoring v2 frame unparsed and stores nothing of it', () => {
+    const raw = {authoringVersion: 'conclusion_authoring@2', referenceDictionary: [], contract: {
+      schemaVersion: 'conclusion_contract_v1', mode: 'focused_answer', claims: declaration(33).claims,
+      uncertainties: [{text: '未证明因果。'}], nextSteps: [{text: '检查覆盖范围。'}]}};
+    const native = `Body remains.\n${wrapConclusionAuthoringPayload(JSON.stringify(raw), 'authoring_v2')}`;
+    const source = result(native);
+    const canonical = canonicalizeAnalysisResult(source, {context: contextFor(source)});
+    expect(canonical.result.conclusion).toBe('Body remains.\n');
+    expect(canonical.result.conclusionContract?.claims).toBeUndefined();
+    expect(JSON.stringify(canonical)).not.toMatch(/referenceDictionary|conclusion_authoring@2|未证明因果/);
+    const projected = projectConclusionProtocol(undefined, native).text;
+    expect(projected).not.toContain('referenceDictionary');
+    expect(projected).not.toContain('conclusion_authoring@2');
+    expect(projected).toContain('Body remains.');
   });
 
-  it('restores only original declaration fields while keeping the actual display body and receipt private', async () => {
-    const target = await proseFixture();
-    try {
-      const projected = projectConclusionSemanticInput(target.input);
-      expect(projected.changed).toBe(false);
-      const {parseIssues: _issues, ...expected} = target.input.snapshot.conclusionContract!;
-      expect(projected.value.conclusionContract).toEqual(expected);
-      expect(projected.value.body).toBe(target.canonical.result.conclusion);
-      expect(projected.value.body).not.toContain(target.marker);
-      expect(JSON.stringify(target.canonical.projection)).not.toContain(target.marker);
-      expect(JSON.stringify(target.canonical.result)).not.toContain(target.marker);
-    } finally {target.cleanup();}
+  it.each([false, true])('never stores original wire or expanded data of a stray v1 frame (invalid=%s)', invalid => {
+    const raw = authoring(invalid);
+    const native = `Body remains.\n${wrapConclusionAuthoringPayload(JSON.stringify(raw))}`;
+    const source = result(native);
+    const canonical = canonicalizeAnalysisResult(source, {context: contextFor(source)});
+    expect(canonical.result.conclusion).toBe('Body remains.\n');
+    expect(canonical.result.conclusionContract?.claims).toBeUndefined();
+    expect(JSON.stringify(canonical)).not.toMatch(/referenceDictionary|PRIVATE_AUTHORING_RAW|data:duration/);
+    const projected = projectConclusionProtocol(undefined, native).text;
+    expect(projected).not.toContain('referenceDictionary');
+    expect(projected).not.toContain('PRIVATE_AUTHORING_RAW');
+    expect(projected).not.toContain('smartperfetto-conclusion-authoring');
   });
 
-  it.each(['copy', 'absent', 'session', 'run', 'attempt', 'candidate', 'body', 'native', 'released', 'unattached', 'historical'] as const)(
-    'grants no prose role after a changed %s identity', async kind => {
-      const target = await proseFixture(kind !== 'unattached');
-      try {
-        const input = {...target.input, snapshot: structuredClone(target.input.snapshot)};
-        if (kind === 'copy') input.canonicalProjection = {...input.canonicalProjection};
-        if (kind === 'absent') delete (input as Partial<typeof input>).canonicalProjection;
-        if (kind === 'session') input.sessionId = 'other-session';
-        if (kind === 'run') input.runId = 'other-run';
-        if (kind === 'attempt') input.canonicalCandidate = {...input.canonicalCandidate, attemptId: 'other-attempt'};
-        if (kind === 'candidate') input.canonicalCandidate = {...input.canonicalCandidate, candidateRef: 'other-candidate'};
-        if (kind === 'body') {input.snapshot.body += ' changed'; input.canonicalCandidate = {...input.canonicalCandidate,
-          conclusionFingerprint: analysisDeliveryFingerprint(input.snapshot.body)};}
-        if (kind === 'native') input.nativeDeclaration = {...input.nativeDeclaration};
-        if (kind === 'released') releaseConclusionProtocolProjection(target.token);
-        if (kind === 'historical') input.canonicalProjection = canonicalizeAnalysisResult(target.source,
-          {context: {entry: 'historical_restore'}}).projection;
-        if (kind === 'session') registerOnDemandSourceLookupForEcho(input.sessionId, [{id: 'other-read',
-          codebaseId: 'other', filePath: 'Other.kt', text: target.marker}]);
-        const projected = projectConclusionSemanticInput(input);
-        expect(projected.changed).toBe(true);
-        expect(JSON.stringify(projected.value.conclusionContract)).not.toContain(target.marker);
-      } finally {clearCodeAwareOutputGuards('other-session'); target.cleanup();}
-    });
-
-  it.each(['text', 'claim_id', 'kind', 'presence', 'rank', 'cluster', 'conclusion_id', 'moved', 'substring'] as const)(
-    'does not restore original prose under changed %s fields', async kind => {
-      const target = await proseFixture();
-      try {
-        const contract = target.input.snapshot.conclusionContract!;
-        const claim = contract.claims![0];
-        if (kind === 'text') claim.text += ' added';
-        if (kind === 'claim_id') claim.id = 'other-claim';
-        if (kind === 'kind') claim.kind = 'identity';
-        if (kind === 'presence') delete claim.conclusionId;
-        if (kind === 'rank') contract.conclusions[0].rank = 2;
-        if (kind === 'cluster') contract.clusters[0].cluster += ' changed';
-        if (kind === 'conclusion_id') contract.evidenceChain[0].conclusionId = 'C2';
-        if (kind === 'moved') [contract.uncertainties[0], contract.nextSteps[0]] = [contract.nextSteps[0], contract.uncertainties[0]];
-        if (kind === 'substring') claim.text = target.marker;
-        expect(projectConclusionSemanticInput(target.input).changed).toBe(true);
-      } finally {target.cleanup();}
-    });
-
-  it.each(['canary', 'private_query', 'revoked', 'claim_key', 'parent_key', 'statement_key'] as const)(
-    'keeps %s stronger than exact native prose permissions', async kind => {
-      const target = await proseFixture();
-      try {
-        if (kind === 'canary') registerCodeAwareCanary(target.input.sessionId, target.marker);
-        if (kind === 'private_query') registerPrivateAnalysisQueryForEcho(target.input.sessionId, target.marker);
-        if (kind === 'revoked') revokeCodeAwareOutputGuards(target.input.sessionId);
-        if (kind === 'claim_key') registerCodeAwareCanary(target.input.sessionId, 'text');
-        if (kind === 'parent_key') registerCodeAwareCanary(target.input.sessionId, 'claims');
-        if (kind === 'statement_key') registerCodeAwareCanary(target.input.sessionId, 'statement');
-        const projected = projectConclusionSemanticInput(target.input);
-        expect(projected.changed).toBe(true);
-        if (kind === 'claim_key') expect(projected.value.conclusionContract?.claims?.[0]).not.toHaveProperty('text');
-        else if (kind === 'parent_key') expect(projected.value.conclusionContract).not.toHaveProperty('claims');
-        else if (kind === 'statement_key') expect(projected.value.conclusionContract?.conclusions?.[0]).not.toHaveProperty('statement');
-        else expect(JSON.stringify(projected.value)).not.toContain(target.marker);
-      } finally {target.cleanup();}
-    });
+  it('strips an undecodable frame without deriving replacement claims from prose', () => {
+    const raw = {...authoring(), referenceDictionary: {bad: 'PRIVATE_AUTHORING_BAD_DICTIONARY'}};
+    const source = result(`Body remains.\n${wrapConclusionAuthoringPayload(JSON.stringify(raw))}`);
+    const canonical = canonicalizeAnalysisResult(source, {context: contextFor(source)});
+    expect(canonical.result.conclusion).toBe('Body remains.\n');
+    expect(canonical.result.conclusionContract?.claims).toBeUndefined();
+    expect(JSON.stringify(canonical)).not.toContain('PRIVATE_AUTHORING_BAD_DICTIONARY');
+  });
 });
 
+const control = '<!-- smartperfetto:conversation-control {"kind":"needs_user_input","question":"Which trace?"} -->';
+
+
+
 describe('canonical analysis result projection', () => {
+  it('removes a process-only report preamble and binds completion to the projected body', () => {
+    const body = '# 滑动分析报告\n\n## 结论\n主线程持锁等待。';
+    for (const intro of ['所有必需证据已齐。整理成最终报告。', '证据已完整，给出最终分析报告。', '所有关键证据已齐备。现在整理最终报告。',
+      '证据链已完整。汇总最终报告。']) {
+      const source = result(intro + '\n\n---\n\n' + body);
+      const projected = canonicalizeAnalysisResult(source, {context: contextFor(source, 'completed', 'report')});
+      expect(projected.result.conclusion).toBe(body);
+      expect(projected.projection.disposition).toBe('report_preamble_removed');
+      expect(projected.result.completion?.conclusionFingerprint).toBe(analysisDeliveryFingerprint(body));
+      expect(canonicalizeAnalysisResult(source, {context: contextFor(source)}).result.conclusion).toBe(source.conclusion);
+    }
+    const withEvidence = result('证据链已闭环：主线程在窗口内睡眠 90%。现在输出完整报告。\n\n---\n\n' + body);
+    expect(canonicalizeAnalysisResult(withEvidence, {context: contextFor(withEvidence, 'completed', 'report')})
+      .result.conclusion).toBe(withEvidence.conclusion);
+  });
+
   it('quarantines a malformed reserved declaration without supplying claims or authorizing its raw payload', () => {
     const payload = declaration();
     const raw = `Visible body.\n<!-- smartperfetto:conclusion_contract@1\n${JSON.stringify(payload)}\n-->`;
     const source = result(raw);
     const canonical = canonicalizeAnalysisResult(source, {context: contextFor(source)});
     expect(canonical.result.conclusion).toBe('Visible body.\n');
-    expect(canonical.bindingEligibility).toBe('ineligible');
-    expect(canonical.validationContract).toBeUndefined();
-    expect(canonical.result.conclusionContract).toBeUndefined();
+    expect(canonical.result.conclusionContract?.claims).toBeUndefined();
     expect(canonical.result.claimVerificationResult).toBeUndefined();
+    expect(JSON.stringify(canonical)).not.toContain('data:duration');
     expect(inspectCandidateProtocol(source.conclusion).sidecar.rawPayload).toEqual(payload);
     expect(source.conclusion).toBe(raw);
   });
 
-  it('preserves a long final answer and every declared measurement beyond display preview limits', () => {
+  it('preserves a long final answer while dropping every stray declared measurement', () => {
     const contract = declaration();
     contract.claims = Array.from({length: 240}, (_, index) => ({
       id: `phase-${index}`, kind: 'numeric', text: `Phase ${index} took ${index + 0.125} ms.`,
@@ -217,13 +140,12 @@ describe('canonical analysis result projection', () => {
     const canonical = canonicalizeAnalysisResult(source, {context: contextFor(source)});
 
     expect(canonical.result.conclusion).toBe(`${body}\n\n`);
-    expect(canonical.result.conclusionContract?.claims).toEqual(contract.claims);
-    expect(canonical.validationContract?.claims).toEqual(contract.claims);
+    expect(canonical.result.conclusionContract?.claims).toBeUndefined();
     expect(canonical.result.claimVerificationResult).toBeUndefined();
     expect(source.conclusion).toContain(renderConclusionContractSidecar(contract));
   });
 
-  it('preserves a final comparison table and its original references while removing only the sidecar', () => {
+  it('preserves a final comparison table while removing only the sidecar', () => {
     const body = [
       '阶段耗时对比如下，机制仍需结合调度证据解释。', '',
       '| 阶段 | 基线（ms） | 对比（ms） | 来源 |',
@@ -238,9 +160,8 @@ describe('canonical analysis result projection', () => {
     const source = result(`${body}\n\n${renderConclusionContractSidecar(contract)}`);
     const canonical = canonicalizeAnalysisResult(source, {context: contextFor(source)});
     expect(canonical.result.conclusion).toBe(`${body}\n\n`);
-    expect(canonical.validationContract?.claims?.map(claim => claim.references))
-      .toEqual(contract.claims!.map(claim => claim.references));
     expect(canonical.result.conclusion).not.toContain('conclusion_contract_v1');
+    expect(JSON.stringify(canonical)).not.toContain('data:comparison');
   });
 
   it('uses the same protocol inspection for native diagnostics and canonical narrative', () => {
@@ -469,7 +390,7 @@ describe('canonical analysis result projection', () => {
     expect(canonical.result.conclusion).toBe(' \r\nConnection error is trace content.  \r\n\r\n\r\n \t');
     expect(canonical.conversationOutcome).toMatchObject({kind: 'needs_user_input', question: 'Which trace?',
       message: canonical.result.conclusion});
-    expect(canonical.result.conclusionContract?.claims).toEqual(declaration().claims);
+    expect(canonical.result.conclusionContract?.claims).toBeUndefined();
     expect(canonical.projection.disposition).toBe('protocol_projection');
     expect(canonical.result.completion?.conclusionFingerprint).toBe(analysisDeliveryFingerprint(canonical.result.conclusion));
     expect(canonical.result.completion?.status).toBe('completed');
@@ -495,46 +416,25 @@ describe('canonical analysis result projection', () => {
       {conversation: {fallbackQuestion: 'Fallback'}});
     expect(canonical.result.conclusion).toBe('Body\n\n');
     expect(canonical.conversationOutcome).toMatchObject({kind: 'answered', message: 'Body\n\n'});
-    expect(canonical.protocolDiagnostics?.conversation?.issues).toEqual([{code: 'duplicate_marker'}]);
-    expect(canonical.bindingEligibility).toBe('ineligible');
   });
 
-  it('uses original sidecar claims instead of an existing normalized replacement', () => {
-    const source = result(`Measured result.\n${renderConclusionContractSidecar(declaration(999))}`);
-    source.conclusionContract = declaration(12.5);
-    const canonical = canonicalizeAnalysisResult(source, {context: contextFor(source)});
-    expect(canonical.result.conclusionContract?.claims).toEqual(declaration(999).claims);
-    expect(canonical.validationContract?.claims).toEqual(declaration(999).claims);
-    const envelope = createDataEnvelope({columns: ['dur_ms'], rows: [[12.5]]}, {
-      type: 'sql_result', source: 'execute_sql', title: 'Duration', evidenceRefId: 'data:duration',
-    });
-    // Display data alone cannot certify or refute the original proposition.
-    expect(runClaimVerification({conclusionContract: canonical.result.conclusionContract, dataEnvelopes: [envelope]})
-      .claimVerificationResult.status).toBe('not_checked');
-  });
-
-  it('does not fall back to an old contract for an invalid sidecar', () => {
+  it('stores neither an invalid stray sidecar nor a runtime-supplied contract', () => {
     const marker = '<!-- smartperfetto:conclusion-contract@1\n```json\n{"broken":"RAW_DIAGNOSTIC_CANARY"}\n```\n-->';
     const source = result(`Actual answer\n${marker}`);
     source.conclusionContract = declaration(12.5);
     const canonical = canonicalizeAnalysisResult(source, {context: contextFor(source)});
-    expect(canonical.result.conclusionContract).toBeUndefined();
-    expect(canonical.bindingEligibility).toBe('ineligible');
-    expect(canonical.protocolDiagnostics?.sidecar.status).toBe('invalid');
-    expect(canonical.protocolDiagnostics?.sidecar.rawPayload).toEqual({broken: 'RAW_DIAGNOSTIC_CANARY'});
-    expect(JSON.stringify(canonical.result)).not.toContain('RAW_DIAGNOSTIC_CANARY');
+    expect(canonical.result.conclusion).toBe('Actual answer\n');
+    expect(canonical.result.conclusionContract?.claims).toBeUndefined();
+    expect(JSON.stringify(canonical)).not.toContain('RAW_DIAGNOSTIC_CANARY');
   });
 
-  it('keeps malformed original declarations private while retaining the marked-invalid typed claim', () => {
+  it('keeps a malformed stray declaration out of the stored result', () => {
     const malformed = {...declaration(), claims: [{...declaration().claims![0], semantics: 'RAW_SEMANTICS_CANARY'}]};
     const marker = `<!-- smartperfetto:conclusion-contract@1\n\`\`\`json\n${JSON.stringify(malformed)}\n\`\`\`\n-->`;
     const canonical = canonicalizeAnalysisResult(result(`Actual answer\n${marker}`));
-    // Item-scoped invalid semantics: the declaration root stays eligible (plan A.1).
-    expect(canonical.result.conclusionContract?.bindingEligibility).toBe('eligible');
-    expect(canonical.result.conclusionContract?.claims?.[0].text).toBe('Measured duration is 999 ms.');
-    expect(canonical.result.conclusionContract?.claims?.[0]).toHaveProperty('valid', false);
-    expect(canonical.protocolDiagnostics?.sidecar.contract?.claims?.[0].rawSemantics).toBe('RAW_SEMANTICS_CANARY');
-    expect(JSON.stringify(canonical.result)).not.toContain('RAW_SEMANTICS_CANARY');
+    expect(canonical.result.conclusionContract?.claims).toBeUndefined();
+    expect(canonical.result.conclusionContract?.bindingEligibility).toBeUndefined();
+    expect(JSON.stringify(canonical)).not.toMatch(/RAW_SEMANTICS_CANARY|Measured duration is 999/);
     expect(canonical.result.completion).toBeUndefined();
   });
 
@@ -554,15 +454,13 @@ describe('canonical analysis result projection', () => {
       ? `Body\n<!-- smartperfetto:conclusion-contract@1\n\`\`\`json\n${JSON.stringify(untrusted)}\n\`\`\`\n-->` : 'Body');
     if (path === 'legacy') source.conclusionContract = untrusted as unknown as ConclusionContract;
     const canonical = canonicalizeAnalysisResult(source);
-    expect(JSON.stringify(canonical.result.conclusionContract)).not.toContain('RAW_CANARY');
-    expect(JSON.stringify(canonical.validationContract)).toContain('RAW_CANARY');
+    expect(JSON.stringify(canonical)).not.toContain('RAW_CANARY');
     expect(canonical.result.conclusionContract?.sourceUseDecision).toBeUndefined();
-    expect(canonical.result.conclusionContract?.conclusions[0].trigger).toBeUndefined();
-    expect(canonical.result.conclusionContract?.claims?.[0].artifactRefs?.[0].rowSelector).toEqual({row: 1});
-    expect(canonical.bindingEligibility).toBe('ineligible');
+    expect(canonical.result.conclusionContract?.claims).toBeUndefined();
+    expect(canonical.result.conclusionContract?.sourceClaimBindings).toBeUndefined();
   });
 
-  it.each(['valid', 'invalid'] as const)('prioritizes the original complete typed JSON %s declaration without rendering its body', state => {
+  it.each(['valid', 'invalid'] as const)('keeps a whole-body typed JSON %s declaration as text and stores no claims', state => {
     const original = {...declaration(999), relationProposals: [],
       ...(state === 'invalid' ? {verified: true} : {})};
     const body = `  ${JSON.stringify(original)}  `;
@@ -570,12 +468,12 @@ describe('canonical analysis result projection', () => {
     source.conclusionContract = declaration(12.5);
     const canonical = canonicalizeAnalysisResult(source, {context: contextFor(source)});
     expect(canonical.result.conclusion).toBe(body);
-    expect(canonical.validationContract?.claims?.[0].references[0].value).toBe(999);
-    expect(canonical.protocolDiagnostics?.typedJson?.status).toBe(state);
-    expect(canonical.bindingEligibility).toBe(state === 'valid' ? 'eligible' : 'ineligible');
+    expect(canonical.result.conclusionContract?.claims).toBeUndefined();
+    expect(canonical.result.conclusionContract?.relationProposals).toBeUndefined();
+    expect(JSON.stringify(canonical.result.conclusionContract ?? {})).not.toContain('"verified"');
   });
 
-  it('keeps invalid protocol shells ineligible even when there is no typed contract to carry the verdict', () => {
+  it('stores no declaration for an invalid protocol shell, nor the runtime-supplied contract', () => {
     for (const body of [
       '<!-- smartperfetto:conclusion-contract@1\n```json\n{"broken":true}\n```\n-->',
       JSON.stringify({schemaVersion: 'conclusion_contract_v1', relationProposals: [], mode: 'focused_answer'}),
@@ -583,32 +481,22 @@ describe('canonical analysis result projection', () => {
       const source = result(body);
       source.conclusionContract = declaration(12.5);
       const canonical = canonicalizeAnalysisResult(source, {context: contextFor(source)});
-      expect(canonical.validationContract).toBeUndefined();
-      expect(canonical.result.conclusionContract).toBeUndefined();
-      expect(canonical.bindingEligibility).toBe('ineligible');
+      expect(canonical.result.conclusionContract?.claims).toBeUndefined();
+      expect(JSON.stringify(canonical.result.conclusionContract ?? null)).not.toContain('Measured duration is 12.5');
     }
   });
 
-  it('keeps full raw declarations private on both sidecar and existing-contract paths', () => {
+  it('keeps a full raw stray declaration out of the stored result', () => {
     const malformed = {...declaration(), bindingEligibility: 'eligible', metadata: {
       sceneId: 'general', unknownField: {rawDeclaration: 'NESTED_RAW_CANARY'},
       clusterPolicy: {outputMode: 'optional', frameListMode: 'none', unexpected: 'POLICY_RAW_CANARY'},
     }};
     const marker = `<!-- smartperfetto:conclusion-contract@1\n\`\`\`json\n${JSON.stringify(malformed)}\n\`\`\`\n-->`;
-    const parsed = canonicalizeAnalysisResult(result(`Body\n${marker}`));
-    expect(parsed.validationContract?.bindingEligibility).toBe('ineligible');
-    expect(parsed.validationContract?.rawDeclaration).toEqual(malformed);
-    const legacy = result('Exact existing body');
-    legacy.conclusionContract = parsed.validationContract;
-    const existing = canonicalizeAnalysisResult(legacy);
-    expect(existing.validationContract).toBe(parsed.validationContract);
-    for (const canonical of [parsed, existing]) {
-      expect(canonical.result.conclusionContract?.bindingEligibility).toBe('ineligible');
-      expect(canonical.result.conclusionContract?.metadata).toEqual({sceneId: 'general',
-        clusterPolicy: {outputMode: 'optional', frameListMode: 'none'}});
-      expect(JSON.stringify(canonical.result)).not.toContain('RAW_CANARY');
-      expect(canonical.result.conclusionContract).not.toHaveProperty('rawDeclaration');
-    }
+    const canonical = canonicalizeAnalysisResult(result(`Body\n${marker}`));
+    expect(canonical.result.conclusion).toBe('Body\n');
+    expect(JSON.stringify(canonical)).not.toContain('RAW_CANARY');
+    expect(canonical.result.conclusionContract?.rawDeclaration).toBeUndefined();
+    expect(canonical.result.conclusionContract?.bindingEligibility).toBeUndefined();
   });
 
   it('does not activate a nested second protocol or a nonterminal control', () => {
@@ -617,20 +505,17 @@ describe('canonical analysis result projection', () => {
     const nestedControl = `<!-- smartperfetto:conversation-control ${payload} -->`;
     const nested = canonicalizeAnalysisResult(result(nestedControl), {conversation: {fallbackQuestion: 'Fallback'}});
     expect(nested.result.conclusion).toBe('');
-    expect(nested.protocolDiagnostics?.sidecar.status).toBe('absent');
     const ordinary = `${control}\nThis is subsequent narrative, so the earlier marker is ordinary content.`;
     expect(canonicalizeAnalysisResult(result(ordinary), {conversation: {fallbackQuestion: 'Fallback'}}).result.conclusion).toBe(ordinary);
   });
 
-  it('preserves legacy declarations and exact prose only when sidecar is absent', () => {
+  it('preserves exact prose without a sidecar and derives structure instead of keeping a supplied contract', () => {
     const source = result('  ## Complete report\n\n快速回答：Connection error and full analysis are trace content.  ');
     source.conclusionContract = declaration(12.5);
     const canonical = canonicalizeAnalysisResult(source, {context: contextFor(source)});
     expect(canonical.result.conclusion).toBe(source.conclusion);
-    expect(canonical.result.conclusionContract).toEqual(source.conclusionContract);
-    expect(canonical.validationContract).toBe(source.conclusionContract);
+    expect(canonical.result.conclusionContract?.claims).toBeUndefined();
     expect(canonical.projection.disposition).toBe('preserved');
-    expect(canonical.protocolDiagnostics).toBeUndefined();
   });
 
   it.each(['completed', 'incomplete', 'unknown'] as const)('transfers only native %s completion through issued projection', status => {
@@ -670,25 +555,19 @@ describe('canonical analysis result projection', () => {
     }
   });
 
-  it('invalidates old evidence and report bindings when selecting a new declared contract', () => {
+  it('drops claim verdicts and stale assessments when the body or structure changes', () => {
     const source = result(`Body\n${renderConclusionContractSidecar(declaration())}`);
     const context = contextFor(source);
     source.conclusionContract = declaration(12.5);
     source.claimSupport = [];
     source.deliveryAssurance = {schemaVersion: 1, entry: 'new_finalization', completion: 'passed',
       claims: 'passed', source: 'passed', identity: 'passed', report: 'passed'};
-    context.claimVerificationBinding = {candidate: context.acceptedCandidate, evidenceFingerprint: 'evidence-a',
-      claimsFingerprint: 'old-claims', verificationFingerprint: 'old-verification'};
-    context.sourceVerificationBinding = {...context.claimVerificationBinding,
-      conclusionContractFingerprint: 'old-contract', sourceUseFingerprint: 'old-source'};
-    context.evidenceRenderedProof = {kind: 'verified_facts', ...context.claimVerificationBinding, claimIds: ['old']};
     const canonical = canonicalizeAnalysisResult(source, {context});
     expect(canonical.result.claimSupport).toBeUndefined();
+    expect(canonical.result.claimVerificationResult).toBeUndefined();
     expect(canonical.result.deliveryAssurance).toBeUndefined();
     if (canonical.deliveryContext?.entry !== 'new_finalization') throw new Error('Missing canonical context');
-    expect(canonical.deliveryContext.claimVerificationBinding).toBeUndefined();
-    expect(canonical.deliveryContext.sourceVerificationBinding).toBeUndefined();
-    expect(canonical.deliveryContext.evidenceRenderedProof).toBeUndefined();
+    expect(canonical.deliveryContext.investigationAssessment).toBeUndefined();
   });
 
   it('preserves a typed whole privacy fallback without granting completion', () => {
@@ -764,134 +643,13 @@ describe('source binding declaration ownership', () => {
 });
 
 
-describe('lossless semantic evidence transport', () => {
-  it('interns only identical whole records and roundtrips every row, status and source', () => {
-    const record = {captureId: 'capture-a', traceId: 'trace-a', unit: 'ms', generation: 1,
-      columns: Array.from({length: 40}, (_, i) => `column_${i}`)};
-    const variants = [record, {...record, traceId: 'trace-b'}, {...record, unit: 'ns'}, {...record, generation: 2}];
-    const snapshot = {schemaVersion: 'prepared_claim_evidence@1', fingerprint: 'unchanged', bindingEligibility: 'eligible',
-      reads: [...Array.from({length: 20}, (_, i) => ({key: `read-${i}`, status: 'resolved', record: variants[i % 4],
-        originalRowIndex: i, row: {value: i, missing: null, flag: false}})), {key: 'missing', status: 'missing', reason: 'not_found'}]};
-    const original = structuredClone(snapshot);
-    const compacted = compactSemanticEvidenceSnapshot(snapshot) as any;
-    expect(compacted.schemaVersion).toBe('semantic_evidence_snapshot@1');
-    expect(compacted.records).toHaveLength(4);
-    expect(compacted.fingerprint).toBe(snapshot.fingerprint);
-    expect(expandSemanticEvidenceSnapshot(compacted)).toEqual(original);
-    expect(snapshot).toEqual(original);
-    expect(Buffer.byteLength(JSON.stringify(compacted))).toBeLessThan(Buffer.byteLength(JSON.stringify(original)));
-  });
-  it('interns complete field origins without merging different producers or losing field properties', () => {
-    const origin = {kind: 'skill_sql', skillId: 'startup', stepId: 'states',
-      definitionFingerprint: 'a'.repeat(64), selectedSqlHash: 'b'.repeat(64)};
-    const variants = [origin, {...origin, definitionFingerprint: 'c'.repeat(64)},
-      {...origin, kind: 'sql'}, {...origin, selectedSqlHash: 'd'.repeat(64)}];
-    const snapshot = {schemaVersion: 'prepared_claim_evidence@1', fingerprint: 'original', reads:
-      variants.map((source, i) => ({key: `read-${i}`, status: 'resolved', record: {captureId: `capture-${i}`,
-        fields: Object.fromEntries(Array.from({length: 8}, (_, field) => [`field-${field}`,
-          {origin: source, unit: field % 2 ? 'ms' : 'ns', role: 'timestamp', clock: 'trace', nullable: false}]))},
-        row: {value: i, absent: null}}))};
-    const original = structuredClone(snapshot);
-    const compacted = compactSemanticEvidenceSnapshot(snapshot) as any;
-    expect(compacted.schemaVersion).toBe('semantic_evidence_snapshot@2');
-    expect(compacted.records).toHaveLength(4);
-    expect(compacted.origins).toEqual(variants);
-    expect(expandSemanticEvidenceSnapshot(compacted)).toEqual(original);
-    expect(snapshot).toEqual(original);
-    expect(Buffer.byteLength(JSON.stringify(compacted))).toBeLessThan(Buffer.byteLength(JSON.stringify(original)));
-  });
-  it('pools repeated complete field and display-column descriptors without merging differences', () => {
-    const origin = {kind: 'skill_sql', skillId: 'startup', definitionFingerprint: 'a'.repeat(64)};
-    const columns = [{name: 'dur', type: 'duration', unit: 'ms', label: '耗时'},
-      {name: 'name', type: 'string', label: '名称'}];
-    const snapshot = {schemaVersion: 'prepared_claim_evidence@1', fingerprint: 'unicode', bindingEligibility: 'eligible',
-      reads: Array.from({length: 12}, (_, index) => ({key: `read-${index}`, status: 'resolved', record: {
-        captureId: `capture-${index}`, display: {title: `表 ${index}`, columns: index === 11
-          ? [columns[0], {...columns[1], label: 'Different'}] : columns},
-        fields: Object.fromEntries([['dur', {origin, unit: index === 10 ? 'ns' : 'ms', nullable: false}],
-          ['name', {origin, nullable: true}], ['__proto__', {origin, nullable: true}]])},
-      originalRowIndex: index, row: {dur: index, name: `行 ${index}`}}))};
-    const compacted = compactSemanticEvidenceSnapshot(snapshot) as any;
-    expect(compacted.schemaVersion).toBe('semantic_evidence_snapshot@2');
-    expect(compacted.fieldDescriptors.length).toBe(3);
-    expect(compacted.displayColumns.length).toBe(3);
-    const expanded = expandSemanticEvidenceSnapshot(compacted) as typeof snapshot;
-    expect(Object.prototype.hasOwnProperty.call(expanded.reads[0].record.fields, '__proto__')).toBe(true);
-    expect(expanded).toEqual(snapshot);
-  });
-  it('rejects invalid transport indexes instead of partially decoding them', () => {
-    const base = {schemaVersion: 'semantic_evidence_snapshot@2', sourceSchemaVersion: 'prepared_claim_evidence@1',
-      origins: [], fieldDescriptors: [{}], displayColumns: [{}], records: [{fields: {dur: 0},
-        display: {columnIndexes: [0]}}], reads: [{recordIndex: 0}]};
-    for (const changed of [
-      {...base, reads: [{recordIndex: 1}]},
-      {...base, records: [{fields: {dur: 2}, display: {columnIndexes: [0]}}]},
-      {...base, records: [{fields: {dur: 0}, display: {columnIndexes: [-1]}}]},
-    ]) expect(expandSemanticEvidenceSnapshot(changed)).toBeUndefined();
-  });
-  it('retains unfamiliar, colliding and non-beneficial shapes unchanged', () => {
-    for (const value of [undefined, {reads: []}, {schemaVersion: 'prepared_claim_evidence@1', reads: []},
-      ...['records', 'origins', 'sourceSchemaVersion', 'fieldDescriptors', 'displayColumns'].map(key => ({schemaVersion: 'prepared_claim_evidence@1',
-        [key]: 'existing', reads: [{record: {id: 2}}]})),
-      {schemaVersion: 'prepared_claim_evidence@1', reads: [{record: {fields: {dur: {originIndex: 0, origin: {kind: 'sql'}}}}}]},
-      {schemaVersion: 'prepared_claim_evidence@1', reads: [{record: {display: {columnIndexes: [0]}}}]},
-      {schemaVersion: 'prepared_claim_evidence@1', reads: [{record: {fields: {dur: 0}}}]},
-      {schemaVersion: 'prepared_claim_evidence@1', reads: [{recordIndex: 1, record: {id: 2}}]}]) {
-      expect(compactSemanticEvidenceSnapshot(value)).toBe(value);
-    }
-  });
-});
 
-describe('lossless final semantic source transport', () => {
-  const sourceUse = {schemaVersion: 'source_use_decision@1', codeAwareMode: 'provider_send', selectedCodebaseIds: ['codebase'],
-    status: 'corroborated', attemptedTools: ['read_codebase_file'], queriedCodebaseIds: ['codebase'],
-    usedCodebaseIds: ['codebase'], coverageComplete: true, references: [
-      {id: 'source-ref-1', referenceId: 'source-1', codebaseId: 'codebase', filePath: 'src/App.kt',
-        lineRange: {start: 1, end: 200}, lookupKind: 'body'},
-      {id: 'source-ref-2', referenceId: 'source-2', codebaseId: 'codebase', filePath: 'src/App.kt',
-        lineRange: {start: 201, end: 400}, lookupKind: 'body'},
-    ]};
-  const snapshot = () => ({inputCoverage: 'complete', query: 'explain', body: 'body', sourceUse,
-    selectionScope: {present: true, kind: 'track_event', context: {kind: 'track_event', eventId: 7, ts: 42},
-      sideResolution: {status: 'unknown'}},
-    conclusionContract: {schemaVersion: 'conclusion_contract_v1', sourceUseDecision: sourceUse,
-      sourceReferences: sourceUse.references, sourceClaimBindings: [{claimId: 'source-claim',
-        mechanismStatus: 'compatible', sourceReferenceIds: ['source-ref-1'], traceEvidenceRefIds: []}]}});
-
-  it('aliases only exact duplicate source ledgers and preserves bindings through roundtrip', () => {
-    const original = snapshot();
-    const compacted = compactSemanticSourceSnapshot(original) as any;
-    expect(compacted.semanticSourceAlias).toEqual({schemaVersion: 'final_semantic_source_alias@1'});
-    expect(compacted.conclusionContract).not.toHaveProperty('sourceUseDecision');
-    expect(compacted.conclusionContract).not.toHaveProperty('sourceReferences');
-    expect(compacted.conclusionContract.sourceClaimBindings).toEqual(original.conclusionContract.sourceClaimBindings);
-    expect(expandSemanticSourceSnapshot(compacted)).toEqual(original);
-    expect(Buffer.byteLength(JSON.stringify(compacted))).toBeLessThan(Buffer.byteLength(JSON.stringify(original)));
-  });
-
-  it('keeps mismatched, reordered and colliding source snapshots unchanged', () => {
-    const mismatch = snapshot(); mismatch.conclusionContract.sourceUseDecision = {...sourceUse, status: 'located'} as any;
-    const reordered = snapshot(); reordered.conclusionContract.sourceReferences = [...sourceUse.references].reverse();
-    const collision = {...snapshot(), semanticSourceAlias: {schemaVersion: 'other'}};
-    for (const value of [mismatch, reordered, collision]) expect(compactSemanticSourceSnapshot(value)).toBe(value);
-  });
-
-  it('rejects unknown markers, extra marker keys, double definitions and invalid source ledgers', () => {
-    const compacted = compactSemanticSourceSnapshot(snapshot()) as any;
-    for (const value of [
-      {...compacted, semanticSourceAlias: {schemaVersion: 'unknown'}},
-      {...compacted, semanticSourceAlias: {...compacted.semanticSourceAlias, extra: true}},
-      {...compacted, conclusionContract: {...compacted.conclusionContract, sourceReferences: []}},
-      {...compacted, sourceUse: {...compacted.sourceUse, references: 'invalid'}},
-    ]) expect(expandSemanticSourceSnapshot(value)).toBeUndefined();
-  });
-});
 
 describe('legacy narrative derivation at the canonical boundary', () => {
-  // Legacy bodies carry no sidecar or native declaration, so canonicalization
-  // derives the contract from the prose or keeps the producer's contract.
+  // Legacy bodies carry no sidecar: their structure is derived from the prose,
+  // or a producer's contract is kept, as historical and replay reads still do.
   const legacyContract = (conclusion: string, conclusionContract?: ConclusionContract) =>
-    canonicalizeAnalysisResult({...result(conclusion), ...(conclusionContract ? {conclusionContract} : {})}).validationContract;
+    conclusionContract ?? deriveConclusionContract(conclusion) ?? undefined;
   const skillTable = (evidenceRefId: string, title: string, columns: string[], rows: unknown[][],
     meta: Partial<DataEnvelope['meta']> = {}): DataEnvelope => {
     const envelope = createDataEnvelope({columns, rows}, {type: 'skill_result', source: title, title, evidenceRefId,
@@ -906,21 +664,22 @@ describe('legacy narrative derivation at the canonical boundary', () => {
     '  - evidence_ref_id=ev_deadbeef1234; source_ref=表 1; row_index=0; column=dur_ms; value=45.6',
   ].join('\n');
 
-  it('derives claim provenance from the original body, leaving evidence-id stripping to display', () => {
-    const canonical = canonicalizeAnalysisResult(result(narrativeWithEvClaim));
-    expect(canonical.validationContract?.claims?.[0]?.references?.[0]).toMatchObject({
+  it('derives legacy claim provenance from the body, which a new result never stores', () => {
+    expect(legacyContract(narrativeWithEvClaim)?.claims?.[0]?.references?.[0]).toMatchObject({
       evidenceRefId: 'ev_deadbeef1234', sourceRef: '表 1'});
+    const canonical = canonicalizeAnalysisResult(result(narrativeWithEvClaim));
     expect(canonical.result.conclusion).toContain('ev_deadbeef1234');
+    expect(canonical.result.conclusionContract?.claims).toBeUndefined();
   });
 
   it('takes a derived contract mode from the current typed deliverable, never from result metadata', () => {
     const source = result(narrativeWithEvClaim);
-    expect(canonicalizeAnalysisResult(source, {context: contextFor(source, 'completed', 'answer')}).validationContract?.mode)
+    expect(canonicalizeAnalysisResult(source, {context: contextFor(source, 'completed', 'answer')}).result.conclusionContract?.mode)
       .toBe('focused_answer');
-    expect(canonicalizeAnalysisResult(source, {context: contextFor(source, 'completed', 'report')}).validationContract?.mode)
+    expect(canonicalizeAnalysisResult(source, {context: contextFor(source, 'completed', 'report')}).result.conclusionContract?.mode)
       .toBe('initial_report');
     const metadataOnly = {...source, turnIntent: contextFor(source).turnIntent};
-    expect(canonicalizeAnalysisResult(metadataOnly).validationContract?.mode).toBe('initial_report');
+    expect(canonicalizeAnalysisResult(metadataOnly).result.conclusionContract?.mode).toBe('initial_report');
   });
 
   describe('original claim fidelity', () => {

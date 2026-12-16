@@ -40,6 +40,7 @@
       "binder_detail",
       "binder_in_range",
       "binder_module",
+      "binder_pool_saturation_in_range",
       "binder_root_cause",
       "binder_storm_detection",
       "block_io_analysis",
@@ -156,9 +157,11 @@
       "pipeline_android_view_standard_blast",
       "pipeline_android_view_standard_legacy",
       "pipeline_angle_gles_vulkan",
+      "pipeline_aosp_standard",
       "pipeline_camera_pipeline",
       "pipeline_chrome_browser_viz",
       "pipeline_compose_standard",
+      "pipeline_flutter_surfaceview",
       "pipeline_flutter_surfaceview_impeller",
       "pipeline_flutter_surfaceview_skia",
       "pipeline_flutter_textureview",
@@ -172,10 +175,12 @@
       "pipeline_rn_skia",
       "pipeline_software_compositing",
       "pipeline_surface_control_api",
+      "pipeline_surfaceview",
       "pipeline_surfaceview_blast",
       "pipeline_textureview_standard",
       "pipeline_variable_refresh_rate",
       "pipeline_video_overlay_hwc",
+      "pipeline_video_playback",
       "pipeline_vulkan_native",
       "pipeline_webview_gl_functor",
       "pipeline_webview_surface_control",
@@ -193,6 +198,7 @@
       "rendering_pipeline_detection",
       "rn_bridge_to_frame_jank",
       "rn_fabric_render_jank",
+      "runnable_cpu_occupancy_in_range",
       "scene_device_state_changes",
       "scene_reconstruction",
       "scene_response_markers",
@@ -318,6 +324,7 @@
       "binder_detail",
       "binder_in_range",
       "binder_module",
+      "binder_pool_saturation_in_range",
       "binder_storm_detection",
       "blocking_chain_analysis",
       "buffer_transaction_lifecycle",
@@ -390,6 +397,7 @@
       "jank_frame_detail",
       "launcher_module",
       "linux_irq_summary",
+      "linux_perf_counter_hotspots",
       "linux_process_rss_swap_timeline",
       "linux_runqueue_depth_timeline",
       "linux_sched_latency_distribution",
@@ -431,6 +439,7 @@
       "rendering_pipeline_detection",
       "rn_bridge_to_frame_jank",
       "rn_fabric_render_jank",
+      "runnable_cpu_occupancy_in_range",
       "scene_device_state_changes",
       "scene_reconstruction",
       "scene_response_markers",
@@ -546,9 +555,11 @@
       "pipeline_android_view_standard_blast",
       "pipeline_android_view_standard_legacy",
       "pipeline_angle_gles_vulkan",
+      "pipeline_aosp_standard",
       "pipeline_camera_pipeline",
       "pipeline_chrome_browser_viz",
       "pipeline_compose_standard",
+      "pipeline_flutter_surfaceview",
       "pipeline_flutter_surfaceview_impeller",
       "pipeline_flutter_surfaceview_skia",
       "pipeline_flutter_textureview",
@@ -561,10 +572,12 @@
       "pipeline_rn_skia",
       "pipeline_software_compositing",
       "pipeline_surface_control_api",
+      "pipeline_surfaceview",
       "pipeline_surfaceview_blast",
       "pipeline_textureview_standard",
       "pipeline_variable_refresh_rate",
       "pipeline_video_overlay_hwc",
+      "pipeline_video_playback",
       "pipeline_vulkan_native",
       "pipeline_webview_gl_functor",
       "pipeline_webview_surface_control",
@@ -602,6 +615,7 @@
       "binder_detail",
       "binder_in_range",
       "binder_module",
+      "binder_pool_saturation_in_range",
       "binder_storm_detection",
       "blocking_chain_analysis",
       "buffer_transaction_lifecycle",
@@ -674,6 +688,7 @@
       "jank_frame_detail",
       "launcher_module",
       "linux_irq_summary",
+      "linux_perf_counter_hotspots",
       "linux_process_rss_swap_timeline",
       "linux_runqueue_depth_timeline",
       "linux_sched_latency_distribution",
@@ -715,6 +730,7 @@
       "rendering_pipeline_detection",
       "rn_bridge_to_frame_jank",
       "rn_fabric_render_jank",
+      "runnable_cpu_occupancy_in_range",
       "scene_device_state_changes",
       "scene_reconstruction",
       "scene_response_markers",
@@ -793,7 +809,6 @@
       "binder_root_cause",
       "block_io_analysis",
       "dmabuf_analysis",
-      "linux_perf_counter_hotspots",
       "native_heap_breakdown",
       "page_fault_in_range",
       "startup_class_loading_in_range",
@@ -815,6 +830,7 @@
     "R3": [
       "app-background-power",
       "binder-io-blocking",
+      "binder-pool-saturation",
       "device-identity-honor-300-pro",
       "device-identity-oukitel-wp62",
       "device-identity-pixel-6-pro",
@@ -830,6 +846,7 @@
       "main-thread-frame-work",
       "media-network-camera",
       "memory-gc-pressure",
+      "pmu-process-attribution",
       "power-thermal",
       "process-restart-isolation",
       "process-scope-isolation",
@@ -845,7 +862,7 @@
     ]
   },
   "sql_sources": {
-    "runtime_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d",
+    "runtime_revision": "29152f8a351a694abdb6c67cda65084d319b808a",
     "skills": [
       {
         "target": "android_app_background_power_state",
@@ -976,6 +993,27 @@
             ]
           },
           {
+            "id": "bitmap_live_shape",
+            "sha256": "ad62f73e6162e284147b9e1ceb01cdc7a112c8aa107d2fe550b1d533b8b6d90f",
+            "required_columns": [
+              "process_name",
+              "upid",
+              "samples",
+              "span_s",
+              "first_mb",
+              "last_mb",
+              "net_growth_mb",
+              "rise_steps",
+              "drop_steps",
+              "max_single_drop_mb",
+              "first_count",
+              "last_count",
+              "gcs_in_span",
+              "shape",
+              "process_identity"
+            ]
+          },
+          {
             "id": "heap_bitmap_availability",
             "sha256": "71dd8beb2b834623bc22a5ee44200a88e4f5760502d1702d0a44672f9a704fc8",
             "required_columns": [
@@ -1074,7 +1112,7 @@
         "steps": [
           {
             "id": "heap_class_table",
-            "sha256": "7415fc6f58b83c242d2dca25899715f2290fb59aed953d557a4d6351a86ff0d8",
+            "sha256": "3a257d48959bced2b7fd78c3b17b67762340303189bdabfe20ca0d0ea651d731",
             "required_columns": [
               "is_libcore_or_array",
               "dominated_obj_count",
@@ -1166,12 +1204,7 @@
       {
         "target": "android_heap_graph_leak_candidates",
         "source_file": "backend/skills/atomic/android_heap_graph_leak_candidates.skill.yaml",
-        "modules": [
-          {
-            "name": "android.memory.heap_graph.excluded_refs",
-            "source_path": "perfetto/src/trace_processor/perfetto_sql/stdlib/android/memory/heap_graph/excluded_refs.sql"
-          }
-        ],
+        "modules": [],
         "steps": [
           {
             "id": "leak_candidates",
@@ -1194,7 +1227,7 @@
           },
           {
             "id": "reference_holders",
-            "sha256": "7d6ff2765fa5490d287881a398fc783d4b079803dfc00e369a423a651341f6e5",
+            "sha256": "f3e903aaa0b510bb85f2505f7864662139a56194c95a65d0bae5094efaa7b500",
             "required_columns": [
               "process_name",
               "graph_sample_ts",
@@ -1282,7 +1315,7 @@
           },
           {
             "id": "top_retained_classes",
-            "sha256": "da8315239fab29d0a16b19e64255e20d7cdfde9844831cc36a0ed39cbe74e081",
+            "sha256": "0aec52c5e62a371dbb430a9bf55f18468db19e09f934fa28ccdfb40a9ab8f151",
             "required_columns": [
               "process_name",
               "graph_sample_ts",
@@ -1469,16 +1502,18 @@
         "steps": [
           {
             "id": "root",
-            "sha256": "332c7050027e52233296895e7013f84a9325cd8df8e5aed4c1bc60899aade0e6",
+            "sha256": "a4c97377c4a51cd37e92377e21d2c619da22cd04dc375fd93cab4542b974a691",
             "required_columns": [
               "anr_ts",
               "window_start_ts",
               "timeout_ns",
               "timeout_ms",
               "timeout_source",
+              "timer_delay",
               "process_name",
               "upid",
-              "anr_type"
+              "anr_type",
+              "timer_delay_status"
             ]
           }
         ]
@@ -1498,8 +1533,16 @@
         ],
         "steps": [
           {
+            "id": "analysis_window",
+            "sha256": "3375d6bdb4ccd69c563b3b10661315abe15ca41a493931f4d52d62458342b57a",
+            "required_columns": [
+              "start_ts",
+              "end_ts"
+            ]
+          },
+          {
             "id": "main_thread_state",
-            "sha256": "9333ce73931db01b1b4cba03223cf14f938532d4f951f68792b66a738fae335f",
+            "sha256": "274e5cfc5a90741c36aa40de932742770795d79e97211fef49363a42b62185ab",
             "required_columns": [
               "state",
               "state_display",
@@ -1512,7 +1555,7 @@
           },
           {
             "id": "blocked_functions",
-            "sha256": "8919103a0d0b33072d0d6e7d18c10b5623ae4a6bc656adfe32e3854fc2b4f743",
+            "sha256": "d31d66f47a39650fd2db1c162084f5ffb081894a2cd490e2784043bbac3dcc0f",
             "required_columns": [
               "ts",
               "blocked_function",
@@ -1557,18 +1600,22 @@
           },
           {
             "id": "binder_blocking",
-            "sha256": "13de7e884727b845ee7233e47fd8ac52cbf4f270414dc98215e732493e5b3898",
+            "sha256": "96e0b39033663ed3e3cc44df06c33dc17136b1a9753bcf85ffe238d32b3b7def",
             "required_columns": [
               "ts",
               "slice_name",
               "dur_ms",
               "server_process",
-              "server_thread"
+              "server_thread",
+              "end_ts",
+              "dur_ns",
+              "upid",
+              "wait_evidence"
             ]
           },
           {
             "id": "lock_contention",
-            "sha256": "b3708a7531518a6da3df296de96deb25d4e0fed7ad76e9f10046a31a749f1582",
+            "sha256": "6426458bf6c8981b9e881dcb2929eedaaa89b840952d31a826e6fc0ea3fe9e6e",
             "required_columns": [
               "ts",
               "lock_type",
@@ -1683,19 +1730,37 @@
         ],
         "steps": [
           {
+            "id": "doze_state_summary",
+            "sha256": "bb9ca1e95b328d5b7df0b4f30d1a4205d1a5aeec6a1bb707450de50e12a72a4b",
+            "required_columns": [
+              "state_machine",
+              "trace_intervals",
+              "window_intervals",
+              "outside_window_intervals",
+              "idle_entries",
+              "first_idle_ts",
+              "idle_total_s",
+              "min_dwell_ms",
+              "state_sequence",
+              "last_state"
+            ]
+          },
+          {
             "id": "deep_idle_intervals",
-            "sha256": "8f7ff82ae350c2ccb2b3b2ced71ee079b648daf4201756942082fb33ebafe2b8",
+            "sha256": "8bed0446e8a15bdeb2aed7510438cb4e660b56389729e511e34667074573f8c1",
             "required_columns": [
               "ts",
-              "dur_sec"
+              "dur_sec",
+              "deep_idle_state"
             ]
           },
           {
             "id": "light_idle_intervals",
-            "sha256": "b1f50806aa7d638f9c170b256e6fe346d2da5ccfdfd36adbc65a304f3329f0f0",
+            "sha256": "c3992348686f963ea9f2a4f7e506c91fb690c6b565fe4c7571189c23dd2783d9",
             "required_columns": [
               "ts",
-              "dur_sec"
+              "dur_sec",
+              "light_idle_state"
             ]
           }
         ]
@@ -1774,6 +1839,93 @@
               "max_delay_ms",
               "avg_delay_ms",
               "slow_calls"
+            ]
+          }
+        ]
+      },
+      {
+        "target": "binder_pool_saturation_in_range",
+        "source_file": "backend/skills/atomic/binder_pool_saturation_in_range.skill.yaml",
+        "modules": [],
+        "steps": [
+          {
+            "id": "pool_saturation",
+            "sha256": "8759bad4561c3ac300d0155a2b9a7694fb0cac2e687b8f75ee01b5a31f2a973a",
+            "required_columns": [
+              "window_start_ts",
+              "window_end_ts",
+              "window_dur_ns",
+              "upid",
+              "pid",
+              "process_name",
+              "target_role",
+              "pool_size",
+              "pool_size_basis",
+              "named_binder_threads",
+              "inactive_binder_threads",
+              "reply_serving_threads",
+              "busy_basis",
+              "peak_busy_threads",
+              "saturated_ns",
+              "busy_thread_ns",
+              "busy_slices",
+              "unfinished_busy_slices",
+              "in_progress_replies",
+              "unfinished_replies",
+              "waiting_sync_calls",
+              "unreplied_sync_calls",
+              "unreceived_sync_calls",
+              "max_sync_wait_ns",
+              "saturation_evidence",
+              "evidence_scope",
+              "pool_evidence_status"
+            ]
+          },
+          {
+            "id": "in_progress_replies",
+            "sha256": "2f1f982c56264a48375b35cad3121863f8d2b7b42ddbc7dabd571654311cb924",
+            "required_columns": [
+              "upid",
+              "process_name",
+              "target_role",
+              "server_utid",
+              "server_tid",
+              "server_thread_name",
+              "reply_slice_id",
+              "reply_ts",
+              "reply_dur",
+              "is_unfinished",
+              "busy_in_window_ns",
+              "client_utid",
+              "client_tid",
+              "client_thread_name",
+              "client_upid",
+              "client_process_name"
+            ]
+          },
+          {
+            "id": "waiting_sync_calls",
+            "sha256": "d823423149cca1f732d21c9875da700f7b680856005af49904113f5e72c3303c",
+            "required_columns": [
+              "server_upid",
+              "server_process_name",
+              "target_role",
+              "call_slice_id",
+              "call_ts",
+              "call_dur",
+              "is_unfinished",
+              "waited_in_window_ns",
+              "call_state",
+              "client_utid",
+              "client_tid",
+              "client_thread_name",
+              "client_upid",
+              "client_process_name",
+              "client_is_main_thread",
+              "server_utid",
+              "server_tid",
+              "server_thread_name",
+              "reply_dur"
             ]
           }
         ]
@@ -1947,31 +2099,55 @@
         "steps": [
           {
             "id": "apply_transaction_summary",
-            "sha256": "6b0bb3b34dca03d7f10a6031473aadb867689c41c01575062c174469cc9e6c54",
+            "sha256": "bf4556194f70bbc2de66ffe0ea19761b9a7958ee6753df3f3c63e38fb25a2af7",
             "required_columns": [
               "total_apply_transactions",
               "total_set_transaction_state",
               "total_blast_bq",
               "total_queue_buffer",
-              "avg_apply_to_latch_ms"
+              "avg_apply_to_latch_ms",
+              "pairing_status",
+              "sf_event_scope",
+              "app_event_scope"
             ]
           },
           {
             "id": "queue_to_transaction_delay",
-            "sha256": "2e8919fad62ff3d770e9e525ef834bc9aede991935884939738845bd3d2165e6",
+            "sha256": "00b9bd1bf91815117f4a6711dbdc14514b91712fd3612d97b26ea033cf1ad0d8",
             "required_columns": [
               "bucket",
-              "count"
+              "count",
+              "pairing_status"
             ]
           },
           {
             "id": "per_layer_transactions",
-            "sha256": "26b70db8e53204e1f67e2072f4bb54a5067c8e1eda1ae32fd8c7beafaef278de",
+            "sha256": "e323cd6c03cdc3d1cff5505e14205e93cb15cd0abc450e46237f9f389c40a4f8",
             "required_columns": [
+              "upid",
+              "process_name",
               "layer_name",
               "frame_count",
               "jank_count",
-              "avg_dur_ms"
+              "avg_dur_ms",
+              "evidence_scope"
+            ]
+          },
+          {
+            "id": "buffer_tx_pending_observations",
+            "sha256": "9320fd187d0b50c355604655976e8fb38345f79735ddda4a55c2487b36b12e16",
+            "required_columns": [
+              "track_id",
+              "track_name",
+              "sample_count",
+              "received_updates",
+              "removed_updates",
+              "min_pending_updates",
+              "max_pending_updates",
+              "last_pending_updates",
+              "coverage_status",
+              "evidence_scope",
+              "claim_boundary"
             ]
           }
         ]
@@ -2170,7 +2346,7 @@
         "steps": [
           {
             "id": "vsync_config",
-            "sha256": "2431c412b476a5318c7ec508cae22e8a0cd8558b43f50cd4378c79aebca4f695",
+            "sha256": "5f8f47fae493fc5fa572239b23b27795a274ea28fe768286dd6807de4014aec0",
             "required_columns": [
               "vsync_period_ns",
               "refresh_rate_hz"
@@ -2178,7 +2354,7 @@
           },
           {
             "id": "presentation_cadence_audit",
-            "sha256": "cb50b6ccf30bea95bdd1947f67ac62170e2dbeef8b41b09e5133976464136550",
+            "sha256": "f95f8a278910c772228cd619f6fe3fcdf1d66080b856904072a5c13cad6ce46f",
             "required_columns": [
               "layer_name",
               "burst_id",
@@ -2201,7 +2377,7 @@
           },
           {
             "id": "consumer_jank_frames",
-            "sha256": "c8b174d3ef075528b507c1a43e2fee7265831a27abaa6e273d3ddcf0fedb9532",
+            "sha256": "17e32bbf71c268557894650e755c4966292f00843977a3162bd783d9674eb069",
             "required_columns": [
               "frame_id",
               "layer_name",
@@ -2221,7 +2397,7 @@
           },
           {
             "id": "consumer_jank_summary",
-            "sha256": "b06bd8bfa5baa49433da698b454996591f3c00062e6685a32126c9638cf03b6a",
+            "sha256": "288d7a9af61a7da26fb2122aaea8d0b2823c4990415f2aa1263d412b5e796355",
             "required_columns": [
               "total_frames",
               "consumer_jank_frames",
@@ -2238,7 +2414,7 @@
           },
           {
             "id": "jank_severity_distribution",
-            "sha256": "bc1c349c857c7beb56e1a1462ef80f12b3fb081acf96737ec639e212237e0628",
+            "sha256": "f6a217e3499abc1b6d870f9f7eae1c0c292575216bbf8665e7ed92f6fecf668b",
             "required_columns": [
               "severity",
               "count",
@@ -3182,7 +3358,7 @@
         "steps": [
           {
             "id": "gap_summary",
-            "sha256": "044dc7bbd1a7ce94b2904caef3e749a7d113d11f79eaf8d53ddea26fc8392fb1",
+            "sha256": "107ff8ebe3aa7c60d787a7dd37b1d1b8fad414ac7eaca17f0ac94f2c491613a9",
             "required_columns": [
               "total_frames",
               "total_gaps",
@@ -3194,7 +3370,7 @@
           },
           {
             "id": "gap_list",
-            "sha256": "c3649d18880875042b0170f7d91b9369ba0fdd164637311240672854d4ef205e",
+            "sha256": "250c426764d5198ba03b03c64e359063971a823ccddaf7a507e834ad8437cb15",
             "required_columns": [
               "gap_start",
               "gap_ns",
@@ -3496,7 +3672,7 @@
           },
           {
             "id": "gpu_fence_waits",
-            "sha256": "2989a8832533a7a6fb2fb06fcf2cf195346735050b6d6d4f76f16b162be12388",
+            "sha256": "0ee8e0c10dad9be71e3a970eb3cde5fa93e97d22fc006ee4a9f3357a627bc162",
             "required_columns": [
               "total_fence_waits",
               "total_wait_ms",
@@ -3688,14 +3864,31 @@
         "steps": [
           {
             "id": "perf_counter_hotspots",
-            "sha256": "146c14aa553bbbb0ff3189f440021fdb45cd7b08af88036a2f6195418152f5d4",
+            "sha256": "c14ef81dfb89e34098f689f7404f6ba02b61741b4996b228bcfd13874108764f",
             "required_columns": [
               "counter_name",
               "process_name",
               "thread_name",
               "sample_count",
-              "total_counter_value",
-              "avg_counter_value"
+              "total_counter_delta",
+              "avg_counter_delta"
+            ]
+          },
+          {
+            "id": "perf_counter_ratios",
+            "sha256": "c0d0468903c7fcdc720b1244e6cbdb5aa960107f96e1d312f44e47c8e77b1e12",
+            "required_columns": [
+              "process_name",
+              "upid",
+              "samples",
+              "cycles_share_pct",
+              "cycles_m",
+              "instructions_m",
+              "ipc",
+              "cache_references_m",
+              "cache_misses_m",
+              "cache_miss_pct",
+              "mpki"
             ]
           }
         ]
@@ -4442,7 +4635,7 @@
         "steps": [
           {
             "id": "present_fence_stats",
-            "sha256": "3fb78595c3d6c36e01a64b918d63c2ee7e6e8c0547f2c3eb8a40fa69c2284d22",
+            "sha256": "1a57d5da6d051ddf7649e1b38212b57e9828b3f51701ecbcf2f974b3d1a9fd67",
             "required_columns": [
               "total_fences",
               "avg_wait_ms",
@@ -4693,16 +4886,53 @@
         "steps": [
           {
             "id": "score_pipelines",
-            "sha256": "d7a4b49cf8593c5f36c23491466b631f531ecaadaca0a00ecaf2dae3a71ab475",
+            "sha256": "1f2264c2ed973821d5b6fb10b55c6c3a7d9351f72a14494fe27e937cf5e23249",
             "required_columns": []
           },
           {
+            "id": "layer_signals",
+            "sha256": "44bb69640bea9fd45ff506b400f0b1f2606816724306f9f90e8eb49cf859aab0",
+            "required_columns": [
+              "observed_path",
+              "target_process",
+              "output_share",
+              "hwui_draw_frames",
+              "host_submissions",
+              "surfaceview_submissions",
+              "texture_submissions",
+              "sf_host_frames",
+              "sf_surfaceview_frames",
+              "sf_surface_latches",
+              "camera_latches",
+              "video_latches",
+              "webview_draw_frames",
+              "app_layer_count",
+              "app_layer_names",
+              "has_surfaceview_layer",
+              "has_video_layer",
+              "has_camera_layer",
+              "has_flutter_layer"
+            ]
+          },
+          {
             "id": "determine_pipeline",
-            "sha256": "fec2f0a3773db4f348e32ef5e2c1ecd57ab119022a2b6dfb4c9024e287295f49",
+            "sha256": "35b5ec37b896cf965a5c46f214413ba22977397c5c3962ed24f88043ece96367",
             "required_columns": [
               "primary_pipeline_id",
               "primary_rendering_type_id",
               "primary_confidence",
+              "primary_basis",
+              "target_process",
+              "hwui_draw_frames",
+              "host_submissions",
+              "surfaceview_submissions",
+              "texture_submissions",
+              "sf_host_frames",
+              "sf_surfaceview_frames",
+              "sf_surface_latches",
+              "camera_latches",
+              "video_latches",
+              "webview_draw_frames",
               "candidates_list",
               "rendering_type_candidates_list",
               "related_rendering_type_candidates_list",
@@ -4712,7 +4942,7 @@
           },
           {
             "id": "subvariants",
-            "sha256": "f4ce1292253408c3083a78e07349e15ca8cdfd9acffaf734c14312f0aced666d",
+            "sha256": "e967233f7c9364f835e284fdb9ffb3a71da7f0f31dea3a02db8dcb7fbfdd1d51",
             "required_columns": [
               "buffer_mode",
               "flutter_engine",
@@ -4722,7 +4952,7 @@
           },
           {
             "id": "trace_requirements",
-            "sha256": "12be9a31c327dc85b8529a131c63d7c973daa2d3814258d512f5fa4d9916c17f",
+            "sha256": "6306c0502cf636d1225e72775953db78e3216c5a40f950cf3206c228436d63cd",
             "required_columns": [
               "hint_gfx",
               "hint_input",
@@ -4733,7 +4963,7 @@
           },
           {
             "id": "active_rendering_processes",
-            "sha256": "34a6cbb62165c766be0b7d0cbe6f19fce7db0dc04b624f67e5de049d27dbccb4",
+            "sha256": "8cff95d7518ab9c7450f4792e096ef3def3018abe718556b201ea48e4bbca467",
             "required_columns": [
               "upid",
               "process_name",
@@ -4742,20 +4972,8 @@
             ]
           },
           {
-            "id": "layer_signals",
-            "sha256": "65e3636a52ee4c05abf47814728891057c75ebe063c42fd00d4816b71795c6ac",
-            "required_columns": [
-              "app_layer_count",
-              "app_layer_names",
-              "has_surfaceview_layer",
-              "has_video_layer",
-              "has_flutter_layer",
-              "has_camera_layer"
-            ]
-          },
-          {
             "id": "extra_rhythm_signals",
-            "sha256": "809f2523cdacacfd38b55d15e8f101e8700bd23bba7a068c30691aa9e058080f",
+            "sha256": "2137b7c6236af19206dc2c8c730ad4329eeab32e8c8a77ebdcc767508200b283",
             "required_columns": [
               "swappy_count",
               "swappy_vk_count",
@@ -4770,7 +4988,7 @@
           },
           {
             "id": "bufferqueue_path_signals",
-            "sha256": "acdc6aea90bd09378cbb21e3093cccb24f7e6e45d7a157cc84f363d4f66af8d0",
+            "sha256": "d0d1dc43e72fe2bcda9b1f0ebe3fe250f4347558d28572b32a49fe8ae8991bc2",
             "required_columns": [
               "blast_bq_count",
               "apply_transaction_count",
@@ -4800,7 +5018,7 @@
         "steps": [
           {
             "id": "rn_bridge_frame_overlap",
-            "sha256": "d191b04ea8159ecd61ca0f071d2b24ebaaedb60a9a6aef302319c5798e69070c",
+            "sha256": "d97e10dc109d23bf50fc16ebe74ebc1f1b70f56c47272502794eccd4cd627ed3",
             "required_columns": [
               "ts",
               "dur_ns",
@@ -4833,7 +5051,7 @@
         "steps": [
           {
             "id": "fabric_frame_overlap",
-            "sha256": "e9bc507031dd86cbd4b7bb128a0cf071fbd0547e1acee456df0c00dab4e1926c",
+            "sha256": "e7ad5022731339653fa05f7b89a23b214bb40d1ba8f139e44d081f88cfcc6eaf",
             "required_columns": [
               "ts",
               "dur_ns",
@@ -4846,6 +5064,65 @@
               "janky_frames",
               "max_overlap_ms",
               "severity"
+            ]
+          }
+        ]
+      },
+      {
+        "target": "runnable_cpu_occupancy_in_range",
+        "source_file": "backend/skills/atomic/runnable_cpu_occupancy_in_range.skill.yaml",
+        "modules": [
+          {
+            "name": "intervals.intersect",
+            "source_path": "perfetto/src/trace_processor/perfetto_sql/stdlib/intervals/intersect.sql"
+          },
+          {
+            "name": "linux.threads",
+            "source_path": "perfetto/src/trace_processor/perfetto_sql/stdlib/linux/threads.sql"
+          }
+        ],
+        "steps": [
+          {
+            "id": "root",
+            "sha256": "85e91231e8d8459d5982797bc0794dba704310c1c9ae1420a2fec95acd0fc1e5",
+            "required_columns": [
+              "window_id",
+              "window_start_ts",
+              "window_end_ts",
+              "window_dur_ns",
+              "upid",
+              "pid",
+              "process_name",
+              "utid",
+              "tid",
+              "thread_name",
+              "role",
+              "runnable_ns",
+              "targets_with_runnable",
+              "targets_omitted",
+              "ucpu",
+              "cpu",
+              "cpu_basis",
+              "cpu_runnable_ns",
+              "cpu_segment_count",
+              "idle_ns",
+              "unattributed_ns",
+              "occupant_kind",
+              "occupant_rank",
+              "occupant_utid",
+              "occupant_tid",
+              "occupant_thread_name",
+              "occupant_upid",
+              "occupant_pid",
+              "occupant_process_name",
+              "occupant_is_kernel",
+              "occupant_count",
+              "occupied_ns",
+              "segment_count",
+              "share_of_runnable",
+              "occupancy_evidence",
+              "kernel_thread_source",
+              "evidence_scope"
             ]
           }
         ]
@@ -5156,7 +5433,7 @@
         "steps": [
           {
             "id": "root",
-            "sha256": "58291873f2dbe0eec397cacc4b833a8b4facdc1850fe6ef51fd89392e02e2863",
+            "sha256": "961f8aa2d5e2e6827b47e0b6c8b0dd279d2022491d1fd1dfdbbf624ad5a0a3d1",
             "required_columns": [
               "metric",
               "value",
@@ -5320,7 +5597,7 @@
         "steps": [
           {
             "id": "root",
-            "sha256": "f7cfe06fd429333f498d6f9538127394939c805a29802db0c82778526559ed81",
+            "sha256": "1f247005faebbf6af7532e57589c746254dd369a368e459ea24be128f4060549",
             "required_columns": [
               "startup_id",
               "upid",
@@ -5336,6 +5613,16 @@
               "ttfd_ms",
               "rating",
               "original_type",
+              "stdlib_platform_marker",
+              "classification_basis",
+              "bind_application_dur_ms",
+              "activity_start_dur_ms",
+              "activity_resume_dur_ms",
+              "bind_app_start_ts",
+              "bind_app_end_ts",
+              "process_start_ts",
+              "process_first_state_ts",
+              "first_state_before_start_ms",
               "type_reclassified",
               "type_confidence"
             ]
@@ -5984,7 +6271,7 @@
         "steps": [
           {
             "id": "root",
-            "sha256": "6d287f238703b86beca8857f1ec09245fa0ccd7e1be3b9e607fe579cbad8e1fb",
+            "sha256": "f635f4f95fcca6f4d044939a904169e54195b04fb4ad1449f4dc06b08283704f",
             "required_columns": [
               "window_id",
               "window_start_ts",
@@ -6043,7 +6330,7 @@
         "steps": [
           {
             "id": "root",
-            "sha256": "78151d52cf3ef959291b9d75a653ad9c8f0db61571aec66e73d54ac19e21cc59",
+            "sha256": "bf18e39e913e4f3f31c7bcbf02e7cd11c88d25543eadcf93ec6d8020f8768267",
             "required_columns": [
               "window_id",
               "window_start_ts",
@@ -6062,6 +6349,7 @@
               "running_ns",
               "runnable_ns",
               "runnable_preempted_ns",
+              "runnable_non_preempted_ns",
               "sleeping_ns",
               "uninterruptible_ns",
               "other_state_ns",
@@ -6239,7 +6527,7 @@
         "steps": [
           {
             "id": "detect_vsync_config",
-            "sha256": "957e39bff2ebb84256f4f1e501bc11b8a6f6cfc3542969d81b7f7bbae94104d1",
+            "sha256": "e886d501d6db05706bc11c9128c73fb85818178b3c4cda81856f7a307a5adfa0",
             "required_columns": [
               "vsync_period_ns",
               "refresh_rate_hz",
@@ -6262,7 +6550,7 @@
         "steps": [
           {
             "id": "detect_vsync_period",
-            "sha256": "a8ceacd60f9bf8c893d825e6c8abee0f7de63bdd5ce1509968acc1e6603510fa",
+            "sha256": "06f49e1fa298670cd76f125011880aff69e26465c91c9fdef6cfb8bf8f5d2578",
             "required_columns": [
               "vsync_period_ns",
               "detected_refresh_rate_hz",
@@ -6701,6 +6989,15 @@
             ]
           },
           {
+            "id": "anr_event_brief",
+            "sha256": "2370bbc5acb86e4a66ec883f8d4a2fbb3c7187decc12a5c632f2017e6f25e638",
+            "required_columns": [
+              "process_name",
+              "anr_type",
+              "subject_preview"
+            ]
+          },
+          {
             "id": "trigger_classification",
             "sha256": "03ab2b10889854953a901b8b588d3e4f5fdab3069c3ab6a454e02a0e72a37a7f",
             "required_columns": [
@@ -6790,7 +7087,7 @@
           },
           {
             "id": "get_anr_events",
-            "sha256": "f148524c27567a1098cb3f7e88dd2b77ec93d47c3adb0b9e983a94006b92d77f",
+            "sha256": "5ccb292c5646013c40a8bff97e560ee8fbe8c867a4e67c34a37afe23d169215f",
             "required_columns": [
               "error_id",
               "process_name",
@@ -6798,13 +7095,17 @@
               "anr_type",
               "trigger_type",
               "anr_dur_ms",
+              "timer_delay",
               "anr_ts",
               "perfetto_start",
               "type_display",
               "timeout_source",
               "analysis_focus",
               "subject_preview",
-              "root_cause_pattern_hints"
+              "root_cause_pattern_hints",
+              "upid",
+              "perfetto_end",
+              "timer_delay_status"
             ]
           },
           {
@@ -7383,6 +7684,112 @@
           }
         ],
         "steps": [
+          {
+            "id": "camera_frame_population",
+            "sha256": "9753c13fdc9c4773216ab5de4906c7ca0f6d33123b2a7e3ed904546d18db0937",
+            "required_columns": [
+              "frame_kind",
+              "upid",
+              "process_name",
+              "layer_name",
+              "frame_count",
+              "dropped_frames",
+              "incomplete_frames",
+              "window_excluded_endpoints",
+              "prediction_error_frames",
+              "scope",
+              "limitation"
+            ]
+          },
+          {
+            "id": "camera_callback_cadence",
+            "sha256": "bf030a33219e0d7f520359298581a7d8aab332e81e4d2cf4a03c60ae05a7c3f1",
+            "required_columns": [
+              "source_upid",
+              "source_process",
+              "source_surface",
+              "callback_count",
+              "callback_threads",
+              "observed_intervals",
+              "avg_interval_ns",
+              "p95_interval_ns",
+              "max_interval_ns",
+              "observed_callback_fps",
+              "configured_target_status",
+              "scope",
+              "limitation"
+            ]
+          },
+          {
+            "id": "camera_display_cadence",
+            "sha256": "c65c54ef4262a17af7edf234abe4e5866d4d0faf8c6ac8490c705918d6d9c1ff",
+            "required_columns": [
+              "upid",
+              "process_name",
+              "presented_display_frames",
+              "observed_intervals",
+              "avg_present_interval_ns",
+              "p50_present_interval_ns",
+              "p95_present_interval_ns",
+              "max_present_interval_ns",
+              "scope",
+              "source",
+              "limitation"
+            ]
+          },
+          {
+            "id": "camera_surface_cadence",
+            "sha256": "f7ba7caa7376dd90462613ce5ae264701b9e8befd2e9ae39408422eba0405b15",
+            "required_columns": [
+              "sf_upid",
+              "bindable_surface",
+              "observed_buffer_keys",
+              "presented_buffers",
+              "unavailable_bindings",
+              "observed_intervals",
+              "p95_present_interval_ns",
+              "max_present_interval_ns",
+              "arrival_binding_status",
+              "scope",
+              "limitation"
+            ]
+          },
+          {
+            "id": "camera_buffer_delivery",
+            "sha256": "934eed81f7e8962817d0282d16138542bdedc0559a3b6e18e21c913d71b65caa",
+            "required_columns": [
+              "sf_upid",
+              "bindable_surface",
+              "buffer_number",
+              "latch_id",
+              "commit_id",
+              "display_token",
+              "display_id",
+              "latch_ts",
+              "display_present_ts",
+              "binding_status",
+              "arrival_binding_status",
+              "limitation"
+            ]
+          },
+          {
+            "id": "camera_binder_execution",
+            "sha256": "8801ac09393f8e3483f32967aa6a67b6fa9aefdb238c329ff31ea3c0ab0fd9e1",
+            "required_columns": [
+              "client_upid",
+              "server_upid",
+              "client_process",
+              "server_process",
+              "transactions",
+              "avg_client_wall_ns",
+              "avg_server_wall_ns",
+              "server_state_observed_txns",
+              "avg_server_running_ns",
+              "avg_server_state_observed_ns",
+              "headroom_status",
+              "limitation"
+            ]
+          },
           {
             "id": "evidence_coverage",
             "sha256": "d3fff49c18b116de3fcc33a877cf9fbfe33736a8a295eea83bd3c7b85d483ccb",
@@ -8420,7 +8827,7 @@
         "steps": [
           {
             "id": "flutter_frame_overview",
-            "sha256": "8b4ec07ab4e461be0594c6abb4fe77b3c34c27ac990d5b82711f1dcdcf2339a1",
+            "sha256": "6258d6d6d242360253323e1bf5950cdf68ab9dfbed4db982c33599dfbd8636b3",
             "required_columns": [
               "total_frames",
               "avg_frame_ms",
@@ -8450,7 +8857,7 @@
           },
           {
             "id": "flutter_consumer_jank",
-            "sha256": "a445d1e6fff5b699790ed22eddbd0729c5eebfa48afde01ecc7de2d7a0197a7f",
+            "sha256": "b9586bcff8f47c4aeb52bb13b3ad2d8414df9b941fea91c202fd85457e73c5e0",
             "required_columns": [
               "jank_type",
               "count",
@@ -10767,6 +11174,10 @@
           {
             "name": "android.monitor_contention",
             "source_path": "perfetto/src/trace_processor/perfetto_sql/stdlib/android/monitor_contention.sql"
+          },
+          {
+            "name": "intervals.intersect",
+            "source_path": "perfetto/src/trace_processor/perfetto_sql/stdlib/intervals/intersect.sql"
           }
         ],
         "steps": [
@@ -10953,24 +11364,27 @@
           },
           {
             "id": "buffer_tx_coverage_probe",
-            "sha256": "58e3f404a6b66427f1268df714a7a482c6448c0a9b5a0a684a0dcc4e527d5218",
+            "sha256": "671086bfd06e0a499319b64381e7382bcdce17a84601345a42e1eead7cc2eada",
             "required_columns": [
               "target_process_count",
               "target_process_status",
               "frame_timeline_frames",
               "buffer_tx_frames",
+              "received_buffer_updates",
               "frame_timeline_to_buffer_tx_ratio",
+              "source_event_ratio",
               "buffer_tx_track_id",
               "frame_source_track",
               "buffer_tx_effective_span_ns",
               "coverage_status",
               "should_fallback",
+              "source_event_ratio_status",
               "root_cause_evidence_scope"
             ]
           },
           {
             "id": "performance_summary",
-            "sha256": "534c710531d908bb0a41fb4bc946faaa8b51e00140ba25d0099ad56e8ea5127e",
+            "sha256": "bf921564d6057f353e232f0a48641cf27c3f06f414b83b4b7bbcfac6bec8b727",
             "required_columns": [
               "total_frames",
               "perceived_jank_frames",
@@ -10983,14 +11397,16 @@
               "refresh_rate",
               "avg_frame_dur",
               "p95_frame_dur",
-              "present_interval_source",
-              "rating"
+              "present_interval_source"
             ]
           },
           {
             "id": "buffer_tx_performance_fallback",
-            "sha256": "1d167502030d3526b1566496a4238f14526eb5c420e8147ad94e2d5859874c78",
+            "sha256": "770f5d2914a5f3da841c8c5df972e0f3883ae98d92a85d934b9f8a151437dc90",
             "required_columns": [
+              "received_buffer_updates",
+              "received_update_rate_hz",
+              "received_update_span_ns",
               "total_frames",
               "actual_fps",
               "duration_sec",
@@ -10999,6 +11415,8 @@
               "vsync_source",
               "frame_source_track",
               "frame_timeline_to_buffer_tx_ratio",
+              "source_event_ratio",
+              "source_event_ratio_status",
               "coverage_status",
               "evidence_status",
               "present_interval_source",
@@ -11007,12 +11425,22 @@
           },
           {
             "id": "smoothness_basis",
-            "sha256": "dadcf0d5d571680ec9e13d5d0cbdde0b1d5ed6b068f982fa411a75b71cd8e98c",
+            "sha256": "993590272194ece560c9d5614f8ed92b5dec9d17e93b3930f4629e3b559932ac",
             "required_columns": [
               "process_name",
               "session_id",
               "layer_name",
               "verdict_basis",
+              "primary_layer",
+              "smoothness_rating",
+              "layer_frames",
+              "layer_tagged_frames",
+              "layer_tagged_pct",
+              "layer_hybrid_frames",
+              "layer_hybrid_pct",
+              "layer_present_gap_count",
+              "layer_over_budget_gaps",
+              "layer_over_budget_pct",
               "cadence_metric",
               "cadence_gap_p50_ns",
               "cadence_gap_p95_ns",
@@ -11037,6 +11465,25 @@
               "start_ts",
               "end_ts",
               "upid"
+            ]
+          },
+          {
+            "id": "flutter_swap_touch_gaps",
+            "sha256": "cc08e68e4daeb1586275c0d61215a982a960c20d67ec438399eb7e2d2fee3065",
+            "required_columns": [
+              "process_name",
+              "swap_count",
+              "complete_contacts",
+              "gap_budget_ns",
+              "gap_class",
+              "gaps",
+              "max_gap_ns",
+              "max_touch_overlap_ns",
+              "touch_over_budget_gaps",
+              "between_contact_gaps",
+              "unresolved_touch_gaps",
+              "longest_touch_gap_ns",
+              "longest_unresolved_gap_ns"
             ]
           },
           {
@@ -11072,18 +11519,19 @@
           },
           {
             "id": "input_data_check",
-            "sha256": "d934f8314af4524f26ba5b11a09b578b8cbaac85111fadf744e35835feb5f20a",
+            "sha256": "9ad15c5ad125f762f1814e8a4316104ecf48823207c0bad086d6bf8bc0a71412",
             "required_columns": [
               "input_data_status",
               "total_input_events",
               "move_events",
+              "move_event_source",
               "frame_matched_events",
               "target_processes"
             ]
           },
           {
             "id": "input_latency_summary",
-            "sha256": "a49f419a9e11ab1e1aecc1dded9ea39881f18e1c061a23d54ba9546d4c720234",
+            "sha256": "130a3396934ea271b34b0c175db06dfd01e78103e1c54fd440d6523d20f3f6e1",
             "required_columns": [
               "target_process",
               "total_input_events",
@@ -11110,7 +11558,7 @@
           },
           {
             "id": "jank_type_stats",
-            "sha256": "69839b1893f9ce126571f4315dac7628c6d0c9a8920ad330124ba98046948f30",
+            "sha256": "5716b123b8e7bdb0f9a462547060e304bbd061d3426673ad6d3838b9d8479183",
             "required_columns": [
               "jank_type",
               "count",
@@ -11126,7 +11574,7 @@
           },
           {
             "id": "scroll_sessions",
-            "sha256": "28180efed37ab407fceb9a606b5538e24061885aecb95ccfe9ec720de391a7f4",
+            "sha256": "9a973ae967445e0a2655f1542d819f2c3db1b2bc6088df0bbcae6fc4fe08b985",
             "required_columns": [
               "session_id",
               "process_name",
@@ -11142,7 +11590,7 @@
           },
           {
             "id": "session_stats_batch",
-            "sha256": "2ae328e81205028c807027454acead4d8314d26602dc47d55369fdfbdbdb5253",
+            "sha256": "97b3c87a8a020539af3b9c5e2343737e9d268cc1b85570f3fe2b5e1f33cdbb0d",
             "required_columns": [
               "upid",
               "session_id",
@@ -11155,7 +11603,7 @@
           },
           {
             "id": "session_jank",
-            "sha256": "c9538360f442d987631f482bcde5c3b84356d69f3a32baf0f7588524eb07e09c",
+            "sha256": "f86c7d6b81601ae82c6f2844b05073ca688f9fd3e3b73ebca2e1dbf42ad1f952",
             "required_columns": [
               "session_id",
               "frame_count",
@@ -11169,7 +11617,7 @@
           },
           {
             "id": "get_app_jank_frames",
-            "sha256": "845c88b99118261cbb0defbc26de912fdb61f8ca32cbe4182d0614f1486549e9",
+            "sha256": "577004435c7e4b5f2ecf5d828a017fab956f0257631aca98a7a8960146db9dd0",
             "required_columns": [
               "frame_id",
               "frame_identity_key",
@@ -11205,7 +11653,7 @@
           },
           {
             "id": "batch_frame_root_cause",
-            "sha256": "c806bacbc68f741ed7d7ccdb210f207d22b5280110f9fdd19fdde9c7bfb1141b",
+            "sha256": "f93c5b9499ff65977a412b1037a8788f774551c204f70f8ef4abfd4953bda5b6",
             "required_columns": [
               "system_evidence_json",
               "frame_id",
@@ -11377,7 +11825,7 @@
           },
           {
             "id": "root_cause_classification",
-            "sha256": "aad23e61096351a712e2f47f436a08789a2f324f89357c7c5d1919168c795b5a",
+            "sha256": "0b79067fd67fa79e2895e52b4a5d169e8b3922aa19059af0b61dfb0722c74c47",
             "required_columns": [
               "problem_category",
               "problem_component",
@@ -11388,7 +11836,7 @@
           },
           {
             "id": "fallback_no_frame_timeline",
-            "sha256": "2b2d963521058e260c0742490de5d54a11b49204824a61e2893622941895a979",
+            "sha256": "7e083b7da4382385a295938986e28ef6c8aecc474199f273cb3dfd64356df837",
             "required_columns": [
               "status",
               "missing_table",
@@ -11897,7 +12345,7 @@
           },
           {
             "id": "vsync_config",
-            "sha256": "5599f05a55c289539b7a439bef32d586a6e1fd6cb5bedb792caa490862f349ff",
+            "sha256": "0079400522cd0896bd24f04f84b129eadd7a4313bb5bde36a13e06500bd7c9ca",
             "required_columns": [
               "refresh_rate_hz",
               "vsync_period_ms",
@@ -12310,7 +12758,7 @@
         "steps": [
           {
             "id": "drawfunctor_signal_summary",
-            "sha256": "758c0c826f2e5e3d6fc8e201bc2873a01f23983ed9fafd75b7a47bf36163e385",
+            "sha256": "c8febf5b089c9ceebbf74fa545748cda2b4ae122224be4e490ed6cb256d94e64",
             "required_columns": [
               "phase",
               "process_name",
@@ -12323,7 +12771,7 @@
           },
           {
             "id": "drawfunctor_frame_overlap",
-            "sha256": "595c9f7c6cf348f6dec4675421b13a01d210d7a948ce8ab4be4ada48d5a03913",
+            "sha256": "cd7f82efc8c90b49c1bbc01f485e2b3aafbba98ed8efa7649abfd404e733eaab",
             "required_columns": [
               "ts",
               "dur_ns",
@@ -13802,6 +14250,12 @@
         "steps": []
       },
       {
+        "target": "pipeline_aosp_standard",
+        "source_file": "backend/skills/pipelines/aosp_standard.skill.yaml",
+        "modules": [],
+        "steps": []
+      },
+      {
         "target": "pipeline_camera_pipeline",
         "source_file": "backend/skills/pipelines/camera_pipeline.skill.yaml",
         "modules": [],
@@ -13816,6 +14270,12 @@
       {
         "target": "pipeline_compose_standard",
         "source_file": "backend/skills/pipelines/compose_standard.skill.yaml",
+        "modules": [],
+        "steps": []
+      },
+      {
+        "target": "pipeline_flutter_surfaceview",
+        "source_file": "backend/skills/pipelines/flutter_surfaceview.skill.yaml",
         "modules": [],
         "steps": []
       },
@@ -13892,6 +14352,12 @@
         "steps": []
       },
       {
+        "target": "pipeline_surfaceview",
+        "source_file": "backend/skills/pipelines/surfaceview.skill.yaml",
+        "modules": [],
+        "steps": []
+      },
+      {
         "target": "pipeline_surfaceview_blast",
         "source_file": "backend/skills/pipelines/surfaceview_blast.skill.yaml",
         "modules": [],
@@ -13912,6 +14378,12 @@
       {
         "target": "pipeline_video_overlay_hwc",
         "source_file": "backend/skills/pipelines/video_overlay_hwc.skill.yaml",
+        "modules": [],
+        "steps": []
+      },
+      {
+        "target": "pipeline_video_playback",
+        "source_file": "backend/skills/pipelines/video_playback.skill.yaml",
         "modules": [],
         "steps": []
       },

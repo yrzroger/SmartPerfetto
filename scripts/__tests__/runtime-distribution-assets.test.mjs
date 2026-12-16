@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -13,22 +14,36 @@ import {
   writeFileSync,
 } from 'node:fs';
 import {tmpdir} from 'node:os';
-import {join, resolve} from 'node:path';
+import {basename, join, resolve} from 'node:path';
 import test from 'node:test';
 import {load as loadYaml} from 'js-yaml';
 
 const root = resolve(import.meta.dirname, '../..');
 
-test('Docker carries static backend surfaces and a host-independent OpenCode binary', () => {
+test('Docker carries static backend surfaces and no removed OpenCode executable', () => {
   const dockerfile = readFileSync(join(root, 'Dockerfile'), 'utf8');
   assert.match(dockerfile, /COPY backend\/public \.\/backend\/public/);
   assert.match(dockerfile, /COPY backend\/knowledge \.\/backend\/knowledge/);
   assert.doesNotMatch(dockerfile, /knowledge-pack/);
-  assert.match(dockerfile, /opencode-linux-x64-baseline\/bin\/opencode/);
-  assert.match(dockerfile, /opencode-linux-arm64\/bin\/opencode/);
-  assert.match(dockerfile, /rm -f "\$OPENCODE_DEST"/);
-  assert.match(dockerfile, /ln "\$OPENCODE_SOURCE" "\$OPENCODE_DEST"/);
-  assert.match(dockerfile, /"\$OPENCODE_DEST" --version/);
+  assert.doesNotMatch(dockerfile, /opencode/i);
+});
+
+test('Docker prebuild check runs with only the scripts copied into its stage', (t) => {
+  const stage = mkdtempSync(join(tmpdir(), 'smartperfetto-docker-prebuild-'));
+  t.after(() => rmSync(stage, {recursive: true, force: true}));
+  const dockerfile = readFileSync(join(root, 'Dockerfile'), 'utf8');
+  const block = dockerfile.split(' AS frontend-prebuild-check')[1].split('\nFROM ')[0];
+  const scripts = join(stage, 'scripts');
+  mkdirSync(scripts);
+  for (const [, sources] of block.matchAll(/^COPY (.+) \.\/scripts\/$/gm)) {
+    for (const src of sources.split(/\s+/)) copyFileSync(join(root, src), join(scripts, basename(src)));
+  }
+  const result = spawnSync(process.execPath, [join(scripts, 'check-frontend-prebuild.cjs')], {
+    cwd: stage,
+    env: {...process.env, SMARTPERFETTO_PREBUILD_CHECK_DIR: join(root, 'frontend')},
+    encoding: 'utf8',
+  });
+  assert.equal(result.status, 0, result.stderr);
 });
 
 test('npm and portable artifacts verify the same backend runtime surfaces', () => {
@@ -46,10 +61,11 @@ test('npm and portable artifacts verify the same backend runtime surfaces', () =
     assert.match(portableVerifier, new RegExp(asset.replaceAll('/', '\\/')));
   }
   for (const target of ['windows-x64', 'macos-arm64', 'linux-x64']) {
+    // The Claude Agent SDK binary stays for the hidden one-release fallback engine.
     assert.match(
       portableVerifier,
       new RegExp(
-        `'${target}'[\\s\\S]*?required:[\\s\\S]*?node_modules\\/opencode-ai\\/bin\\/opencode\\.exe`,
+        `'${target}'[\\s\\S]*?required:[\\s\\S]*?node_modules\\/@anthropic-ai\\/claude-agent-sdk-`,
       ),
     );
     assert.match(
@@ -59,6 +75,7 @@ test('npm and portable artifacts verify the same backend runtime surfaces', () =
       ),
     );
   }
+  assert.doesNotMatch(portableVerifier, /opencode/i);
 });
 
 test('npm, Docker, and portable ship the same tracked backend/data runtime assets', () => {
@@ -97,16 +114,26 @@ test('npm, Docker, and portable ship the same tracked backend/data runtime asset
   assert.deepEqual(sorted(runtimeCopies.map(match => match[1])), tracked);
 });
 
-test('Pi provider-explicit runtime ships exact aligned optional dependencies and a real integration gate', () => {
+test('Pi default runtime ships exact aligned required dependencies and a real integration gate', () => {
   const backendPackage = JSON.parse(readFileSync(join(root, 'backend/package.json'), 'utf8'));
-  assert.equal(
-    backendPackage.optionalDependencies['@earendil-works/pi-agent-core'],
-    '0.85.1',
-  );
-  assert.equal(
-    backendPackage.optionalDependencies['@earendil-works/pi-ai'],
-    '0.85.1',
-  );
+  const backendLock = JSON.parse(readFileSync(join(root, 'backend/package-lock.json'), 'utf8'));
+  const piPackages = [
+    '@earendil-works/pi-agent-core',
+    '@earendil-works/pi-ai',
+    '@earendil-works/pi-coding-agent',
+  ];
+  const coreVersion = backendPackage.dependencies[piPackages[0]];
+  assert.match(coreVersion, /^\d+\.\d+\.\d+$/, 'Pi uses an exact stable version');
+  // Pi is the default runtime: a failed install must fail loudly, never be skipped as optional.
+  for (const name of piPackages) {
+    assert.equal(backendPackage.dependencies[name], coreVersion, `${name} must match the core pin`);
+    assert.equal(
+      backendLock.packages[`node_modules/${name}`]?.version,
+      coreVersion,
+      `${name} must resolve to the pinned version`,
+    );
+    assert.equal(backendPackage.optionalDependencies?.[name], undefined);
+  }
   assert.match(backendPackage.scripts['test:architecture'], /test:pi-provider-runtime/);
 
   const integrationGate = readFileSync(
@@ -282,7 +309,7 @@ test('frontend refresh rejects an incomplete build before modifying the committe
   const frontendDir = join(fixtureRoot, 'frontend');
   mkdirSync(versionDir, {recursive: true});
   mkdirSync(frontendDir, {recursive: true});
-  writeFileSync(join(distDir, 'index.html'), '<html></html>\n');
+  writeFileSync(join(distDir, 'index.html'), `<html data-perfetto_version='{"stable":"v-test"}'></html>\n`);
   writeFileSync(join(versionDir, 'manifest.json'), '{}\n');
   writeFileSync(join(frontendDir, 'sentinel.txt'), 'preserve me\n');
 
@@ -314,10 +341,12 @@ test('frontend refresh derives top-level Syntaqlite assets from the same version
   const versionDir = join(distDir, 'v-test');
   const versionAssetsDir = join(versionDir, 'assets');
   const frontendDir = join(fixtureRoot, 'frontend');
+  // A stale build can sort after the one selected by dist/index.html.
+  mkdirSync(join(distDir, 'v-zzz-stale'), {recursive: true});
   const frontendAssetsDir = join(frontendDir, 'assets');
   mkdirSync(versionAssetsDir, {recursive: true});
   mkdirSync(frontendAssetsDir, {recursive: true});
-  writeFileSync(join(distDir, 'index.html'), '<html><head></head></html>\n');
+  writeFileSync(join(distDir, 'index.html'), `<html data-perfetto_version='{"stable":"v-test"}'><head></head></html>\n`);
   writeFileSync(join(versionDir, 'frontend.css'), 'body {}\n');
   writeFileSync(join(versionDir, 'frontend_bundle.js'), 'const assets = [];\n');
   writeFileSync(join(versionDir, 'manifest.json'), '{}\n');
@@ -367,7 +396,7 @@ test('frontend refresh rejects missing Syntaqlite assets before modifying the ta
   const frontendDir = join(fixtureRoot, 'frontend');
   mkdirSync(versionAssetsDir, {recursive: true});
   mkdirSync(frontendDir, {recursive: true});
-  writeFileSync(join(distDir, 'index.html'), '<html><head></head></html>\n');
+  writeFileSync(join(distDir, 'index.html'), `<html data-perfetto_version='{"stable":"v-test"}'><head></head></html>\n`);
   writeFileSync(join(versionDir, 'frontend.css'), 'body {}\n');
   writeFileSync(join(versionDir, 'frontend_bundle.js'), 'const assets = [];\n');
   writeFileSync(join(versionDir, 'manifest.json'), '{}\n');
@@ -405,14 +434,14 @@ test('frontend refresh rejects missing Syntaqlite assets before modifying the ta
   );
 });
 
-test('Docker CI smokes both static routes and the packaged OpenCode executable', () => {
+test('Docker CI smokes both static routes and no removed OpenCode executable', () => {
   const workflow = readFileSync(
     join(root, '.github/workflows/backend-agent-regression-gate.yml'),
     'utf8',
   );
   assert.match(workflow, /curl -fsS http:\/\/127\.0\.0\.1:3000\/assistant-shell/);
   assert.match(workflow, /curl -fsS http:\/\/127\.0\.0\.1:3000\/admin-control-plane/);
-  assert.match(workflow, /opencode-ai\/bin\/opencode\.exe --version/);
+  assert.doesNotMatch(workflow, /opencode/i);
 });
 
 test('Docker publishing keeps stable and nightly tags separate', () => {
@@ -515,23 +544,23 @@ test('npm trusted publishing isolates release packaging from the OIDC publish cr
   assert.match(smokeJob, /needs:\s+- package\s+- propagation\n/);
 
   assert.match(smokeJob, /NPM_CONFIG_USERCONFIG:\s*\/dev\/null/);
-  assert.match(smokeJob, /npm install --no-audit --no-fund "@gracker\/smartperfetto@\$\{VERSION\}"/);
+  assert.match(smokeJob, /npm install --ignore-scripts --no-audit --no-fund "@gracker\/smartperfetto@\$\{VERSION\}"/);
   assert.match(smokeJob, /packageJson\.bin\[binName\]/);
   assert.match(smokeJob, /spawnSync\(\s+process\.execPath/);
   assert.ok(smokeJob.includes("['smp', ['--version']]"));
   assert.ok(smokeJob.includes("['smartperfetto', ['--help']]"));
   assert.ok(smokeJob.includes("['smp', ['doctor', '--format', 'json']]"));
   // Only doctor may exit 1 without credentials, and only for the default Claude
-  // runtime missing credentials; its native binary stays a required package check.
+  // runtime missing credentials; the SQLite binding stays a required package check.
   assert.ok(smokeJob.includes("new Set(['smp:doctor --format json'])"));
   assert.ok(smokeJob.includes('reportsFailureAsData.has(key) ? [0, 1] : [0]'));
   assert.match(smokeJob, /\.filter\(\(check\) => check\.status === 'error'\)/);
   assert.match(smokeJob, /doctor\.aiPolicy\?\.aiEnabled === true/);
-  assert.match(smokeJob, /doctor\.runtime\?\.kind === 'claude-agent-sdk'/);
+  assert.match(smokeJob, /doctor\.runtime\?\.kind === 'pi-agent-core'/);
   assert.match(smokeJob, /doctor\.runtime\?\.source === 'default'/);
   assert.match(smokeJob, /doctor\.runtimeDiagnostics\?\.configured === false/);
   assert.match(smokeJob, /check\.name === 'runtime' && defaultRuntimeWithoutCredentials/);
-  assert.match(smokeJob, /check\.name === 'claude_sdk_binary'/);
+  assert.ok(smokeJob.includes('npm install --ignore-scripts --no-audit --no-fund'));
   assert.match(smokeJob, /doctorRun\.status !== \(doctor\.ok \? 0 : 1\)/);
   assert.doesNotMatch(smokeJob, /node_modules\/\.bin/);
   assert.doesNotMatch(smokeJob, /id-token:\s*write/);
@@ -726,11 +755,13 @@ test('npm registry wait is bounded by its sleep budget', REGISTRY_STEP_TEST, () 
   assert.match(result.stderr, /gh run rerun 4242 --failed/);
 });
 
-test('backend CI installs both dependency trees for the fast and manual full gates', () => {
+test('backend CI installs both dependency trees and checks out the UI for the manual full gate', () => {
   const workflow = loadYaml(readFileSync(
     join(root, '.github/workflows/backend-agent-regression-gate.yml'), 'utf8',
   ));
   const steps = workflow.jobs.backend.steps;
+  const checkout = steps.find(step => step.uses?.startsWith('actions/checkout@'));
+  assert.equal(checkout.with.submodules, '${{ inputs.full || false }}');
   const setup = steps.find(step => step.uses?.startsWith('actions/setup-node@'));
   assert.match(setup.with['cache-dependency-path'], /package-lock\.json\s+backend\/package-lock\.json/);
   assert.ok(steps.some(step => step.run === 'npm ci && npm --prefix backend ci'));
@@ -805,8 +836,16 @@ test('local GLM Coding Plan E2E owns the source and RAG context matrix', () => {
     existsSync(join(root, '.github/workflows/agent-deepseek-e2e.yml')),
     false,
   );
-  const runner = readFileSync(
+  const wrapper = readFileSync(
     join(root, 'backend/scripts/run-glm-agent-e2e.cjs'),
+    'utf8',
+  );
+  assert.match(wrapper, /require\('\.\/agent-e2e-harness\.cjs'\)/);
+  assert.match(wrapper, /createProviderE2eHarness\('glm'\)/);
+  assert.match(wrapper, /module\.exports = harness/);
+  assert.match(wrapper, /if \(require\.main === module\) harness\.main\(\)/);
+  const runner = readFileSync(
+    join(root, 'backend/scripts/agent-e2e-harness.cjs'),
     'utf8',
   );
   assert.match(

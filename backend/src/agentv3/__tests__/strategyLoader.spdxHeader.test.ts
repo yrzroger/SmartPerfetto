@@ -273,11 +273,11 @@ describe('strategyLoader tolerates leading SPDX HTML comments', () => {
   it('loads schema discovery and intentional SQL matching guidance from the live knowledge asset', () => {
     const sql = loadPromptTemplate('knowledge-perfetto-sql');
     expect(sql).toContain('__intrinsic_stdlib_objects');
-    expect(sql).toContain('Read candidate summary/schema before querying');
-    expect(sql).toContain("regexp(pattern, input, 'i')");
-    expect(sql).toContain('Exact matching uses =');
-    expect(sql).toContain('matching uses GLOB');
-    expect(sql).toContain('Trace ts/dur filters use nanoseconds');
+    expect(sql).toContain('lookup_sql_schema/list_stdlib_modules');
+    expect(sql).toContain("regexp(pattern,input,'i')");
+    expect(sql).toContain('= exact');
+    expect(sql).toContain('GLOB wildcard');
+    expect(sql).toContain('ts/dur: ns');
     expect(loadPromptTemplate('prompt-sql-evidence-guidance')).toContain('fetch_artifact, not VALUES');
   });
   it('keeps selection and comparison evidence boundaries in discoverable knowledge assets', () => {
@@ -301,17 +301,6 @@ describe('strategyLoader tolerates leading SPDX HTML comments', () => {
     expect(guidance).toContain('fetch detail="summary" first');
     expect(guidance).toContain('Previews do not limit conclusion coverage');
     expect(guidance).toContain('do not end analysis or drop findings');
-  });
-
-  it('aligns numeric rounding dispute locations without narrowing semantic review', () => {
-    const guidance = loadPromptTemplate('prompt-final-semantic-assessment')?.replace(/\s+/g, ' ');
-    expect(guidance).toContain('single-cell `captured.cell` or `numeric.cell` claim');
-    expect(guidance).toContain('both claim-level and `numeric_mismatch` issue-level `contentLocations` must quote those exact displayed values');
-    expect(guidance).toContain('Locate every disputed occurrence separately');
-    expect(guidance).toContain('do not select an entire catalog line containing other metrics or comparison words');
-    expect(guidance).toContain('still read the complete body to assess subject, scope and qualifiers');
-    expect(guidance).toContain('Report nonnumeric subject/scope issues independently');
-    expect(guidance).toContain('Never omit a wrong repeated value or another contradiction');
   });
 
 });

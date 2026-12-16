@@ -22,8 +22,12 @@ SmartPerfetto 在 Perfetto UI 中内置 AI Assistant 面板。用户加载 `.pft
 - 打开运行入口给出的地址（`./start.sh` 与 Docker 默认 `http://127.0.0.1:10000`）。
 - 加载 Trace。
 - 打开 SmartPerfetto AI Assistant 面板。
-- 选择分析模式：`对话`（默认）、`快速`、`完整` 或 `智能`。
+- 默认的 `对话` 适合从现象开始追问。要用较少步骤查一个事实可选 `快速`，需要深入查因可选 `完整`，希望系统按问题选择分析预算可选 `智能`。
 - 输入问题并发送。
+
+还没有 Trace 时，可以在「AI 对话」页直接输入问题，或选一个示例改好再发。若恢复的历史来自带 Trace 的对话，页面会在发送前提示这次是否还会使用原录制。
+
+另有独立的 [Perfetto 对话实验](configuration.md#perfetto-对话实验)，默认关闭，只适用于受信任的单用户 macOS arm64 源码运行。附加录制后，可展开查询记录核对查询名和原生返回行数。零行表示该查询未找到匹配项，排除事件前还需检查录制覆盖。
 
 效果：
 
@@ -31,8 +35,9 @@ SmartPerfetto 在 Perfetto UI 中内置 AI Assistant 面板。用户加载 `.pft
 - UI 会流式展示进度、SQL/Skill 证据、表格结果和最终结论。
 - 每轮的分析过程和步骤位于本轮结论上方，结论是该轮最后的内容；各轮独立排列。
 - 结论应能追溯到具体时间段、线程、slice、SQL 行或 Skill 结果。
-- 服务器核验详情默认折叠，点击可查看完整证据和源码引用；核验警告仍直接显示。已完成的分析正常交付，核验疑点或未覆盖项会单独标注，供用户结合证据判断。
-- 使用 Claude 或 OpenAI runtime 时，回答会边生成边显示为草稿；回答写完后先完整显示，并标注“正在核验”，核验结论随后给出。此时第一次停止只结束核验，已显示的回答会保留。Pi、OpenCode、Qoder runtime 不显示草稿，回答写完后一次性显示。选用了源码或知识库的会话同样显示草稿，但草稿只发给本人，并先经过与最终回答相同的脱敏投影；一旦某段草稿需要脱敏，本轮草稿整体撤回，回答写完后再显示投影后的正文。
+- 服务器交付详情默认折叠，点击可查看完整证据和源码引用。数值来自 Skill 与 SQL 结果，而不是逐句复核；服务器记录原生完成状态、双 Trace 对比身份，以及选用源码时正文写出的源码位置是否与本轮读取的源码一致。警告仍直接显示。
+- 回答会边生成边显示为草稿；运行结束后由最终回答替换草稿，之后不再有复核步骤；点“停止”会取消本次运行。选用了源码或知识库的会话同样显示草稿，但草稿只发给本人，并先经过与最终回答相同的脱敏投影；一旦某段草稿需要脱敏，本轮草稿整体撤回，回答写完后再显示投影后的正文。
+- 分析进行中可以继续发送补充说明（默认开启，`SMARTPERFETTO_RUN_SUPPLEMENT=false` 关闭）；说明会进入正在运行的 Agent 上下文，若改变了分析目标或范围，界面会提示重新开始。
 
 ### 面板布局与快捷操作
 
@@ -67,7 +72,7 @@ Skill、策略或工具接入后才会进入 AI 分析。
   再给出自占/累计热点、热点路径和归类。
 
 两者的 AI 总结使用当前 Provider，要求调用方有 `agent:run` 权限；AI 被关闭、权限或凭证不足、
-Provider 不是 Claude runtime 时返回规则兜底总结，分析本身照常返回。结果不写入报告、快照或对话。
+模型调用失败或超时时返回规则兜底总结，分析本身照常返回。结果不写入报告、快照或对话。
 操作说明见 [Critical path 与火焰图](critical-path-and-flamegraph.md)。
 
 ### 智能分析模式
@@ -246,25 +251,27 @@ Code-Aware Analysis 允许用户把本机 App、AOSP、kernel 或 OEM SDK 源码
 
 - 把调用栈、native frame 或 kernel symbol 映射到相对文件路径、行号和 symbol。
 - 选中源码只把已授权的源码工具交给模型，是否检索由模型按问题决定；源码回执按本轮实际调用记录状态，不能取得新证据的回合为 `not_needed`。
-- Trace/Skill/SQL 证明发生，`CodeRef` 证明实现机制；结论用 `corroborated|compatible|ambiguous|unverified` 显示绑定强度。
+- Trace/Skill/SQL 证明发生，`CodeRef` 解释实现机制；回答写出的源码位置会与本轮读取的源码比对（旧版本保存的结果可能显示 `corroborated|compatible|ambiguous|unverified` 绑定强度）。
 - Web 显示安全源码回执；HTML report、CLI、snapshot 和 API 共用同一 provenance 投影。源码正文只以授权分析随结果保存的引用出现，没有 API 返回已索引的源码正文。
 - 未给 session 配置 codebase 时，普通 trace-only 分析路径保持不变。
 
 完整说明见 [Code-Aware Analysis](code-aware-analysis.md)。
 
-## 10. Provider 管理和运行时切换
+## 10. Provider 管理
 
 SmartPerfetto 支持在 UI 中管理模型 provider，也支持通过 `.env` 配置。
 
 入口：
 
-- AI Assistant 设置面板中的 `Providers` 页。
+- 无 Trace 时，从首页左侧 **Settings → 模型提供商**，或点 **AI 对话** 页的 **模型提供商**。
+- 加载 Trace 后，使用时间线 **AI Assistant 设置 → Providers**。
 - `backend/.env` 或 Docker 根目录 `.env`。
-- AI 输入框旁的 provider/runtime 切换入口。
+- AI 输入框旁的 provider 切换入口。
 
 效果：
 
 - 可以接入 Anthropic、Claude/Anthropic-compatible provider、OpenAI/OpenAI-compatible provider。
+- 分析统一运行在 Pi Agent Core 上；已有 provider 和 env 在读取时自动迁移，无法换算的 Qoder/OpenCode 记录需要改填 endpoint。
 - UI 中激活的 Provider Manager profile 优先于 `.env`。
 - 受保护的 `/api/runtime-health` 会显示当前 credential source，便于排障；
   公开 `/health` 只提供 readiness 与版本。
@@ -291,6 +298,8 @@ Self-Evolution 把有效的公开反馈变成可审阅提案，并在固定 vali
 - 未配置包外持久化、缺少权限或 gate 失效时 fail-closed；默认状态不会改变普通分析。
 
 完整操作与验收步骤见 [Self-Evolution 使用与验收](self-evolution.md)。
+
+有权限的 workspace 策展者可撤回单条学习模式或重置本工作区的历史学习。维护者还可以在源码检出中准备隔离样本并比较记忆回放策略。查看 [记忆治理](../architecture/memory-governance.md)和[记忆对照评估](../architecture/memory-evaluation.md)。
 
 ## 12. Agent 辅助 GitHub 反馈
 

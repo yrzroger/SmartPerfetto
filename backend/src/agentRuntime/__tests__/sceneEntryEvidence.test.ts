@@ -16,9 +16,11 @@ import type {InvestigationEvidenceDeclaration} from '../../services/evidence/inv
 import type {AnalysisTurnIntent} from '../analysisTurnIntent';
 import {resolveFocusAppTarget, type FocusAppTarget} from '../focusAppTarget';
 import {createRuntimePerformanceRun} from '../runtimePerformance';
+import {createSkillResultNoteMemory} from '../../agentv3/skillResultSemanticNotes';
 import {
   acquireSceneEntryEvidence,
   buildSceneEvidencePromptData,
+  collectSceneEvidenceForPrompt,
   ENTRY_SKILL_TOOL_ACCESS,
   SCENE_EVIDENCE_MAX_BYTES,
   SCENE_EVIDENCE_MAX_CELLS,
@@ -26,6 +28,7 @@ import {
   type SceneEntryEvidenceOutcome,
 } from '../sceneEntryEvidence';
 import type {StrategyEntrySkill} from '../../types/sceneEntryEvidence';
+import {entrySkillExecutabilityErrors} from '../../agentv3/entrySkillPolicy';
 
 const TRACE = 'trace-scene';
 const RUN = 'run-scene';
@@ -126,6 +129,25 @@ describe('product-owned scene entry evidence', () => {
     expect(receipt.tools).toEqual([]);
     expect(h.lifecycle.builder.toolResultAuditRecorder.hasRecordedData).toBe(false);
     expect(JSON.stringify(h.lifecycle.builder.toolResultAuditRecorder)).not.toContain('scene-entry:');
+  });
+
+  it('hands Pi the entry Skill\'s producer notes once, and gives a runtime without the channel none', async () => {
+    const skill = entrySkillDefinition({output: {display: {layer: 'overview', level: 'key', format: 'table', row_semantics: 'window_total',
+      columns: [{name: 'freq', type: 'number', semantics: 'Time-weighted CPU frequency in the window.'}]}}} as Partial<SkillDefinition>);
+    const memory = createSkillResultNoteMemory({})!;
+    const h = harness({skill, overrides: {skillResultNotes: memory}});
+    const data = await withRunManifestLifecycle(h.lifecycle, () => collectSceneEvidenceForPrompt(h.input)) as any;
+    expect(data.resultNotes).toEqual({steps: [{stepId: 'root', artifactId: 'art-1', rows: 'window_total', columns: [
+      {column: 'freq', semantics: 'Time-weighted CPU frequency in the window.', metricId: 'system.cpu.frequency.time_weighted',
+        coverageColumn: 'coverage', denominatorColumn: 'denominator'}]}]});
+    expect(data.facts).toBeUndefined();
+    // Carried once: the run's own later call of the same producer hears nothing new.
+    expect(memory.draft([{stepId: 'root', columns: ['freq'], producer: {skillId: 'entry_fixture', stepId: 'root',
+      display: skill.output!.display}}]).notes).toBeUndefined();
+    const fallback = harness({skill});
+    const plain = await withRunManifestLifecycle(fallback.lifecycle, () => collectSceneEvidenceForPrompt(fallback.input)) as any;
+    expect(plain.resultNotes).toBeUndefined();
+    expect(plain.status).toBe('ran');
   });
 
   it('offers no shortened string as an exact cell value', async () => {
@@ -319,6 +341,61 @@ describe('product-owned scene entry evidence', () => {
   });
 });
 
+describe('evidence-first entry evidence', () => {
+  const declared: StrategyEntrySkill = {id: 'entry_fixture', params: {package: 'focus_app'},
+    evidenceFirst: {scopes: ['bounded_question'], whenTargetAbsent: 'omit'}};
+  const processSkill = entrySkillDefinition({inputs: [{name: 'package', type: 'string', required: false}]} as Partial<SkillDefinition>);
+  const noTarget = resolveFocusAppTarget({});
+  const on = (extra: Partial<SceneEntryEvidenceInput> = {}) => ({evidenceFirst: true, ...extra});
+  const bounded = {scope: 'bounded_question' as const};
+
+  it('changes nothing without the runtime enabling it', async () => {
+    expect(await harness({entry: declared, skill: processSkill, intent: bounded}).run())
+      .toMatchObject({status: 'not_run', reason: 'not_scene_wide'});
+    expect(await harness({entry: declared, skill: processSkill, focusTarget: noTarget}).run())
+      .toMatchObject({status: 'not_run', reason: 'target_unresolved'});
+  });
+
+  it('runs a declared bounded investigation across every process when no target resolved, and says so', async () => {
+    const h = harness({entry: declared, skill: processSkill, intent: bounded, focusTarget: noTarget, overrides: on()});
+    const execute = jest.spyOn(h.executor, 'execute');
+    const outcome = await h.run();
+    expect(outcome).toMatchObject({status: 'ran', allProcesses: true});
+    expect(execute.mock.calls[0][1]).not.toHaveProperty('package');
+    const data = buildSceneEvidencePromptData(outcome)!;
+    expect(data).toMatchObject({status: 'ran', targetScope: 'all_processes'});
+  });
+
+  it('never clears a detected target that the Skill would otherwise default to', async () => {
+    const focused = resolveFocusAppTarget({focusResult: {primaryApp: 'com.example.app', confidence: 'high', method: 'frame_timeline',
+      apps: [{packageName: 'com.example.app'}]}} as never);
+    const h = harness({entry: declared, skill: processSkill, intent: bounded, focusTarget: focused, overrides: on()});
+    const prepare = jest.spyOn(h.executor, 'prepareInvocation').mockResolvedValue({allowed: true, params: {package: 'com.example.app'}, inherited: {},
+      config: {policy: 'verify_if_present', scope: 'process'}, target: {requestedName: 'com.example.app'},
+      resolution: {status: 'verified', upids: [7], confidenceScore: 95, evidenceSources: [], warnings: [], candidates: []}} as any);
+    const outcome = await h.run();
+    expect(outcome).toMatchObject({status: 'ran', identity: {packageName: 'com.example.app'}});
+    expect(outcome.allProcesses).toBeUndefined();
+    expect(prepare.mock.calls[0][2]).toMatchObject({package: 'com.example.app'});
+  });
+
+  it.each([
+    ['a fact question', {intent: {...bounded, taskKind: 'fact' as const}}, 'not_scene_wide'],
+    ['a selection', {intent: bounded, overrides: on({selectionContext: {kind: 'area', startNs: 1, endNs: 2} as never})}, 'not_scene_wide'],
+    ['a strategy that declares no bounded scope', {entry: {...declared, evidenceFirst: {scopes: [], whenTargetAbsent: 'omit' as const}}, intent: bounded}, 'not_scene_wide'],
+    ['existing_only evidence access', {intent: {...bounded, evidenceAccess: 'existing_only' as const}}, 'existing_only'],
+  ] as Array<[string, Parameters<typeof harness>[0], string]>)('stays out of %s', async (_label, options, reason) => {
+    const h = harness({entry: declared, skill: processSkill, focusTarget: noTarget, ...options, overrides: {...on(), ...options!.overrides}});
+    expect(await h.run()).toMatchObject({status: 'not_run', reason});
+  });
+
+  it('refuses omission for a Skill that requires its process selector', () => {
+    const required = entrySkillDefinition({inputs: [{name: 'package', type: 'string', required: true}]} as Partial<SkillDefinition>);
+    expect(entrySkillExecutabilityErrors(declared, required).join()).toContain('cannot omit its target');
+    expect(entrySkillExecutabilityErrors(declared, processSkill)).toEqual([]);
+  });
+});
+
 describe('scene_evidence prompt data', () => {
   const cells = (count: number, level: 'key' | 'summary', width = 8) => Array.from({length: count}, (_, index) => ({
     artifactId: level === 'key' ? 'art-1' : 'art-2', rowIndex: 0, column: `${level}_${index}`, value: 'v'.repeat(width), unit: 'ms'}));
@@ -358,6 +435,32 @@ describe('scene_evidence prompt data', () => {
     expect(bytes(data)).toBeLessThanOrEqual(SCENE_EVIDENCE_MAX_BYTES);
     expect(data).toMatchObject({status: 'ran', skillId: 'scrolling_analysis'});
     expect(data.omittedArtifactCount).toBe(40 - data.artifacts!.length);
+  });
+
+  it('carries rule facts and producer notes inside the bound, notes before key cells to go, and commits only notes it carried', () => {
+    const rule = (index: number) => ({ruleId: `fixture.rule_${index}`, bindings: [{name: 'value', value: index, unit: 'ns',
+      sourceStepId: 'overview', artifactId: 'art-1', evidenceRefId: 'data:skill:scrolling_analysis:overview:current:a:b:c'}]});
+    const facts = (count: number) => ({skillId: 'scrolling_analysis', diagnosticsArtifactId: 'art-9',
+      rules: Array.from({length: count}, (_, index) => rule(index))});
+    const commit = jest.fn();
+    const notes = {steps: [{stepId: 'overview', artifactId: 'art-1', rows: 'window_total' as const,
+      columns: [{column: 'key_0', semantics: 'n'.repeat(200)}]}]};
+    const fits = buildSceneEvidencePromptData({...outcome(cells(4, 'key'), []), facts: facts(1),
+      resultNotes: {notes, commit}})!;
+    expect(fits.facts).toEqual(facts(1));
+    expect(fits.resultNotes).toEqual(notes);
+    expect(bytes(fits)).toBeLessThanOrEqual(SCENE_EVIDENCE_MAX_BYTES);
+    // The builder is pure: the caller commits notes only once a segment carries them.
+    expect(commit).not.toHaveBeenCalled();
+
+    const crowded = buildSceneEvidencePromptData({...outcome(cells(12, 'key', 60), cells(4, 'summary')),
+      facts: facts(4), resultNotes: {notes, commit}})!;
+    expect(bytes(crowded)).toBeLessThanOrEqual(SCENE_EVIDENCE_MAX_BYTES);
+    expect(crowded.cells!.summary).toEqual([]);
+    expect(crowded.resultNotes).toBeUndefined();
+    expect((crowded.facts!.rules?.length ?? 0) + (crowded.facts!.omittedRuleCount ?? 0)).toBe(4);
+    expect(crowded.artifacts).toHaveLength(2);
+    expect(JSON.stringify(crowded)).not.toMatch(/diagnosis|severity|suggestion/);
   });
 
   it('says nothing for reasons the model need not act on', () => {

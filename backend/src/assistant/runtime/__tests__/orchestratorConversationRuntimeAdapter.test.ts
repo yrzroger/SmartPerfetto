@@ -3,12 +3,15 @@
 // This file is part of SmartPerfetto. See LICENSE for details.
 
 import {EventEmitter} from 'events';
+import {attachIssuedAssistantEntryFixture} from '../../../../tests/helpers/finalEntryFixture';
+import {installCurrentRealmStructuredCloneForTest} from '../../../../tests/helpers/openAiRuntimeFixture';
 import type {RuntimeActivitySnapshot} from '../../../agentRuntime/runtimeActivity';
 import {resolveRuntimePerformanceRecorder} from '../../../agentRuntime/runtimePerformanceContext';
 import {createRuntimePerformanceRecorder, createRuntimePerformanceRun, startRuntimeModelCall} from '../../../agentRuntime/runtimePerformance';
 import {resolveAnalysisHistoryReader, createAnalysisHistoryReader, createRuntimeAnalysisHistoryReader, type AnalysisHistoryReader, toAnalysisHistoryTurn} from '../../../agentRuntime/analysisHistory';
 import {setImmediate as nextImmediate} from 'node:timers/promises';
-import {beforeEach, describe, expect, it, jest} from '@jest/globals';
+import {afterEach, beforeEach, describe, expect, it, jest} from '@jest/globals';
+import {readRuntimeAdmission} from '../../../agentRuntime/runtimeTaskDeadline';
 import type {FinalizeAnalysisResultInput, FinalizedAnalysisResult} from '../../../services/finalizeAnalysisResult';
 import {canonicalizeAnalysisResult} from '../../../services/canonicalAnalysisResult';
 import {finalizeOwnerSourceAwareAnalysisResultWithProjection} from '../../../services/codebase/sourceClaimVerifier';
@@ -20,9 +23,10 @@ import {createDataEnvelope} from '../../../types/dataContract';
 import * as authorization from '../../../services/resolvedAnalysisContext';
 import {ANSWER_DRAFT_FLUSH_INTERVAL_MS} from '../../../services/answerDraftRelay';
 import {resolveKnowledgeScope} from '../../../services/scopedKnowledgeStore';
-import {listProductionRuntimeKinds} from '../../../agentRuntime/runtimeKinds';
+import {PRODUCTION_RUNTIME_KINDS} from '../../../agentRuntime/runtimeKinds';
 import type {AnalysisOptions, AnalysisResult, IOrchestrator} from '../../../agent/core/orchestratorTypes';
 import {OrchestratorConversationRuntimeAdapter} from '../orchestratorConversationRuntimeAdapter';
+import {conversationRuntimeSessionId} from '../../application/conversationSessionService';
 import {ArtifactStore} from '../../../agentv3/artifactStore';
 import {createClaudeMcpServer} from '../../../agentv3/claudeMcpServer';
 import {SkillExecutor} from '../../../services/skillEngine/skillExecutor';
@@ -33,8 +37,20 @@ import {buildTraceProcessorQueryProvenance} from '../../../services/traceProcess
 import {renderConclusionContractSidecar, type ConclusionContract} from '../../../agent/core/conclusionContract';
 import {NO_PRIVATE_CONTEXT} from '../../../services/security/analysisPrivateContext';
 import {resolveDurableLearningPermission} from '../../../services/security/durableLearning';
+import type {prepareAnalysisRunTraceProcessorLeases, AnalysisRunTraceProcessorLeases} from '../../../services/analysisRunTraceProcessorLease';
+import {OPENCODE_RUNTIME_KIND} from '../../../agentRuntime/runtimeKinds';
 
 const mockFinalize = jest.fn<(input: FinalizeAnalysisResultInput) => Promise<FinalizedAnalysisResult>>();
+const mockPrepareLeases = jest.fn<typeof prepareAnalysisRunTraceProcessorLeases>();
+const mockTraceService = {} as TraceProcessorService;
+jest.mock('../../../services/analysisRunTraceProcessorLease', () => ({
+  ...jest.requireActual<typeof import('../../../services/analysisRunTraceProcessorLease')>('../../../services/analysisRunTraceProcessorLease'),
+  prepareAnalysisRunTraceProcessorLeases: (...args: Parameters<typeof prepareAnalysisRunTraceProcessorLeases>) => mockPrepareLeases(...args),
+}));
+jest.mock('../../../services/traceProcessorService', () => ({
+  ...jest.requireActual<typeof import('../../../services/traceProcessorService')>('../../../services/traceProcessorService'),
+  getTraceProcessorService: () => mockTraceService,
+}));
 jest.mock('../../../services/finalizeAnalysisResult', () => ({
   finalizeAnalysisResult: (input: FinalizeAnalysisResultInput) => mockFinalize(input),
 }));
@@ -58,6 +74,9 @@ function deferred<T>() {
 }
 
 beforeEach(() => {
+  mockPrepareLeases.mockReset();
+  mockPrepareLeases.mockImplementation(async input => ({entries: [], assertCurrent: input.assertCurrent,
+    run: async fn => {input.assertCurrent(); const value = await fn(); input.assertCurrent(); return value;}, release: jest.fn()}));
   mockFinalize.mockReset();
   mockFinalize.mockImplementation(async input => {
     try {
@@ -76,17 +95,11 @@ describe('Conversation evidence and stream consumer boundaries', () => {
       '../../../services/finalizeAnalysisResult').finalizeAnalysisResult);
   }
 
-  function attachStoreContext(value: AnalysisResult, options: AnalysisOptions, traceId: string, store: ArtifactStore,
-    body: string, claimIds: string[] = []) {
+  function attachStoreContext(value: AnalysisResult, options: AnalysisOptions, traceId: string, store: ArtifactStore) {
     attachContext(value, options.runId!, {}, {
       traceIdentity: {currentTraceId: traceId},
       evidenceReadView: store.createEvidenceReadView({ownerKey: value.sessionId,
         allowedTraces: [{traceId, traceSide: 'current'}]}),
-      dispatchText: async () => ({status: 'ok', text: JSON.stringify({schemaVersion: 'final_semantic_response@1',
-        bodyCoverage: {status: 'complete', reviewedSpans: [{start: 0, end: body.length}]},
-        claims: claimIds.map(claimId => ({claimId, consistency: 'consistent',
-          contentLocations: [{start: 0, end: body.length, text: body}], issues: []})),
-        omissions: [], requirements: []})}),
     });
   }
 
@@ -118,16 +131,9 @@ describe('Conversation evidence and stream consumer boundaries', () => {
   }
   const isAnswer = (update: unknown) => updateRecord(update).type === 'answer_token';
 
-  it('delivers a no-trace native acknowledgement after provisional review without synthesizing a contract', async () => {
+  it('delivers a no-trace native acknowledgement without a review or a synthesized contract', async () => {
     useActualFinalizer();
     const body = 'FIRST_TURN';
-    const order: string[] = [];
-    const dispatch = jest.fn<NonNullable<RuntimeFinalizationContextInput['dispatchText']>>(async () => {
-      order.push('review');
-      return {status: 'ok', text: JSON.stringify({schemaVersion: 'final_semantic_response@4',
-        bodyCoverage: {status: 'complete', reviewedSpans: [{start: 0, end: body.length}]},
-        claims: [], omissions: [], requirements: [], investigation: []})};
-    });
     const orchestrator = createOrchestrator(async () => result('unused'));
     orchestrator.analyze = jest.fn<IOrchestrator['analyze']>(async (_prompt, sessionId, _traceId, options = {}) => {
       expect(options.conversationTraceAttached).toBe(false);
@@ -138,32 +144,26 @@ describe('Conversation evidence and stream consumer boundaries', () => {
         entry: 'runtime_draft', acceptedCandidate: candidate, outputOrigin: 'sdk_final',
         completion: {...candidate, schemaVersion: 1, runtimeKind: 'openai-agents-sdk', status: 'completed'},
       }});
-      expect(projection.protocolProjection).toBeDefined();
       expect(value.conclusionContract).toBeUndefined();
       attachContext(value, options.runId!, {taskKind: 'acknowledgement'}, {
-        // This fixture must have enough review budget to exercise the real finalizer's dispatch.
         deadlineMs: Date.now() + 600_000, traceIdentity: {}, deliveryContext: projection.deliveryContext!,
-        protocolProjection: projection.protocolProjection, dispatchText: dispatch,
       });
       return value;
     });
     const adapter = new OrchestratorConversationRuntimeAdapter(orchestrator);
+    const updates: unknown[] = [];
     try {
       const outcome = await adapter.run({sessionId: 'conversation-no-trace', runId: 'no-trace-run',
         query: 'Reply with exactly FIRST_TURN.', history: [], traceContext: {kind: 'none'},
-        onProvisionalAnswer: answer => {expect(answer.message).toBe(body); order.push('provisional');},
-        onUpdate: update => {
-          const content = updateRecord(updateRecord(update).content);
-          if (content.phase === 'final_review') order.push(String(content.stage));
-        },
+        onUpdate: update => updates.push(update),
       });
-      order.push(outcome.kind);
-      expect(order).toEqual(['provisional', 'started', 'review', 'finished', 'answered']);
+      expect(outcome.kind).toBe('answered');
+      expect(JSON.stringify(updates)).not.toContain('final_review');
       expect(outcome.message).toBe(body);
       expect(outcome.finalResult?.completion).toMatchObject({status: 'completed'});
       expect(outcome.finalResult?.conclusionContract).toBeUndefined();
-      expect(outcome.finalResult?.claimVerificationResult).toMatchObject({passed: true, checkedClaimCount: 0, claimResults: []});
-      expect(dispatch).toHaveBeenCalledTimes(1);
+      expect(outcome.finalResult?.claimVerificationResult).toBeUndefined();
+      expect(outcome.finalResult?.deliveryAssurance).toMatchObject({claims: 'not_applicable', completion: 'passed'});
       expect(mockFinalize).toHaveBeenCalledTimes(1);
     } finally {await adapter.dispose();}
   });
@@ -221,7 +221,7 @@ describe('Conversation evidence and stream consumer boundaries', () => {
       }
       const value = result(body + marker, sessionId);
       rawResults.push(value);
-      attachStoreContext(value, options, traceId, store, body, ['metric']);
+      attachStoreContext(value, options, traceId, store);
       return value;
     });
     const adapter = new OrchestratorConversationRuntimeAdapter(emitter, {runtimeKind: 'openai-agents-sdk'});
@@ -243,11 +243,9 @@ describe('Conversation evidence and stream consumer boundaries', () => {
     expect(updates.filter(isAnswer).map(text).join('')).toBe(second.message);
     expect(rawResults[1].conclusion).toContain('smartperfetto:conclusion-contract@');
     expect(mockFinalize.mock.calls[1][0].result).toBe(rawResults[1]);
-    expect(second.finalResult?.claimVerificationResult?.claimResults[0]).toMatchObject({
-      referenceCells: [expect.objectContaining({status: 'matched'})],
-      // Raw SQL provides no declared unit. A real read must not manufacture one.
-      deterministicProof: {status: 'candidate', reason: 'unit_authority_unknown'},
-    });
+    // A stray declaration is stripped from the answer and never judged.
+    expect(second.finalResult?.claimVerificationResult).toBeUndefined();
+    expect(second.finalResult?.conclusionContract?.claims).toBeUndefined();
     await nextImmediate();
     expect(emitter.cleanupSession).toHaveBeenCalledWith('conversation:first');
     expect(emitter.cleanupSession).toHaveBeenCalledWith('conversation:second');
@@ -284,7 +282,7 @@ describe('Conversation evidence and stream consumer boundaries', () => {
         return result('Answer');
       });
       const adapter = new OrchestratorConversationRuntimeAdapter(emitter,
-        {runtimeKind: draftAnswerStreaming ? 'openai-agents-sdk' : 'pi-agent-core'});
+        {runtimeKind: draftAnswerStreaming ? 'openai-agents-sdk' : OPENCODE_RUNTIME_KIND});
       const updates: unknown[] = [];
       const drafts: unknown[] = [];
       await adapter.run({sessionId: 'conversation', runId: 'r', query: 'question', history: [], traceContext: {kind: 'none'},
@@ -360,7 +358,7 @@ describe('Conversation evidence and stream consumer boundaries', () => {
       const value = result(old ? 'Old answer' : 'New answer', sessionId);
       // An aborted runtime may still return its independently attached context.
       if (old) attachContext(value, options.runId!);
-      else attachStoreContext(value, options, traceId, store, 'New answer');
+      else attachStoreContext(value, options, traceId, store);
       return value;
     });
     const adapter = new OrchestratorConversationRuntimeAdapter(emitter, {runtimeKind: 'openai-agents-sdk'});
@@ -475,6 +473,87 @@ function result(conclusion: string, sessionId = 'runtime-session'): AnalysisResu
 }
 
 describe('OrchestratorConversationRuntimeAdapter', () => {
+  it('owns the attached pair through finalization using the actual non-default actor scope', async () => {
+    const order: string[] = [];
+    mockPrepareLeases.mockImplementation(async input => ({entries: [], assertCurrent: input.assertCurrent,
+      run: async fn => {order.push('enter'); const value = await fn(); order.push('exit'); return value;},
+      release: () => {order.push('release');}}));
+    const previousFinalize = mockFinalize.getMockImplementation()!;
+    mockFinalize.mockImplementation(async input => {order.push('finalize'); return previousFinalize(input);});
+    const orchestrator = createOrchestrator(async () => {order.push('analyze'); return result('Attached answer');});
+    const actor = {tenantId: 'tenant-r8', workspaceId: 'workspace-r8', userId: 'user-r8'};
+    const adapter = new OrchestratorConversationRuntimeAdapter(orchestrator,
+      {analysisOptions: {...actor, referenceTraceId: 'trace-reference'}});
+    await adapter.run({sessionId: 'conversation', runId: 'pair-run', query: 'q', history: [],
+      traceContext: {kind: 'attached', traceId: 'trace-current'}});
+    expect(mockPrepareLeases).toHaveBeenCalledWith(expect.objectContaining({scope: actor,
+      currentTraceId: 'trace-current', referenceTraceId: 'trace-reference', runId: 'pair-run',
+      sessionId: conversationRuntimeSessionId('conversation', 'pair-run'), service: mockTraceService}));
+    expect(order).toEqual(['enter', 'analyze', 'finalize', 'exit', 'release']);
+    await adapter.dispose();
+  });
+
+  it('does not prepare any Trace group for a trace-less conversation', async () => {
+    const adapter = new OrchestratorConversationRuntimeAdapter(createOrchestrator(async () => result('No trace')));
+    await adapter.run({sessionId: 'conversation', runId: 'none', query: 'q', history: [], traceContext: {kind: 'none'}});
+    expect(mockPrepareLeases).not.toHaveBeenCalled();
+    await adapter.dispose();
+  });
+
+  it('cancels the current attached runtime on group invalidation and releases after late work settles', async () => {
+    const started = deferred<void>();
+    const lateResult = deferred<AnalysisResult>();
+    const release = jest.fn();
+    mockPrepareLeases.mockImplementationOnce(async input => ({entries: [], assertCurrent: input.assertCurrent,
+      run: async fn => fn(), release}));
+    const orchestrator = createOrchestrator(async () => {started.resolve(); return lateResult.promise;});
+    const adapter = new OrchestratorConversationRuntimeAdapter(orchestrator);
+    const pending = adapter.run({sessionId: 'conversation', runId: 'invalidated', query: 'q', history: [],
+      traceContext: {kind: 'attached', traceId: 'trace-current'}});
+    await started.promise;
+    mockPrepareLeases.mock.calls[0][0].onInvalidated!(new DOMException('Trace changed', 'AbortError'));
+    await expect(pending).resolves.toMatchObject({kind: 'cancelled'});
+    expect(orchestrator.abortSession).toHaveBeenCalledWith(conversationRuntimeSessionId('conversation', 'invalidated'));
+    expect(release).not.toHaveBeenCalled();
+    lateResult.resolve(result('Late result'));
+    await nextImmediate();
+    expect(mockFinalize).not.toHaveBeenCalled();
+    expect(release).toHaveBeenCalledTimes(1);
+    await adapter.dispose();
+  });
+
+  it('returns Stop during cold prepare and releases its late group without analyzing or touching a successor', async () => {
+    const cold = deferred<AnalysisRunTraceProcessorLeases>();
+    mockPrepareLeases.mockImplementationOnce(() => cold.promise);
+    const oldRelease = jest.fn();
+    const oldRun = jest.fn();
+    const currentStarted = deferred<void>();
+    const currentResult = deferred<AnalysisResult>();
+    const orchestrator = createOrchestrator(async () => {currentStarted.resolve(); return currentResult.promise;});
+    const adapter = new OrchestratorConversationRuntimeAdapter(orchestrator);
+    const old = adapter.run({sessionId: 'conversation', runId: 'old-cold', query: 'q', history: [],
+      traceContext: {kind: 'attached', traceId: 'trace-current'}});
+    await nextImmediate();
+    expect(mockPrepareLeases).toHaveBeenCalledTimes(1);
+    await adapter.cancel('conversation', 'old-cold');
+    await expect(old).resolves.toMatchObject({kind: 'cancelled'});
+    expect(oldRelease).not.toHaveBeenCalled();
+    const current = adapter.run({sessionId: 'conversation', runId: 'new-cold', query: 'q', history: [],
+      traceContext: {kind: 'attached', traceId: 'trace-current'}});
+    await currentStarted.promise;
+    mockPrepareLeases.mock.calls[0][0].onInvalidated!(new DOMException('Late old Trace invalidation', 'AbortError'));
+    cold.resolve({entries: [], assertCurrent() {}, run: async fn => {oldRun(fn); return fn();}, release: oldRelease});
+    await nextImmediate();
+    expect(oldRelease).toHaveBeenCalledTimes(1);
+    expect(oldRun).not.toHaveBeenCalled();
+    expect(orchestrator.analyze).toHaveBeenCalledTimes(1);
+    expect(orchestrator.abortSession).toHaveBeenCalledTimes(1);
+    expect(orchestrator.abortSession).toHaveBeenCalledWith(conversationRuntimeSessionId('conversation', 'old-cold'));
+    expect(mockFinalize).not.toHaveBeenCalled();
+    currentResult.resolve(result('New answer'));
+    expect((await current).kind).toBe('answered');
+    await adapter.dispose();
+  });
   it('does not bind, seal or mutate a foreign manifest recorder supplied to a conversation', async () => {
     const foreign = createRuntimePerformanceRecorder();
     const source = {identity: {runId: 'foreign-run', sessionId: 'foreign-session',
@@ -535,7 +614,7 @@ describe('OrchestratorConversationRuntimeAdapter', () => {
     expect(resolveDurableLearningPermission(receivedOptions!)).toEqual(granted ? {runId: 'run-learning'} : undefined);
   });
 
-  it.each(listProductionRuntimeKinds())(
+  it.each(PRODUCTION_RUNTIME_KINDS)(
     'applies the same conversation contract to %s',
     async () => {
       let receivedOptions: AnalysisOptions | undefined;
@@ -747,15 +826,35 @@ describe('OrchestratorConversationRuntimeAdapter', () => {
     expect(received.map(options => options.sourceDepth)).toEqual(['locate', 'mechanism']);
   });
 
-  it('preserves the total runtime budget', async () => {
+  it.each([undefined, 25_000])('preserves product admission for the runtime budget (timeout=%s)', async taskTimeoutMs => {
     let receivedOptions: AnalysisOptions | undefined;
+    let hardDeadlineAt: number | undefined;
+    let receivedAdmission: number | undefined;
     const orchestrator = createOrchestrator(async options => {
       receivedOptions = options;
+      hardDeadlineAt = readRuntimeAdmission(options, {runId: 'run',
+        sessionId: conversationRuntimeSessionId('conversation', 'run')})?.task?.facts.hardDeadlineAt;
+      receivedAdmission = readRuntimeAdmission(options, {runId: 'run',
+        sessionId: conversationRuntimeSessionId('conversation', 'run')})?.facts.admittedAt;
       return result('answer');
     });
-    const adapter = new OrchestratorConversationRuntimeAdapter(orchestrator, {analysisOptions: {taskTimeoutMs: 25_000}});
-    await adapter.run({sessionId: 'conversation', runId: 'run', query: '继续', history: [], traceContext: {kind: 'none'}});
-    expect(receivedOptions?.taskTimeoutMs).toBe(25_000);
+    const adapter = new OrchestratorConversationRuntimeAdapter(orchestrator, {analysisOptions: {taskTimeoutMs}});
+    const admittedAt = Date.now() - 5000;
+    await adapter.run({sessionId: 'conversation', runId: 'run', admittedAt,
+      query: '继续', history: [], traceContext: {kind: 'none'}});
+    expect(receivedOptions?.taskTimeoutMs).toBe(taskTimeoutMs);
+    expect(receivedAdmission).toBe(admittedAt);
+    expect(hardDeadlineAt).toBe(taskTimeoutMs === undefined ? undefined : admittedAt + taskTimeoutMs);
+    expect(() => readRuntimeAdmission(receivedOptions!, {runId: 'run',
+      sessionId: conversationRuntimeSessionId('conversation', 'run')})?.task).toThrow('disposed');
+  });
+
+  it('does not dispatch native work for an already-expired conversation admission', async () => {
+    const orchestrator = createOrchestrator(async () => result('answer'));
+    const adapter = new OrchestratorConversationRuntimeAdapter(orchestrator, {analysisOptions: {taskTimeoutMs: 10}});
+    await expect(adapter.run({sessionId: 'conversation', runId: 'run', admittedAt: Date.now() - 100,
+      query: '继续', history: [], traceContext: {kind: 'none'}})).rejects.toThrow('Runtime task deadline exceeded');
+    expect(orchestrator.analyze).not.toHaveBeenCalled();
   });
 
   it.each(['provider_send', 'metadata_only', 'off', undefined] as const)(
@@ -1053,75 +1152,24 @@ describe('OrchestratorConversationRuntimeAdapter', () => {
     expect(emitter.analyze).toHaveBeenCalledTimes(1);
   });
 
-  describe('deliver first, verify after', () => {
-    const reviewPendingFinalizer = (seen: {stopSignal?: AbortSignal}) => mockFinalize.mockImplementationOnce(async input => {
-      try {
-        seen.stopSignal = input.reviewStopSignal;
-        input.onProvisionalAnswer?.({conclusion: input.result.conclusion});
-        await new Promise(resolve => input.reviewStopSignal!.addEventListener('abort', resolve, {once: true}));
-        input.owner.signal.throwIfAborted();
-        return {result: input.result, conversationOutcome: {kind: 'answered', message: input.result.conclusion}};
-      } finally {input.context?.dispose();}
-    });
+  describe('answer delivery', () => {
 
-    it('forwards the provisional answer once and the session-owned review stop signal', async () => {
-      const seen: {stopSignal?: AbortSignal} = {};
-      reviewPendingFinalizer(seen);
-      const orchestrator = createOrchestrator(async () => result('Trace duration is 12.3 s.'));
-      const adapter = new OrchestratorConversationRuntimeAdapter(orchestrator);
-      const provisional: string[] = [];
-      let delivered!: () => void;
-      const deliveredPromise = new Promise<void>(resolve => {delivered = resolve;});
-      const reviewStop = new AbortController();
-      const completion = adapter.run({sessionId: 'conversation', runId: 'run', query: 'trace 时长', history: [],
-        traceContext: {kind: 'none'}, reviewStopSignal: reviewStop.signal,
-        onProvisionalAnswer: ({message}) => {provisional.push(message); delivered();}});
-      await deliveredPromise;
-      expect(provisional).toEqual(['Trace duration is 12.3 s.']);
-      expect(seen.stopSignal).toBe(reviewStop.signal);
-      reviewStop.abort();
-      await expect(completion).resolves.toMatchObject({kind: 'answered', message: 'Trace duration is 12.3 s.'});
-      expect(orchestrator.abortSession).not.toHaveBeenCalled();
-    });
 
-    it('owner-projects a private provisional answer like the terminal message', async () => {
-      const privateQuery = '请看源码确认 PRIVATE_PROVISIONAL_CANARY 为什么返回空';
-      const seen: {stopSignal?: AbortSignal} = {};
-      reviewPendingFinalizer(seen);
-      const adapter = new OrchestratorConversationRuntimeAdapter(createOrchestrator(async () =>
-        result(`Answer repeats ${privateQuery}`)), {analysisOptions: {codeAwareMode: 'metadata_only', codebaseIds: ['private-app']}});
-      const provisional: string[] = [];
-      let delivered!: () => void;
-      const deliveredPromise = new Promise<void>(resolve => {delivered = resolve;});
-      const reviewStop = new AbortController();
-      const completion = adapter.run({sessionId: 'private-provisional', runId: 'private-provisional-run', query: privateQuery,
-        history: [], traceContext: {kind: 'none'}, reviewStopSignal: reviewStop.signal,
-        onProvisionalAnswer: ({message}) => {provisional.push(message); delivered();}});
-      await deliveredPromise;
-      reviewStop.abort();
-      const outcome = await completion;
-      expect(provisional).toEqual([outcome.message]);
-    });
-
-    it('shows no pending cue and sends no review when the review is not required', async () => {
+    it('delivers the finalized answer with no review progress and no claim verdict', async () => {
       mockFinalize.mockImplementation(jest.requireActual<typeof import('../../../services/finalizeAnalysisResult')>(
         '../../../services/finalizeAnalysisResult').finalizeAnalysisResult);
-      const dispatchText = jest.fn(async () => ({status: 'ok' as const, text: '{}'}));
       const orchestrator = createOrchestrator(async options => {
         const value = result('Trace duration is 12.3 s.');
-        attachContext(value, options.runId!, {}, {dispatchText});
+        attachContext(value, options.runId!);
         return value;
       });
-      const provisional = jest.fn(() => true);
       const updates: unknown[] = [];
       const outcome = await new OrchestratorConversationRuntimeAdapter(orchestrator).run({sessionId: 'conversation',
         runId: 'no-review', query: 'trace 时长', history: [], traceContext: {kind: 'none'},
-        onProvisionalAnswer: provisional, onUpdate: update => updates.push(update)});
-      expect(dispatchText).not.toHaveBeenCalled();
-      expect(provisional).not.toHaveBeenCalled();
+        onUpdate: update => updates.push(update)});
       expect(JSON.stringify(updates)).not.toContain('final_review');
       expect(outcome).toMatchObject({kind: 'answered', message: 'Trace duration is 12.3 s.'});
-      expect(outcome.finalResult?.claimVerificationResult?.notCheckedReason).toBe('not_required');
+      expect(outcome.finalResult?.claimVerificationResult).toBeUndefined();
     });
 
     it('does not forward the runtime raw conclusion as a second answer source', async () => {
@@ -1201,4 +1249,60 @@ describe('OrchestratorConversationRuntimeAdapter', () => {
     } finally {spy.mockRestore();}
   });
 
+});
+
+
+describe('issued Conversation handoff', () => {
+  let restoreClone: (() => void) | undefined;
+  beforeEach(() => {restoreClone = installCurrentRealmStructuredCloneForTest();});
+  afterEach(() => {restoreClone?.(); restoreClone = undefined;});
+
+  it('preserves private context through the actual shared finalizer and returns only finalized public output', async () => {
+    let issued!: ReturnType<typeof attachIssuedAssistantEntryFixture>;
+    const logicalSession = 'native-conversation';
+    const emitter = createOrchestrator(async options => {
+      const value = {...result('Which interval should I inspect?', conversationRuntimeSessionId(logicalSession, options.runId!)), findings: []};
+      issued = attachIssuedAssistantEntryFixture({result: value, runId: options.runId!, registry});
+      return value;
+    });
+    const actual = jest.requireActual<typeof import('../../../services/finalizeAnalysisResult')>('../../../services/finalizeAnalysisResult').finalizeAnalysisResult;
+    mockFinalize.mockImplementationOnce(async input => {
+      expect(input.result).toBe(issued.result); expect(finalizationContexts.takeFinalizationContext(input.result)).toBeUndefined();
+      expect(input.context?.deliveryContext).toMatchObject({outputOrigin: 'sdk_final'});
+      return actual(input);
+    });
+    const adapter = new OrchestratorConversationRuntimeAdapter(emitter);
+    try {
+      const outcome = await adapter.run({sessionId: logicalSession, runId: 'v2-run', query: 'Inspect an interval', history: [], traceContext: {kind: 'none'}});
+      expect(emitter.analyze).toHaveBeenCalledTimes(1); expect(mockFinalize).toHaveBeenCalledTimes(1);
+      expect(outcome.message).toBe('Which interval should I inspect?');
+      expect(outcome.finalResult).toMatchObject({conclusion: outcome.message, outputOrigin: 'sdk_final', completion: {status: 'completed'}});
+      expect(() => mockFinalize.mock.calls[0][0].context!.runId).toThrow('disposed');
+      expect(JSON.stringify(outcome)).not.toMatch(/rawArguments|nativeDocument|privateNativeDocument|referenceDictionary|semanticFrames|partSpans|quoteBindings|documentJson/);
+    } finally {await adapter.dispose(); issued?.cleanup();}
+  });
+
+  it('rejects the late cancelled handoff without finalizing or publishing its output', async () => {
+    const started = deferred<void>(), finish = deferred<void>(), taken = deferred<void>();
+    let issued!: ReturnType<typeof attachIssuedAssistantEntryFixture>;
+    const logicalSession = 'native-conversation-late';
+    const emitter = createOrchestrator(async options => {
+      const value = {...result('Late clarification?', conversationRuntimeSessionId(logicalSession, options.runId!)), findings: []};
+      issued = attachIssuedAssistantEntryFixture({result: value, runId: options.runId!, registry});
+      started.resolve(undefined); await finish.promise; return value;
+    });
+    const adapter = new OrchestratorConversationRuntimeAdapter(emitter);
+    const take = finalizationContexts.takeFinalizationContext;
+    const spy = jest.spyOn(finalizationContexts, 'takeFinalizationContext').mockImplementation(value => {
+      const context = take(value); if (value === issued?.result) taken.resolve(undefined); return context;
+    });
+    const pending = adapter.run({sessionId: logicalSession, runId: 'v2-old', query: 'Inspect', history: [], traceContext: {kind: 'none'}});
+    try {
+      await started.promise; await adapter.cancel(logicalSession, 'v2-old');
+      await expect(pending).resolves.toEqual({kind: 'cancelled', message: ''});
+      finish.resolve(undefined); await taken.promise; await nextImmediate();
+      expect(mockFinalize).not.toHaveBeenCalled(); expect(emitter.analyze).toHaveBeenCalledTimes(1);
+      expect(finalizationContexts.takeFinalizationContext(issued.result)).toBeUndefined();
+    } finally {finish.resolve(undefined); await pending; spy.mockRestore(); await adapter.dispose(); issued?.cleanup();}
+  });
 });

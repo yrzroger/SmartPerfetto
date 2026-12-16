@@ -2,7 +2,7 @@
 // Copyright (C) 2024-2026 Gracker (Chris)
 // This file is part of SmartPerfetto. See LICENSE for details.
 
-import {claudeSdkQuery as sdkQuery} from '../../agentRuntime/engines/claude/claudeSdkQuery';
+import {runClaudeTriageQuery} from '../../agentRuntime/engines/claude/claudeAuxiliaryQueries';
 
 import {buildChatCompletionsUrl} from '../../agentOpenAI/openAiComplexityClassifier';
 import {
@@ -11,14 +11,13 @@ import {
 } from '../../agentOpenAI/openAiConfig';
 import {
   createSdkEnv,
-  getSdkBinaryOption,
   hasClaudeCredentials,
   loadClaudeConfig,
   resolveRuntimeConfig,
 } from '../../agentv3/claudeConfig';
 import {extractFirstJsonObject} from '../evolutionLifecycle/reviewExecution';
-import {getProviderService, type ProviderScope} from '../providerManager';
-import {mergeIsolatedProviderEnv} from '../providerManager/envIsolation';
+import {resolveOneShotProvider, runIsolatedPiOneShot} from '../oneShotModelCall';
+import type {ProviderScope} from '../providerManager';
 import {buildOpenAIChatCompletionsTokenLimit} from '../providerManager/openAiChatCompletionsCompat';
 import type {
   ExternalIssueOpportunityV1,
@@ -28,7 +27,9 @@ import type {RunManifestV1} from '../../types/selfEvolution';
 import {resolveExternalIssueProviderPin} from './providerPin';
 import {buildExternalIssueTriagePrompt} from './triagePrompt';
 import {validateExternalIssueReview} from './reviewValidator';
+import type {AgentRuntimeKind} from '../../agentRuntime/runtimeKinds';
 
+const LOG_LABEL = 'ExternalIssueTriage';
 const DEFAULT_TIMEOUT_MS = 45_000;
 const MAX_OUTPUT_TOKENS = 8192;
 
@@ -36,16 +37,17 @@ interface ChatCompletionsResponse {
   choices?: Array<{message?: {content?: string}}>;
 }
 
-type ExternalIssueReviewRuntime =
-  | 'openai-agents-sdk'
-  | 'claude-agent-sdk'
-  | 'pi-agent-core'
-  | 'opencode';
-
 interface OpenAICompatibleReviewConfig {
   apiKey?: string;
   baseURL: string;
   model: string;
+}
+
+/** A review that cannot run for a reason the product reports, unlike an invalid model answer. */
+class TriageUnavailableError extends Error {
+  constructor(readonly reason: ExternalIssueReviewUnavailableReason) {
+    super(reason);
+  }
 }
 
 export type ExternalIssueTriageExecutionResult =
@@ -63,7 +65,7 @@ export interface RunExternalIssueTriageOptions {
   timeoutMs?: number;
   complete?: (input: {
     prompt: string;
-    runtime: ExternalIssueReviewRuntime;
+    runtime: AgentRuntimeKind;
     providerId: string | null;
     providerScope: ProviderScope;
     model?: string;
@@ -123,8 +125,8 @@ export async function runExternalIssueTriage(input: {
   } catch (error) {
     return {
       ok: false,
-      reason: isCredentialError(error)
-        ? 'provider_credentials_unavailable'
+      reason: error instanceof TriageUnavailableError
+        ? error.reason
         : 'agent_invalid',
     };
   }
@@ -132,7 +134,7 @@ export async function runExternalIssueTriage(input: {
 
 async function completeWithPinnedProvider(input: {
   prompt: string;
-  runtime: ExternalIssueReviewRuntime;
+  runtime: AgentRuntimeKind;
   providerId: string | null;
   providerScope: ProviderScope;
   model?: string;
@@ -144,10 +146,7 @@ async function completeWithPinnedProvider(input: {
   if (input.runtime === 'openai-agents-sdk') {
     return completeWithOpenAI(input);
   }
-  return completeWithPortableOpenAICompatibleRuntime({
-    ...input,
-    runtime: input.runtime,
-  });
+  return completeWithPi(input);
 }
 
 async function completeWithOpenAI(input: {
@@ -158,7 +157,7 @@ async function completeWithOpenAI(input: {
   timeoutMs: number;
 }): Promise<{text: string; model: string}> {
   if (!hasOpenAICredentials(input.providerId, input.providerScope)) {
-    throw new Error('provider_credentials_unavailable');
+    throw new TriageUnavailableError('provider_credentials_unavailable');
   }
   const config = loadOpenAIConfig(input.providerId, input.providerScope);
   return completeWithOpenAICompatible({
@@ -172,28 +171,32 @@ async function completeWithOpenAI(input: {
   });
 }
 
-async function completeWithPortableOpenAICompatibleRuntime(input: {
+async function completeWithPi(input: {
   prompt: string;
-  runtime: 'pi-agent-core' | 'opencode';
   providerId: string | null;
   providerScope: ProviderScope;
-  model?: string;
   timeoutMs: number;
 }): Promise<{text: string; model: string}> {
-  const env = resolvePinnedRuntimeEnv(
-    input.runtime,
-    input.providerId,
-    input.providerScope,
-  );
-  const config = input.runtime === 'pi-agent-core'
-    ? resolvePiReviewConfig(env, input.model)
-    : resolveOpenCodeReviewConfig(env, input.model);
-  assertReviewCredentials(config);
-  return completeWithOpenAICompatible({
-    prompt: input.prompt,
-    timeoutMs: input.timeoutMs,
-    config,
+  const provider = resolveOneShotProvider({
+    providerId: input.providerId,
+    providerScope: input.providerScope,
+    logLabel: LOG_LABEL,
   });
+  if (provider.kind === 'unavailable' || provider.runtime !== 'pi-agent-core') {
+    throw new TriageUnavailableError('provider_snapshot_changed');
+  }
+  // Pi has one configured model, so the pin's light model does not apply here.
+  const result = await runIsolatedPiOneShot({
+    prompt: input.prompt,
+    pi: provider.pi,
+    timeoutMs: input.timeoutMs,
+    logLabel: LOG_LABEL,
+  });
+  if (result.ok) return {text: result.text, model: result.model};
+  if (result.reason === 'credentials_missing') {
+    throw new TriageUnavailableError('provider_credentials_unavailable');
+  }
+  throw new Error(`external_issue_triage_pi_${result.reason}`);
 }
 
 async function completeWithOpenAICompatible(input: {
@@ -256,133 +259,6 @@ async function completeWithOpenAICompatible(input: {
   }
 }
 
-function resolvePinnedRuntimeEnv(
-  runtime: 'pi-agent-core' | 'opencode',
-  providerId: string | null,
-  providerScope: ProviderScope,
-): Record<string, string | undefined> {
-  const providerService = getProviderService();
-  const provider = typeof providerId === 'string'
-    ? providerService.getRawProvider(providerId, providerScope)
-    : undefined;
-  if (typeof providerId === 'string' && !provider) {
-    throw new Error(`Provider not found: ${providerId}`);
-  }
-  if (provider && providerService.resolveAgentRuntime(provider) !== runtime) {
-    throw new Error('provider_snapshot_changed');
-  }
-  const providerEnv = provider
-    ? providerService.getEnvForProvider(provider.id, providerScope)
-    : null;
-  return mergeIsolatedProviderEnv(process.env, providerEnv);
-}
-
-function resolvePiReviewConfig(
-  env: Record<string, string | undefined>,
-  pinnedModel?: string,
-): OpenAICompatibleReviewConfig {
-  const modelJson = parseModelJson(
-    env.SMARTPERFETTO_PI_AGENT_CORE_MODEL_JSON,
-    'SMARTPERFETTO_PI_AGENT_CORE_MODEL_JSON',
-  );
-  const api = readConfigString(modelJson.api);
-  if (api !== 'openai-completions') {
-    throw new Error(
-      `external_issue_triage_runtime_not_supported:${api ?? 'unspecified'}`,
-    );
-  }
-  const model = pinnedModel
-    ?? readConfigString(modelJson.id)
-    ?? readConfigString(modelJson.model)
-    ?? readConfigString(modelJson.name);
-  const baseURL = readConfigString(modelJson.baseUrl)
-    ?? readConfigString(modelJson.baseURL)
-    ?? env.OPENAI_BASE_URL;
-  if (!model || !baseURL) {
-    throw new Error('external_issue_triage_pi_model_config_incomplete');
-  }
-  return {
-    model,
-    baseURL,
-    apiKey: resolveModelApiKey(modelJson, env),
-  };
-}
-
-function resolveOpenCodeReviewConfig(
-  env: Record<string, string | undefined>,
-  pinnedModel?: string,
-): OpenAICompatibleReviewConfig {
-  const rawModel = env.SMARTPERFETTO_OPENCODE_MODEL_JSON;
-  const modelJson = rawModel
-    ? parseModelJson(rawModel, 'SMARTPERFETTO_OPENCODE_MODEL_JSON')
-    : {};
-  const model = pinnedModel
-    ?? readConfigString(modelJson.smallModel)
-    ?? readConfigString(modelJson.smallModelID)
-    ?? readConfigString(modelJson.modelID)
-    ?? readConfigString(modelJson.modelId)
-    ?? readConfigString(modelJson.model)
-    ?? readConfigString(modelJson.id)
-    ?? env.OPENAI_LIGHT_MODEL
-    ?? env.OPENAI_MODEL;
-  const baseURL = readConfigString(modelJson.baseURL)
-    ?? readConfigString(modelJson.baseUrl)
-    ?? env.OPENAI_BASE_URL;
-  if (!model || !baseURL) {
-    throw new Error('external_issue_triage_opencode_model_config_incomplete');
-  }
-  return {
-    model,
-    baseURL,
-    apiKey: resolveModelApiKey(modelJson, env),
-  };
-}
-
-function parseModelJson(
-  raw: string | undefined,
-  name: string,
-): Record<string, unknown> {
-  if (!raw?.trim()) throw new Error(`${name} is required`);
-  const parsed = JSON.parse(raw) as unknown;
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error(`${name} must be a JSON object`);
-  }
-  return parsed as Record<string, unknown>;
-}
-
-function readConfigString(value: unknown): string | undefined {
-  return typeof value === 'string' && value.trim()
-    ? value.trim()
-    : undefined;
-}
-
-function resolveModelApiKey(
-  modelJson: Record<string, unknown>,
-  env: Record<string, string | undefined>,
-): string | undefined {
-  const apiKeyEnv = readConfigString(modelJson.apiKeyEnv);
-  const provider = readConfigString(modelJson.provider)
-    ?.toUpperCase()
-    .replace(/[^A-Z0-9]+/g, '_');
-  return readConfigString(modelJson.apiKey)
-    ?? (apiKeyEnv ? env[apiKeyEnv]?.trim() : undefined)
-    ?? (provider ? env[`${provider}_API_KEY`]?.trim() : undefined)
-    ?? env.OPENAI_API_KEY?.trim();
-}
-
-function assertReviewCredentials(config: OpenAICompatibleReviewConfig): void {
-  if (config.apiKey) return;
-  try {
-    const host = new URL(config.baseURL).hostname;
-    if (host === 'localhost' || host === '127.0.0.1' || host === '0.0.0.0' || host === '::1') {
-      return;
-    }
-  } catch {
-    // Invalid endpoints fail through the same credentials-safe path.
-  }
-  throw new Error('provider_credentials_unavailable');
-}
-
 async function completeWithClaude(input: {
   prompt: string;
   providerId: string | null;
@@ -392,7 +268,7 @@ async function completeWithClaude(input: {
 }): Promise<{text: string; model: string}> {
   const env = createSdkEnv(input.providerId, input.providerScope);
   if (!hasClaudeCredentials(env)) {
-    throw new Error('provider_credentials_unavailable');
+    throw new TriageUnavailableError('provider_credentials_unavailable');
   }
   const config = resolveRuntimeConfig(
     loadClaudeConfig(),
@@ -400,57 +276,15 @@ async function completeWithClaude(input: {
     input.providerScope,
   );
   const model = input.model ?? config.lightModel ?? config.model;
-  const stream = sdkQuery({
+  const {timedOut, text} = await runClaudeTriageQuery({
     prompt: input.prompt,
-    options: {
-      model,
-      maxTurns: 1,
-      includePartialMessages: false,
-      settingSources: [],
-      tools: [],
-      permissionMode: 'bypassPermissions' as const,
-      allowDangerouslySkipPermissions: true,
-      cwd: config.cwd,
-      effort: 'low',
-      env,
-      ...getSdkBinaryOption(env),
-    },
+    model,
+    cwd: config.cwd,
+    env,
+    timeoutMs: input.timeoutMs,
   });
-  let result = '';
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    try {
-      stream.close();
-    } catch {
-      // Best-effort cancellation.
-    }
-  }, input.timeoutMs);
-  try {
-    for await (const message of stream) {
-      if (timedOut) break;
-      if (
-        message.type === 'result' &&
-        typeof (message as {result?: unknown}).result === 'string'
-      ) {
-        result = (message as {result: string}).result;
-      }
-    }
-  } finally {
-    clearTimeout(timer);
-    try {
-      stream.close();
-    } catch {
-      // The captured result remains authoritative.
-    }
-  }
   if (timedOut) throw new Error('external_issue_triage_timeout');
-  return {text: result, model};
-}
-
-function isCredentialError(error: unknown): boolean {
-  return error instanceof Error &&
-    error.message === 'provider_credentials_unavailable';
+  return {text, model};
 }
 
 /** @internal Test seam. */

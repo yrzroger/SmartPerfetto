@@ -2,16 +2,17 @@
 // Copyright (C) 2024-2026 Gracker (Chris)
 // This file is part of SmartPerfetto. See LICENSE for details.
 
-import { beforeEach, describe, expect, it, jest } from '@jest/globals';
+import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { z } from 'zod';
 import type { StreamingUpdate } from '../../agent/types';
 import type { SessionStateSnapshot } from '../../agentv3/sessionStateSnapshot';
+import type {AnalysisPlanV3} from '../../agentv3/types';
+import type {SkillDefinition} from '../../services/skillEngine/types';
 import { sessionContextManager } from '../../agent/context/enhancedSessionContext';
 import {
   createPiAgentCoreToolFromSharedSpec,
   buildPiAnalysisCompletion,
-  EXPERIMENTAL_PI_AGENT_CORE_RUNTIME_KIND,
-  getPiAgentCoreEngineCapabilities,
+  PI_AGENT_CORE_RUNTIME_KIND,
   PI_AGENT_CORE_ABORT_JOIN_TIMEOUT_MS_ENV,
   PI_AGENT_CORE_MODULE_PATH_ENV,
   PI_AGENT_CORE_REQUEST_TIMEOUT_MS_ENV,
@@ -25,12 +26,19 @@ import {
   selectAssistantConclusion,
   type PiAgentCoreEvent,
 } from '../piAgentCoreRuntime';
+import {addPiOutputLimitToolFeedback} from '../engines/pi/piAssistantMessage';
 import * as piAgentCoreRuntimeModule from '../piAgentCoreRuntime';
+import {piContextNearlyFull, piRunThinkingLevel, resolvePiRuntimeTimeouts} from '../engines/pi/piAgentCoreRuntime';
+import {installedPiAiVersion, parsePiAgentCoreModelConfig, piRuntimeFingerprintInput} from '../engines/pi/piAgentCoreConfig';
+import {resolvePiCatalogModel} from '../engines/pi/piAgentCoreProvider';
+import * as analysisRunSpecModule from '../analysisRunSpec';
 import type { RuntimeToolResult, SharedToolSpec } from '../runtimeToolSpec';
-import {createRuntimeToolResult, readRuntimeToolResultFacts} from '../runtimeToolResult';
+import {createRuntimeToolResult, readRuntimeToolResultFacts, runtimeToolReceiptMetadata} from '../runtimeToolResult';
+import {MODEL_ROW_PAGE_MAX_BYTES} from '../runtimeLimits';
 import {projectCodeAwareStreamingUpdate} from '../../services/security/codeAwareStreamingUpdateProjection';
 import {createClaudeMcpServer} from '../../agentv3/claudeMcpServer';
 import * as claudeMcpModule from '../../agentv3/claudeMcpServer';
+import * as skillExecutors from '../../services/skillEngine/skillExecutor';
 import {expectRuntimeVendorHintParity} from './vendorHintParityFixture';
 import {
   createRuntimeSourceFinalizationFixture,
@@ -38,6 +46,8 @@ import {
   SOURCE_FINALIZATION_RAW_SOURCE,
 } from './sourceFinalizationFixture';
 import {createRuntimePerformanceRecorder} from '../runtimePerformance';
+import {RunSupplementChannel} from '../runSupplementChannel';
+import * as localizedStrategyTemplate from '../../agentv3/localizedStrategyTemplate';
 import {withEffectiveRuntimeRegistrySnapshot} from '../../services/selfEvolution/effectiveRuntimeRegistryContext';
 import type {EffectiveRuntimeRegistrySnapshot} from '../../services/selfEvolution/effectiveRuntimeRegistryContext';
 import type {RunManifestAttributionSink} from '../../types/selfEvolution';
@@ -46,15 +56,23 @@ import {analysisDeliveryFingerprint} from '../../types/analysisDelivery';
 import {buildStrategyRegistrySnapshotFromDefinitions, getRegisteredScenes} from '../../agentv3/strategyLoader';
 import * as systemPromptModule from '../../agentv3/claudeSystemPrompt';
 import * as sceneEntryEvidence from '../sceneEntryEvidence';
+import {createSelectedFoundationFixture, installSelectedNativeSignerMocks, installSelectedRuntimeFixture} from '../../../tests/helpers/selectedEvidenceFoundationFixture';
+import * as selectedSkillLoader from '../../services/skillEngine/skillLoader';
 import * as analysisPatternMemory from '../../agentv3/analysisPatternMemory';
 import * as caseBackgroundContext from '../../services/caseEvolution/caseBackgroundContext';
 import * as focusAppDetectorModule from '../../agentv3/focusAppDetector';
+import * as architectureDetectorModule from '../../agent/detectors/architectureDetector';
+import * as traceCompletenessModule from '../../agentv3/traceCompletenessProber';
 import {resolveFocusPackageCell} from './focusEvidenceFixture';
-import {registerCodeAwareCanary, revokeCodeAwareOutputGuards, clearCodeAwareOutputGuards} from '../../services/security/codeAwareOutputRegistry';
+import {registerCodeAwareCanary, revokeCodeAwareOutputGuards, clearCodeAwareOutputGuards, createCodeAwareStreamingTextProjection} from '../../services/security/codeAwareOutputRegistry';
+import {createAnswerDraftStream, createProjectedAnswerDraft} from '../answerDraftStream';
+import {createPiAnswerDraftController} from '../engines/pi/piAnswerDraft';
+import {createAnswerReasoningFilterState, filterAnswerReasoningDelta} from '../answerReasoningFilter';
+import {runtimeSupportsDraftAnswerStreaming} from '../runtimeDescriptors';
 import * as sourceProjectionModule from '../../services/codebase/sourceClaimVerifier';
 import * as contextAuthorization from '../../services/resolvedAnalysisContext';
 import {resolveKnowledgeScope} from '../../services/scopedKnowledgeStore';
-import {renderConclusionContractSidecar, type ConclusionContract, type ConclusionContractClaimItem} from '../../agent/core/conclusionContract';
+import {renderConclusionContractSidecar, wrapConclusionAuthoringPayload, type ConclusionContract} from '../../agent/core/conclusionContract';
 import {inspectCandidateProtocol} from '../../services/canonicalAnalysisResult';
 import * as finalizationModule from '../analysisFinalizationContext';
 import * as runtimeCallStats from '../../services/runtimeCallStats';
@@ -63,14 +81,16 @@ import {expectRuntimeLeftTerminalStateToFinalizer, UNREPAIRABLE_DRAFT_ISSUE} fro
 import {ArtifactStore} from '../../agentv3/artifactStore';
 import {loadPiProviderRuntimeModules} from '../engines/pi/piAgentCoreProvider';
 import {createSceneRuntimeMatrixFixture} from '../../../tests/helpers/sceneRuntimeMatrixFixture';
-import {candidateWithPopulation, declaredCandidateWithClaims, declaredClaim} from '../../../tests/helpers/conclusionDeclarationFixture';
+import {declaredCandidateWithClaims, declaredClaim} from '../../../tests/helpers/conclusionDeclarationFixture';
 import {admitLearnedEntry, withDurableLearningPermission} from '../../services/security/durableLearning';
 import {NO_PRIVATE_CONTEXT} from '../../services/security/analysisPrivateContext';
 import {admitted} from '../../../tests/helpers/admittedAnalysisOptions';
+import {createRuntimeAdmissionScope} from '../runtimeTaskDeadline';
+import * as investigationViewModule from '../investigation/investigationView';
 
 const mockClaudeVerifierVerifyConclusion = jest.fn();
-jest.mock('../engines/claude/claudeVerifier', () => {
-  const actual = jest.requireActual('../engines/claude/claudeVerifier') as any;
+jest.mock('../runtimeConclusionVerifier', () => {
+  const actual = jest.requireActual('../runtimeConclusionVerifier') as any;
   return {
     ...actual,
     verifyConclusion: (...args: unknown[]) => mockClaudeVerifierVerifyConclusion(...args),
@@ -79,12 +99,16 @@ jest.mock('../engines/claude/claudeVerifier', () => {
 
 let piClassifierDecision: AnalysisTurnIntentDecision;
 let piClassifierResponses: Array<Record<string, unknown> | Error>;
+/** The fake provider's pi-ai failure reading; 'other' unless a test sets one. */
+let piFailedTurnClass: (message: unknown) => 'context_overflow' | 'transient' | 'other';
 let piClassifierCalls: Array<{model: unknown; context: any; options: any}>;
 
-async function loadFakePiProviderRuntime(config: {model: Record<string, unknown>}) {
+async function loadFakePiProviderRuntime(config: {model: Record<string, unknown>; thinkingLevel?: any}) {
   return {
     model: config.model as any,
+    thinkingLevel: config.thinkingLevel,
     models: {} as any,
+    classifyFailedTurn: (message: unknown) => piFailedTurnClass(message),
     streamFn: ((model: unknown, context: unknown, options: unknown) => {
       piClassifierCalls.push({model, context, options});
       return {result: async () => {
@@ -99,6 +123,25 @@ async function loadFakePiProviderRuntime(config: {model: Record<string, unknown>
   };
 }
 
+/** Pi's real assistant delta shape: `contentIndex` addresses a block of `partial.content`. */
+function piMessageUpdate(assistantMessageEvent: Record<string, unknown>): PiAgentCoreEvent {
+  return {type: 'message_update', message: {role: 'assistant'}, assistantMessageEvent} as PiAgentCoreEvent;
+}
+
+function piTextDelta(delta: string, contentIndex = 0, blocks = ['text']): PiAgentCoreEvent {
+  return piMessageUpdate({type: 'text_delta', contentIndex, delta,
+    partial: {role: 'assistant', content: blocks.map(type => ({type}))}});
+}
+
+function piAssistantEvent(type: 'message_start' | 'message_end', message: Record<string, unknown> = {}): PiAgentCoreEvent {
+  return {type, message: {role: 'assistant', ...message}} as PiAgentCoreEvent;
+}
+
+function piDraftEvents(updates: StreamingUpdate[]): Array<[string, string | null, string, number]> {
+  return updates.filter(update => update.type === 'answer_token' || update.type === 'answer_segment_reset')
+    .map(update => [update.type, update.content.token ?? null, update.content.runId, update.content.attempt]);
+}
+
 class FakePiAgent {
   static instances: FakePiAgent[] = [];
   static promptMessages: unknown[] | undefined;
@@ -109,11 +152,22 @@ class FakePiAgent {
     promptIndex: number,
   ) => Promise<unknown[] | undefined> | unknown[] | undefined) | undefined;
 
+  // Mirrors Pi 1.x: systemPrompt is read-only, replayed from the seed plus transcript sections.
   state = {
+    basePrompt: '',
     messages: [] as unknown[],
     tools: [] as unknown[],
-    systemPrompt: '',
     model: undefined as unknown,
+    get systemPrompt(): string {
+      const sections = new Map<string, string>();
+      for (const message of this.messages as Array<{role?: string; sections?: Record<string, string | null>}>) {
+        if (message?.role !== 'system') continue;
+        for (const [name, value] of Object.entries(message.sections ?? {})) {
+          if (value === null) sections.delete(name); else sections.set(name, value);
+        }
+      }
+      return [this.basePrompt, ...sections.values()].filter(Boolean).join('\n\n');
+    },
   };
 
   private readonly listeners: Array<(event: PiAgentCoreEvent) => void> = [];
@@ -134,7 +188,7 @@ class FakePiAgent {
       messages?: unknown[];
     } | undefined;
     this.state.tools = initialState?.tools ?? [];
-    this.state.systemPrompt = initialState?.systemPrompt ?? '';
+    this.state.basePrompt = initialState?.systemPrompt ?? '';
     this.state.model = initialState?.model;
     this.state.messages = [...(initialState?.messages ?? [])];
   }
@@ -174,6 +228,16 @@ class FakePiAgent {
     this.emit({ type: 'agent_end', messages: this.state.messages });
   }
 
+  continueCount = 0;
+
+  /** Mirrors Pi 1.x: re-runs from the transcript, refusing a transcript that ends on an assistant reply. */
+  async continue(): Promise<void> {
+    const last = this.state.messages[this.state.messages.length - 1] as {role?: string} | undefined;
+    if (last?.role === 'assistant') throw new Error('Cannot continue from message role: assistant');
+    this.continueCount += 1;
+    await this.prompt(this.lastPrompt);
+  }
+
   abort(): void {
     this.aborted = true;
     FakePiAgent.abortHandler?.(this);
@@ -187,6 +251,22 @@ class FakePiAgent {
     this.emit(event);
   }
 
+  steeringQueue: unknown[] = [];
+
+  steer(message: unknown): void {
+    this.steeringQueue.push(message);
+  }
+
+  clearSteeringQueue(): void {
+    this.steeringQueue = [];
+  }
+
+  drainSteeringForTest(): unknown[] {
+    const drained = this.steeringQueue;
+    this.steeringQueue = [];
+    return drained;
+  }
+
   private emit(event: PiAgentCoreEvent): void {
     if (event.type === 'turn_end') this.emittedTurns++;
     for (const listener of this.listeners) listener(event);
@@ -197,6 +277,8 @@ const realAdmitDeliveryCall = runtimeCallStats.admitDeliveryCall;
 
 // Mocked providers answer at once inside test-sized deadlines, far below the fixed delivery-call
 // estimates; budget skips have their own tests below.
+afterEach(() => {jest.useRealTimers();});
+
 beforeEach(() => {
   jest.spyOn(runtimeCallStats, 'admitDeliveryCall').mockClear().mockImplementation((recorder, input) =>
     realAdmitDeliveryCall(recorder, {...input, failOpen: true}));
@@ -204,7 +286,8 @@ beforeEach(() => {
     scope: 'bounded_question', recommendedComplexity: 'quick', deliverable: 'answer', evidenceAccess: 'read_new'};
   piClassifierResponses = [];
   piClassifierCalls = [];
-  const actualVerifier = jest.requireActual('../engines/claude/claudeVerifier') as any;
+  piFailedTurnClass = () => 'other';
+  const actualVerifier = jest.requireActual('../runtimeConclusionVerifier') as any;
   mockClaudeVerifierVerifyConclusion.mockReset();
   mockClaudeVerifierVerifyConclusion.mockImplementation((...args: unknown[]) => (
     actualVerifier.verifyConclusion(...args)
@@ -501,15 +584,47 @@ function buildScrollingPiReport(includeRepresentativeFrameSection: boolean): str
 }
 
 describe('experimental Pi agent-core runtime contract', () => {
-  it('describes Pi agent-core as hidden, optional, sequential, and no shell/file tool runtime', () => {
-    expect(getPiAgentCoreEngineCapabilities()).toEqual({
-      kind: EXPERIMENTAL_PI_AGENT_CORE_RUNTIME_KIND,
-      displayName: 'Experimental Pi Agent Core',
-      production: false,
-      publicRuntime: false,
-      promptCache: { systemPromptDynamicBoundary: false },
-      draftAnswerStreaming: false,
+  it.each([
+    [undefined, undefined],
+    ['authored_claim_document_v1', 'canonical_v1'],
+    ['authored_claim_document_v2_dual', 'authoring_v2'],
+    ['MODE_CANARY', 'SYNTAX_CANARY'],
+  ])('ignores retired output config %s / %s and builds a plain-answer RunSpec once', async (mode, syntax) => {
+    const createSpec = analysisRunSpecModule.createAnalysisRunSpec;
+    let spec: ReturnType<typeof createSpec> | undefined;
+    const stop = new Error('test stopped after real RunSpec');
+    const specSpy = jest.spyOn(analysisRunSpecModule, 'createAnalysisRunSpec').mockImplementation(input => {
+      spec = createSpec(input);
+      throw stop;
     });
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    let runtime: PiAgentCoreRuntime;
+    runtime = new PiAgentCoreRuntime(createFakeTraceProcessorService(), {kind: 'pi-agent-core', source: 'env'}, {
+      env: {[PI_AGENT_CORE_MODEL_JSON_ENV]: PI_TEST_MODEL_JSON,
+        ...(mode ? {SMARTPERFETTO_FINAL_SUBMISSION: mode} : {}),
+        ...(syntax ? {SMARTPERFETTO_CONCLUSION_AUTHORING: syntax} : {})},
+      moduleLoader: async () => ({Agent: FakePiAgent}),
+      providerRuntimeLoader: async config => {
+        const provider = await loadFakePiProviderRuntime(config);
+        return {...provider, streamFn: ((...args: unknown[]) => {
+          (runtime as any).env.SMARTPERFETTO_FINAL_SUBMISSION = 'authored_claim_document_v1';
+          (runtime as any).env.SMARTPERFETTO_CONCLUSION_AUTHORING = 'LATE_SYNTAX_CANARY';
+          return provider.streamFn(...args);
+        }) as typeof provider.streamFn};
+      },
+    });
+    try {
+      await expect(runtime.analyze('Explain this trace', 'output-config-pi-frozen', 'trace-pi')).rejects.toBe(stop);
+      expect(piClassifierCalls).toHaveLength(1);
+      expect(specSpy).toHaveBeenCalledTimes(1);
+      expect(spec).not.toHaveProperty('declarationSyntax');
+      expect(spec).not.toHaveProperty('finalSubmission');
+      expect(JSON.stringify(warn.mock.calls)).not.toMatch(/CANARY/);
+    } finally {
+      warn.mockRestore();
+      specSpy.mockRestore();
+      runtime.cleanupSession('output-config-pi-frozen');
+    }
   });
 
   it('loads Pi provider imports serially by default and concurrently only when Task 7 is admitted', async () => {
@@ -561,7 +676,7 @@ describe('experimental Pi agent-core runtime contract', () => {
     const spec = createSharedSpec(handler);
     const tool = createPiAgentCoreToolFromSharedSpec(spec, {
       allowedToolNames: new Set([spec.name]),
-      runtimeKind: EXPERIMENTAL_PI_AGENT_CORE_RUNTIME_KIND,
+      runtimeKind: PI_AGENT_CORE_RUNTIME_KIND,
     });
     const updates: unknown[] = [];
     const controller = new AbortController();
@@ -589,7 +704,7 @@ describe('experimental Pi agent-core runtime contract', () => {
     expect(handler).toHaveBeenCalledWith(
       { sql: 'select 1', params: { pid: 123 } },
       expect.objectContaining({
-        runtime: EXPERIMENTAL_PI_AGENT_CORE_RUNTIME_KIND,
+        runtime: PI_AGENT_CORE_RUNTIME_KIND,
         toolCallId: 'call-1',
         signal: controller.signal,
       }),
@@ -646,7 +761,7 @@ describe('experimental Pi agent-core runtime contract', () => {
     };
     const tool = createPiAgentCoreToolFromSharedSpec(spec, {
       allowedToolNames: new Set([spec.name]),
-      runtimeKind: EXPERIMENTAL_PI_AGENT_CORE_RUNTIME_KIND,
+      runtimeKind: PI_AGENT_CORE_RUNTIME_KIND,
       analysisPlan: { current: plan },
     });
 
@@ -692,7 +807,7 @@ describe('experimental Pi agent-core runtime contract', () => {
     };
     const tool = createPiAgentCoreToolFromSharedSpec(spec, {
       allowedToolNames: new Set([spec.name]),
-      runtimeKind: EXPERIMENTAL_PI_AGENT_CORE_RUNTIME_KIND,
+      runtimeKind: PI_AGENT_CORE_RUNTIME_KIND,
       analysisPlan: { current: plan },
     });
     const controller = new AbortController();
@@ -794,21 +909,78 @@ describe('experimental Pi agent-core runtime contract', () => {
     expect(repaired).not.toHaveProperty('goal');
   });
 
+  it('keeps structured expectedTools through the real Pi adapter and shared phase gate', async () => {
+    const expected = {tool: 'invoke_skill', skillId: 'thread_system_summary_in_range'};
+    const skill = {name: expected.skillId, type: 'atomic', meta: {display_name: 'Fixture', description: 'Fixture'},
+      sql: 'SELECT 1'} as SkillDefinition;
+    const baseSnapshot = createEffectiveRuntimeRegistrySnapshot();
+    const snapshot = {...baseSnapshot, skillRegistry: {...baseSnapshot.skillRegistry,
+      getSkill: (id: string) => id === skill.name ? skill : undefined, getAllSkills: () => [skill]}};
+    await withEffectiveRuntimeRegistrySnapshot(snapshot, async () => {
+      const analysisPlan = {current: null as AnalysisPlanV3 | null};
+      const mcp = createClaudeMcpServer({traceId: 'trace-pi', traceProcessorService: createFakeTraceProcessorService(),
+        skillExecutor: {setRunManifestAttributionSink: jest.fn(), replaceRegisteredSkills: jest.fn(),
+          setFragmentRegistry: jest.fn()} as never, analysisPlan});
+      const adapt = (name: string) => createPiAgentCoreToolFromSharedSpec(
+        mcp.toolDefinitions.find(definition => definition.name === name)!.shared,
+        {allowedToolNames: new Set(mcp.toolDefinitions.map(definition => definition.name)), analysisPlan});
+      const submitted = await adapt('submit_plan').execute('submit', {phases: [{id: 'p', name: 'Probe', goal: 'Retain obligations',
+        expectedTools: [expected, 'execute_sql']}], successCriteria: 'Only actual successful calls count'}, undefined);
+      expect(readRuntimeToolResultFacts(submitted).success).toBe(true);
+      expect(analysisPlan.current?.phases[0]).toMatchObject({expectedTools: ['execute_sql'], expectedCalls: [expected]});
+      analysisPlan.current!.toolCallLog.push(
+        {toolName: 'execute_sql', toolCallId: 'sql-ok', timestamp: 1, success: true, matchedPhaseId: 'p'},
+        {toolName: 'invoke_skill', skillId: expected.skillId, toolCallId: 'identity-failed', timestamp: 2, success: false, matchedPhaseId: 'p'},
+      );
+      const result = await adapt('update_plan_phase').execute('complete', {phaseId: 'p', status: 'completed'}, undefined);
+      expect(JSON.parse(result.content[0].text)).toMatchObject({success: false, error: 'missing_phase_evidence',
+        missingCalls: [expected], successfulPhaseCalls: [{tool: 'execute_sql', toolCallId: 'sql-ok'}],
+        failedPhaseCalls: [{...expected, toolCallId: 'identity-failed'}]});
+      expect(analysisPlan.current?.phases[0].status).not.toBe('completed');
+      const skipped = await adapt('update_plan_phase').execute('skip', {phaseId: 'p', status: 'skipped',
+        skipDisposition: {kind: 'evidence_unavailable', failureToolCallIds: ['identity-failed']}}, undefined);
+      expect(JSON.parse(skipped.content[0].text)).toMatchObject({success: true, unresolvedExpectations: [
+        {phaseId: 'p', missingExpectedCalls: [expected]},
+      ]});
+    });
+  });
+
+  it('retains invalid structured plan entries for shared validation rather than silently dropping them', () => {
+    const invalid = {tool: 'invoke_skill', skillId: {invalid: true}};
+    const repaired = repairPiAgentCoreSubmitPlanArgs({expectedTools: [invalid], phases: [{id: 'p'}]});
+    expect((repaired.phases as Array<{expectedTools: unknown[]}>)[0].expectedTools).toEqual([invalid]);
+  });
+
   it('fails closed when a shared tool is not request-allowed', () => {
     expect(() => createPiAgentCoreToolFromSharedSpec(createSharedSpec(), {
       allowedToolNames: new Set(['other_tool']),
     })).toThrow('Pi agent-core tool is not allowed in this request: query_trace');
   });
 
-  it('describes the public Pi agent-core runtime as provider-pinnable but capability-limited', () => {
-    expect(getPiAgentCoreEngineCapabilities('pi-agent-core')).toEqual({
-      kind: 'pi-agent-core',
-      displayName: 'Pi Agent Core',
-      production: true,
-      publicRuntime: true,
-      promptCache: { systemPromptDynamicBoundary: false },
-      draftAnswerStreaming: false,
+  it('reports once and feeds back the duplicate count after a length-stopped tool batch', async () => {
+    const calls = Array.from({length: 448}, (_, index) => ({
+      type: 'toolCall' as const, id: `call-${index}`,
+      name: 'list_stdlib_modules', arguments: index < 440 ? {namespace: 'android'} : {},
+    }));
+    const assistant = {role: 'assistant' as const, stopReason: 'length' as const, content: calls};
+    const sdkRejection = {role: 'toolResult' as const, isError: true, toolName: 'list_stdlib_modules',
+      toolCallId: calls[calls.length - 1].id, content: [{type: 'text' as const, text: 'SDK output-limit rejection'}]};
+    const messages = [assistant, sdkRejection] as unknown as Parameters<typeof addPiOutputLimitToolFeedback>[0];
+    const transformed = await addPiOutputLimitToolFeedback(messages);
+    expect(transformed[1]).toMatchObject({content: [
+      {text: 'SDK output-limit rejection'},
+      {text: expect.stringMatching(/rejected all 448 tool calls.*446 repeated.*smallest necessary set of distinct calls/)},
+    ]});
+    expect(sdkRejection.content).toHaveLength(1);
+    expect(await addPiOutputLimitToolFeedback(transformed)).toBe(transformed);
+    expect(await addPiOutputLimitToolFeedback([messages[0]])).toEqual([messages[0]]);
+    expect(projectPiAgentCoreEventToStreamingUpdate({type: 'message_end', message: assistant}, 1)).toBeUndefined();
+    expect(projectPiAgentCoreEventToStreamingUpdate({type: 'turn_end', message: assistant}, 2, 'en')).toEqual({
+      type: 'progress', timestamp: 2,
+      content: {phase: 'tool_output_limit', message: '448 tool calls in this response were not executed (output token limit).'},
     });
+    expect(projectPiAgentCoreEventToStreamingUpdate({type: 'turn_end',
+      message: {...assistant, stopReason: 'toolUse'}}, 3)).toBeUndefined();
   });
 
   it('projects Pi agent-core events without synthesizing route terminal events', () => {
@@ -852,6 +1024,19 @@ describe('experimental Pi agent-core runtime contract', () => {
       taskId: 'call-1',
       result: 'ok',
     });
+  });
+
+  it('retains identity status and confidence in the bounded stream and shared narration', () => {
+    const error = 'Process identity could not be verified for skill "thread_system_summary_in_range": status=unresolved, confidence=0';
+    const update = projectPiAgentCoreEventToStreamingUpdate({type: 'tool_execution_end',
+      toolName: 'invoke_skill', toolCallId: 'identity-refusal',
+      result: createRuntimeToolResult({success: false, skillId: 'thread_system_summary_in_range', error,
+        parameterContract: {description: 'x'.repeat(3000)}})});
+    const content = update?.content as {result: string; resultNarration: string; isError: boolean};
+    expect(content.isError).toBe(true);
+    expect(content.result).toContain('status=unresolved, confidence=0');
+    expect(content.result.length).toBeLessThanOrEqual(1203);
+    expect(content.resultNarration).toContain(error);
   });
 
   it('projects recoverable Pi tool failures as agent responses instead of top-level SSE errors', () => {
@@ -1008,7 +1193,7 @@ describe('experimental Pi agent-core runtime contract', () => {
   it('runs a hidden smoke analysis with an injected Pi agent-core module', async () => {
     const runtime = new PiAgentCoreRuntime(
       createFakeTraceProcessorService(),
-      { kind: EXPERIMENTAL_PI_AGENT_CORE_RUNTIME_KIND, source: 'env' },
+      { kind: PI_AGENT_CORE_RUNTIME_KIND, source: 'env' },
       {
         env: { [PI_AGENT_CORE_FAKE_STREAM_ENV]: '1' },
         moduleLoader: async () => ({ Agent: FakePiAgent }),
@@ -1117,6 +1302,7 @@ describe('experimental Pi agent-core runtime contract', () => {
       },
     );
     runtime.restoreArchitectureCache('trace-pi', {
+      detectorScope: {version: 1, traceId: 'trace-pi', packageName: null},
       type: 'WEBVIEW',
       confidence: 0.67,
       evidence: [],
@@ -1146,6 +1332,8 @@ describe('experimental Pi agent-core runtime contract', () => {
       'resolve_hypothesis',
     ]));
     expect(agent.state.systemPrompt.length).toBeGreaterThan(500);
+    expect(agent.state.systemPrompt.match(/Binder: no ts\/dur; ORDER BY client_ts/g)).toHaveLength(1);
+    expect(agent.state.systemPrompt).toContain('SQLite scalar `MAX(a,b)/MIN(a,b)`');
     expect(agent.prompts[0]).toContain('分析启动性能');
     expect(JSON.stringify(agent.state.model)).not.toContain('sk-pi-test-secret');
     expect((agent.state.model as any).apiKey).toBeUndefined();
@@ -1276,7 +1464,7 @@ describe('experimental Pi agent-core runtime contract', () => {
       }));
       const context = takeFinalizationContext(terminal)!;
       try {
-        expect(context.getNativeDeclaration(terminal, new AbortController().signal)?.raw).toBe(SOURCE_FINALIZATION_RAW_SOURCE);
+        expect(context).not.toHaveProperty('getNativeDeclaration');
         expect(JSON.stringify(terminal)).not.toContain('conclusion_protocol_projection');
       } finally {context.dispose();}
       const next = await runtime.analyze('public second run', sessionId, 'trace-pi', admitted({
@@ -1302,7 +1490,8 @@ describe('experimental Pi agent-core runtime contract', () => {
       sessionId,
     });
     const never = createDeferred<unknown[]>();
-    FakePiAgent.promptHandler = async () => never.promise;
+    const entered = createDeferred<void>();
+    FakePiAgent.promptHandler = async () => {entered.resolve(); return never.promise;};
     FakePiAgent.abortHandler = () => {
       never.resolve([{
         role: 'assistant',
@@ -1331,14 +1520,19 @@ describe('experimental Pi agent-core runtime contract', () => {
     });
     try {
       const {decision} = await fixture.executeProviderSourceLookup();
+      // The request timer starts at analyze entry; hold it until the prompt is
+      // running, when prepareAnalysis has already reported the source use.
+      jest.useFakeTimers({now: 1000, doNotFake: ['nextTick', 'setImmediate']});
 
-      const result = await runtime.analyze('source timeout run', sessionId, 'trace-pi', admitted({
+      const analysis = runtime.analyze('source timeout run', sessionId, 'trace-pi', admitted({
         analysisMode: 'full',
         codeAwareMode: 'provider_send',
         codebaseIds: [fixture.codebaseId],
       }));
+      await entered.promise;
+      await jest.advanceTimersByTimeAsync(25);
 
-      expect(result).toMatchObject({
+      await expect(analysis).resolves.toMatchObject({
         success: false,
         terminationReason: 'timeout',
         sourceUseDecision: decision,
@@ -1364,6 +1558,7 @@ describe('experimental Pi agent-core runtime contract', () => {
       },
     );
     runtime.restoreArchitectureCache('trace-pi', {
+      detectorScope: {version: 1, traceId: 'trace-pi', packageName: null},
       type: 'WEBVIEW',
       confidence: 0.67,
       evidence: [],
@@ -1406,6 +1601,51 @@ describe('experimental Pi agent-core runtime contract', () => {
     runtime.reset();
     await runtime.analyze('after reset', 'session-provider-state', 'trace-pi', {analysisMode: 'fast'});
     expect(providerRuntimeLoader).toHaveBeenCalledTimes(2);
+  });
+
+  it('observes HTTP dispatches per run without capturing the recorder in the cached Pi provider', async () => {
+    const bodies: string[] = [];
+    const transport = jest.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+      bodies.push(init!.body as string);
+      return new Response('{}');
+    });
+    const providerRuntimeLoader = jest.fn(async (config: {model: Record<string, unknown>}) => {
+      const provider = await loadFakePiProviderRuntime(config);
+      const stream = ((model: unknown, context: unknown, streamOptions: any) => {
+        const result = provider.streamFn(model, context, streamOptions) as any;
+        return {result: async () => {
+          await streamOptions.fetch('https://provider.example/v1/chat/completions', {
+            method: 'POST', body: JSON.stringify({messages: [{role: 'user', content: 'PRIVATE_PI_WIRE_🙂'}]}),
+            signal: streamOptions.signal,
+          });
+          return result.result();
+        }};
+      }) as any;
+      return {...provider, streamFn: stream, streamFnForPurpose: () => stream};
+    });
+    FakePiAgent.promptHandler = async agent => {
+      const stream = agent.options!.streamFn as (...args: any[]) => any;
+      await stream(agent.state.model, {messages: []}, {}).result();
+      return undefined;
+    };
+    const runtime = new PiAgentCoreRuntime(createFakeTraceProcessorService(), {kind: 'pi-agent-core', source: 'env'}, {
+      env: {[PI_AGENT_CORE_MODEL_JSON_ENV]: PI_TEST_MODEL_JSON}, moduleLoader: async () => ({Agent: FakePiAgent}), providerRuntimeLoader,
+    });
+    try {
+      for (let run = 0; run < 2; run++) {
+        const recorder = createRuntimePerformanceRecorder();
+        const start = bodies.length;
+        await withEffectiveRuntimeRegistrySnapshot(createEffectiveRuntimeRegistrySnapshot(),
+          () => runtime.analyze('question', 'session-pi', 'trace-pi', {analysisMode: 'fast',
+            runManifestAttributionSink: createNoopAttributionSink(recorder)}));
+        const receipt = recorder.seal();
+        expect(receipt.modelRequests?.map(item => item.body.bodyBytes)).toEqual(bodies.slice(start).map(body => Buffer.byteLength(body)));
+        expect(receipt.modelRequests?.[0]).toMatchObject({dispatchOrdinal: 1, purpose: 'classification'});
+        expect(receipt.modelRequests?.some(item => item.purpose === 'answer_turn')).toBe(true);
+        expect(JSON.stringify(receipt)).not.toMatch(/PRIVATE_PI_WIRE|provider.example/);
+      }
+      expect(providerRuntimeLoader).toHaveBeenCalledTimes(1);
+    } finally {runtime.reset(); transport.mockRestore();}
   });
 
   it('shares pending Pi SDK and provider loads for concurrent first use of the same model fingerprint', async () => {
@@ -1518,7 +1758,7 @@ describe('experimental Pi agent-core runtime contract', () => {
     expect(providerRuntimeLoader).toHaveBeenCalledTimes(2);
   });
 
-  it('preserves complete provider-facing Pi tool text and original details', async () => {
+  it('preserves complete Pi tool text within the model byte budget and original details', async () => {
     const longText = `${'frame evidence '.repeat(400)}TAIL_CANARY_FULL_DETAILS_ONLY`;
     const completeResult = {
       content: [{type: 'text', text: longText}],
@@ -1539,6 +1779,99 @@ describe('experimental Pi agent-core runtime contract', () => {
     expect(JSON.stringify(projected.details)).toContain('TAIL_CANARY_FULL_DETAILS_ONLY');
   });
 
+  it.each([
+    {name: 'invoke_skill', detail: 'previews', payload: {artifacts: [{id: 'art-wide', preview: 'x'.repeat(250_000)}]}},
+    {name: 'fetch_artifact', detail: 'rows', payload: {id: 'art-wide', rows: [['x'.repeat(930_000)]], offset: 0, nextOffset: 1}},
+    {name: 'fetch_artifact', detail: 'summary', payload: {id: 'art-wide', summary: {firstRow: ['x'.repeat(250_000)]}}},
+    {name: 'fetch_artifact', detail: 'full', payload: {id: 'art-wide', data: {rows: [['x'.repeat(250_000)]]}}},
+    {name: 'execute_sql', detail: 'rows', payload: {artifactId: 'art-wide', rows: [['x'.repeat(250_000)]]}},
+  ])('bounds $name $detail for the model without altering backing evidence', async ({name, payload}) => {
+    const original = createRuntimeToolResult({success: true, planPhaseId: 'p1', ...payload});
+    const tool = createPiAgentCoreToolFromSharedSpec({...createSharedSpec(async () => original), name}, {
+      allowedToolNames: new Set([name]),
+    });
+    const result = await tool.execute('wide-tool', {}, undefined);
+    const text = result.content[0].text;
+    const projection = JSON.parse(text);
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(MODEL_ROW_PAGE_MAX_BYTES);
+    expect(projection).toMatchObject({success: true, planPhaseId: 'p1', truncated: true, artifactIds: ['art-wide']});
+    expect(projection.originalBytes).toBeGreaterThan(MODEL_ROW_PAGE_MAX_BYTES);
+    expect(projection.hint).toContain('retry its current offset');
+    expect(projection.hint).toContain('single oversized row');
+    expect(projection.preview).toBeTruthy();
+    expect(result.details).toBe(original);
+    expect(readRuntimeToolResultFacts(result)).toEqual({success: true, planPhaseId: 'p1'});
+  });
+
+  it('bounds UTF-8 and JSON escaping in an explicitly incomplete preview', async () => {
+    const original = createRuntimeToolResult({success: false, planPhaseId: 'p2',
+      error: '中文🙂\u0000"\n\\'.repeat(30_000) + 'OMITTED_TAIL_CANARY'}, {isError: true});
+    const tool = createPiAgentCoreToolFromSharedSpec(createSharedSpec(async () => original), {
+      allowedToolNames: new Set(['query_trace']),
+    });
+    const result = await tool.execute('unicode-tool', {}, undefined);
+    const text = result.content[0].text;
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(MODEL_ROW_PAGE_MAX_BYTES);
+    expect(JSON.parse(text)).toMatchObject({success: false, planPhaseId: 'p2', isError: true, truncated: true});
+    expect(JSON.parse(text).preview).not.toContain('\uFFFD');
+    expect(text).not.toContain('OMITTED_TAIL_CANARY');
+    expect(result.details).toBe(original);
+    expect(result.isError).toBe(true);
+    expect(readRuntimeToolResultFacts(text)).toEqual({success: false, planPhaseId: 'p2'});
+  });
+
+  it('keeps step-to-artifact locators when scope metadata alone exceeds the model budget', async () => {
+    const artifacts = [{id: 'art-14', stepId: 'measurement', rowCount: 1}];
+    const original = createRuntimeToolResult({success: true, scopeProvenance: {entries: ['scope'.repeat(20_000)]}, artifacts});
+    const tool = createPiAgentCoreToolFromSharedSpec({...createSharedSpec(async () => original), name: 'invoke_skill'}, {
+      allowedToolNames: new Set(['invoke_skill']),
+    });
+    const result = await tool.execute('oversized-scope', {}, undefined);
+    expect(JSON.parse(result.content[0].text)).toMatchObject({truncated: true, artifactIds: ['art-14'],
+      artifactSteps: [{id: 'art-14', stepId: 'measurement'}]});
+    expect(Buffer.byteLength(result.content[0].text)).toBeLessThanOrEqual(MODEL_ROW_PAGE_MAX_BYTES);
+    expect(result.details).toBe(original);
+  });
+
+  it('preserves synthesize and diagnostic artifact locators after an oversized body', async () => {
+    const original = createRuntimeToolResult({success: true, preview: 'x'.repeat(250_000),
+      synthesizeArtifacts: [{artifactId: 'art-synthesize'}], diagnosticsArtifactId: 'art-diagnostic'});
+    const tool = createPiAgentCoreToolFromSharedSpec({...createSharedSpec(async () => original), name: 'invoke_skill'}, {
+      allowedToolNames: new Set(['invoke_skill']),
+    });
+    const result = await tool.execute('synthesize-tool', {}, undefined);
+    expect(JSON.parse(result.content[0].text)).toMatchObject({truncated: true,
+      artifactIds: ['art-diagnostic', 'art-synthesize']});
+    expect(result.details).toBe(original);
+  });
+
+  it('does not turn another tool entity id into an artifact locator', async () => {
+    const original = createRuntimeToolResult({success: true, id: 'source-entity', text: 'x'.repeat(250_000)});
+    const tool = createPiAgentCoreToolFromSharedSpec(createSharedSpec(async () => original), {
+      allowedToolNames: new Set(['query_trace']),
+    });
+    const result = await tool.execute('entity-tool', {}, undefined);
+    expect(JSON.parse(result.content[0].text)).not.toHaveProperty('artifactIds');
+    expect(result.details).toBe(original);
+  });
+
+  it('omits oversized metadata explicitly without manufacturing shortened identities', async () => {
+    const planPhaseId = 'phase'.repeat(MODEL_ROW_PAGE_MAX_BYTES);
+    const artifactId = 'artifact'.repeat(MODEL_ROW_PAGE_MAX_BYTES);
+    const original = createRuntimeToolResult({success: true, planPhaseId, artifactId});
+    const tool = createPiAgentCoreToolFromSharedSpec(createSharedSpec(async () => original), {
+      allowedToolNames: new Set(['query_trace']),
+    });
+    const result = await tool.execute('metadata-tool', {}, undefined);
+    expect(Buffer.byteLength(result.content[0].text)).toBeLessThanOrEqual(MODEL_ROW_PAGE_MAX_BYTES);
+    const projection = JSON.parse(result.content[0].text);
+    expect(projection).toMatchObject({success: true, truncated: true, metadataOmitted: true, artifactCount: 1});
+    expect(projection).not.toHaveProperty('artifactIds');
+    expect(projection).not.toHaveProperty('planPhaseId');
+    expect(result.details).toBe(original);
+    expect(readRuntimeToolResultFacts(result)).toEqual({success: true, planPhaseId});
+  });
+
   it('preserves producer receipt, payload and error state in provider content and Pi details', async () => {
     const original = createRuntimeToolResult({success: false, planPhaseId: 'p1', error: 'x'.repeat(14000)}, {
       decorate: text => '[accuracy] {"success":true}\n' + text,
@@ -1548,7 +1881,9 @@ describe('experimental Pi agent-core runtime contract', () => {
       allowedToolNames: new Set(['query_trace']),
     });
     const result = await tool.execute('receipt-pi', {sql: 'select 1'}, undefined);
-    expect(JSON.parse(result.content[0].text)).toEqual({_meta: original._meta, content: original.content, isError: true});
+    expect(JSON.parse(result.content[0].text)).toEqual({...original.structuredContent,
+      _meta: original._meta, isError: true,
+      toolGuidance: {before: '[accuracy] {"success":true}\n', after: ''}});
     expect(readRuntimeToolResultFacts(result.content[0].text)).toEqual({success: false, planPhaseId: 'p1'});
     expect(result.details).toBe(original);
     expect(result.isError).toBe(true);
@@ -1557,6 +1892,118 @@ describe('experimental Pi agent-core runtime contract', () => {
       type: 'tool_execution_end', toolName: 'query_trace', toolCallId: 'receipt-pi', result,
     } as PiAgentCoreEvent);
     expect(event).toMatchObject({type: 'agent_response', content: {isError: true}});
+  });
+
+  it('sends structured results once without escaped MCP wrappers, retaining exact numbers and guidance', async () => {
+    const payload = {success: true, artifactId: 'art-1', columns: ['duration_ns', 'detail'],
+      rows: [[1234567890123, JSON.stringify({nested: '"\\'.repeat(5000)})]]};
+    const original = createRuntimeToolResult(payload, {decorate: text => text + '\nKeep the current scope.'});
+    const tool = createPiAgentCoreToolFromSharedSpec(createSharedSpec(async () => original), {
+      allowedToolNames: new Set(['query_trace']),
+    });
+    const result = await tool.execute('no-duplicate-json', {}, undefined);
+    const projected = JSON.parse(result.content[0].text);
+    expect(projected).toMatchObject(payload);
+    expect(projected.toolGuidance.after).toBe('\nKeep the current scope.');
+    expect(projected).not.toHaveProperty('content');
+    expect(Buffer.byteLength(result.content[0].text)).toBeLessThan(Buffer.byteLength(JSON.stringify({
+      _meta: original._meta, content: original.content})));
+    expect(result.details).toBe(original);
+  });
+
+  it('preserves the full artifact-to-step map when oversized previews would cut off later measurements', async () => {
+    const artifacts = Array.from({length: 30}, (_, index) => ({
+      id: `art-${index + 1}`, stepId: `measurement-${index + 1}`, title: `Measurement ${index + 1}`, rowCount: 32,
+      sourceToolCallId: 'invoke:original', evidenceRefId: `evidence-${index + 1}`,
+      preview: {duration_ns: 1234567890123 + index, optional: null,
+        detail: JSON.stringify({nested: 'x'.repeat(5000)})},
+    }));
+    const original = createRuntimeToolResult({success: true, skillId: 'dynamic-skill', artifacts});
+    const tool = createPiAgentCoreToolFromSharedSpec({...createSharedSpec(async () => original), name: 'invoke_skill'}, {
+      allowedToolNames: new Set(['invoke_skill']),
+    });
+    const result = await tool.execute('complete-catalog', {}, undefined);
+    const projected = JSON.parse(result.content[0].text);
+    expect(Buffer.byteLength(result.content[0].text)).toBeLessThanOrEqual(MODEL_ROW_PAGE_MAX_BYTES);
+    expect(projected.inlinePreviewsReduced).toBe(true);
+    expect(projected.artifacts).toHaveLength(30);
+    for (const [index, artifact] of projected.artifacts.entries()) {
+      expect(artifact).toEqual({...artifacts[index], preview: {duration_ns: 1234567890123 + index, optional: null},
+        previewOmittedColumns: ['detail']});
+    }
+    expect(result.details).toBe(original);
+    expect(original.structuredContent.artifacts).toBe(artifacts);
+  });
+
+  it('retains every registered Skill and its exact scope when the full catalog exceeds the model budget', async () => {
+    const skills = Array.from({length: 80}, (_, index) => ({
+      id: `registered-skill-${index}`, displayName: `Skill ${index}`, type: 'atomic',
+      description: `METADATA_CANARY_${index} ${'中文🙂 description '.repeat(300)}`,
+      keywords: ['cpu', 'camera'], origin: {kind: 'builtin'}, localizationStatus: {state: 'source'},
+      producerQualification: `qualification-${index}`,
+      exactProcessScope: index % 2 ? {supported: false, reason: `unsupported-unit-${index}`}
+        : {supported: true, partial: true, limitations: [`global-context-${index}`]},
+    }));
+    const original: RuntimeToolResult = {_meta: runtimeToolReceiptMetadata({success: true}),
+      content: [{type: 'text', text: JSON.stringify(skills)}]};
+    const tool = createPiAgentCoreToolFromSharedSpec({...createSharedSpec(async () => original), name: 'list_skills'}, {
+      allowedToolNames: new Set(['list_skills']),
+    });
+    const result = await tool.execute('complete-skill-directory', {}, undefined);
+    const envelope = JSON.parse(result.content[0].text);
+    const catalog = JSON.parse(envelope.content[0].text);
+    expect(Buffer.byteLength(result.content[0].text)).toBeLessThanOrEqual(MODEL_ROW_PAGE_MAX_BYTES);
+    expect(catalog).toMatchObject({matched: skills.length, catalogMetadataReduced: true,
+      omittedFields: ['description', 'keywords', 'displayName', 'origin', 'localizationStatus']});
+    expect(catalog.skills.map((skill: {id: string}) => skill.id)).toEqual(skills.map(skill => skill.id));
+    for (const [index, skill] of catalog.skills.entries()) {
+      expect(skill.exactProcessScope).toEqual(skills[index].exactProcessScope);
+      expect(skill.type).toBe(skills[index].type);
+      expect(skill.producerQualification).toBe(skills[index].producerQualification);
+      expect(skill).not.toHaveProperty('description');
+      expect(skill).not.toHaveProperty('keywords');
+      expect(skill).not.toHaveProperty('origin');
+    }
+    expect(envelope).not.toHaveProperty('truncated');
+    expect(result.details).toBe(original);
+    expect(original.content[0]).toMatchObject({text: expect.stringContaining('METADATA_CANARY_79')});
+    expect(readRuntimeToolResultFacts(result)).toEqual({success: true});
+  });
+
+  it('does not treat an oversized Skill refusal as a complete registry', async () => {
+    const original: RuntimeToolResult = {_meta: runtimeToolReceiptMetadata({success: false}), isError: true,
+      content: [{type: 'text', text: JSON.stringify([{id: 'refused', description: 'x'.repeat(100_000)}])}]};
+    const tool = createPiAgentCoreToolFromSharedSpec({...createSharedSpec(async () => original), name: 'list_skills'}, {
+      allowedToolNames: new Set(['list_skills']),
+    });
+    const result = await tool.execute('refused-directory', {}, undefined);
+    expect(JSON.parse(result.content[0].text)).toMatchObject({success: false, isError: true, truncated: true});
+    expect(result.content[0].text).toContain('narrower category');
+    expect(result.details).toBe(original);
+  });
+
+  it('does not recover hidden structured data when the producer replaced its visible text', async () => {
+    const original = createRuntimeToolResult({success: true, value: 'PRIVATE_STRUCTURED_CANARY'}, {
+      decorate: () => 'This value was withheld by the producer.',
+    });
+    const tool = createPiAgentCoreToolFromSharedSpec(createSharedSpec(async () => original), {
+      allowedToolNames: new Set(['query_trace']),
+    });
+    const result = await tool.execute('withheld-body', {}, undefined);
+    expect(result.content[0].text).toContain('This value was withheld by the producer.');
+    expect(result.content[0].text).not.toContain('PRIVATE_STRUCTURED_CANARY');
+    expect(result.details).toBe(original);
+  });
+
+  it.each(['_meta', 'toolGuidance', 'isError'])('preserves a producer-owned %s field rather than overwriting it while flattening', async key => {
+    const payload = {success: true, [key]: 'producer-owned value'};
+    const original = createRuntimeToolResult(payload);
+    const tool = createPiAgentCoreToolFromSharedSpec(createSharedSpec(async () => original), {
+      allowedToolNames: new Set(['query_trace']),
+    });
+    const result = await tool.execute('reserved-producer-field', {}, undefined);
+    expect(JSON.parse(result.content[0].text)).toEqual({_meta: original._meta, content: original.content});
+    expect(result.details).toBe(original);
   });
 
   it('preserves every Pi text block in the shared serialization order', async () => {
@@ -1961,10 +2408,12 @@ describe('experimental Pi agent-core runtime contract', () => {
   });
 
   it('returns one timeout result and no session turn when Pi hangs before provider output', async () => {
+    jest.useFakeTimers({now: 1000, doNotFake: ['nextTick', 'setImmediate']});
     const sessionId = 'session-pi-request-timeout';
     const traceId = 'trace-pi';
     const never = createDeferred<unknown[]>();
-    FakePiAgent.promptHandler = async () => never.promise;
+    const entered = createDeferred<void>();
+    FakePiAgent.promptHandler = async () => {entered.resolve(); return never.promise;};
     FakePiAgent.abortHandler = () => {
       never.resolve([{
         role: 'assistant',
@@ -1988,11 +2437,13 @@ describe('experimental Pi agent-core runtime contract', () => {
     );
 
     const analysis = runtime.analyze('first', sessionId, traceId, {analysisMode: 'fast'});
-
-    await expect(Promise.race([
+    await entered.promise;
+    const outcome = Promise.race([
       analysis,
       rejectAfter(250, () => runtime.abortSession(sessionId)),
-    ])).resolves.toMatchObject({
+    ]);
+    await jest.advanceTimersByTimeAsync(250);
+    await expect(outcome).resolves.toMatchObject({
       success: false,
       terminationReason: 'timeout',
       conclusion: expect.stringContaining('timeout'),
@@ -2007,7 +2458,11 @@ describe('experimental Pi agent-core runtime contract', () => {
     const sessionId = 'session-pi-idle-timeout';
     const traceId = 'trace-pi';
     const never = createDeferred<unknown[]>();
-    FakePiAgent.promptHandler = async () => never.promise;
+    FakePiAgent.promptHandler = async agent => {
+      // This compatibility fixture cannot continue; retry-capable providers are covered below.
+      (agent as any).continue = undefined;
+      return never.promise;
+    };
     FakePiAgent.abortHandler = () => {
       never.resolve([{
         role: 'assistant',
@@ -2030,6 +2485,7 @@ describe('experimental Pi agent-core runtime contract', () => {
       },
     );
     runtime.restoreArchitectureCache(traceId, {
+      detectorScope: {version: 1, traceId, packageName: null},
       type: 'STANDARD',
       confidence: 0.9,
       evidence: [],
@@ -2358,11 +2814,13 @@ describe('experimental Pi agent-core runtime contract', () => {
   }));
 
   it('keeps same-session ownership until abort cleanup settles and suppresses late Pi events', async () => {
+    jest.useFakeTimers({now: 1000, doNotFake: ['nextTick', 'setImmediate']});
     const sessionId = 'session-pi-abort-join';
     const traceId = 'trace-pi';
     const releasePrompt = createDeferred<unknown[]>();
+    const entered = createDeferred<void>();
     const updates: StreamingUpdate[] = [];
-    FakePiAgent.promptHandler = async () => releasePrompt.promise;
+    FakePiAgent.promptHandler = async () => {entered.resolve(); return releasePrompt.promise;};
     const runtime = new PiAgentCoreRuntime(
       createFakeTraceProcessorService(),
       {kind: 'pi-agent-core', source: 'env'},
@@ -2380,7 +2838,8 @@ describe('experimental Pi agent-core runtime contract', () => {
     runtime.on('update', update => updates.push(update));
 
     const first = runtime.analyze('first', sessionId, traceId, {analysisMode: 'fast'});
-    await delay(40);
+    await entered.promise;
+    await jest.advanceTimersByTimeAsync(40);
     let secondError: Error | undefined;
     const second = runtime.analyze('second', sessionId, traceId, {analysisMode: 'fast'})
       .catch((error: Error) => {
@@ -2388,13 +2847,15 @@ describe('experimental Pi agent-core runtime contract', () => {
       });
 
     try {
-      await Promise.resolve();
+      await jest.advanceTimersByTimeAsync(0);
       expect(secondError).toBeDefined();
       expect(secondError!.message).toMatch(/already in progress/i);
-      const firstResult = await Promise.race([
+      const resultPromise = Promise.race([
         first,
         rejectAfter(500, () => runtime.abortSession(sessionId)),
       ]);
+      await jest.advanceTimersByTimeAsync(80);
+      const firstResult = await resultPromise;
       expect(firstResult).toMatchObject({
         success: false,
         terminationReason: 'timeout',
@@ -2404,7 +2865,7 @@ describe('experimental Pi agent-core runtime contract', () => {
         content: [{type: 'text', text: 'LATE_ABORT_IGNORING_PROVIDER_TEXT'}],
       }]);
       await second;
-      await delay(25);
+      await jest.advanceTimersByTimeAsync(25);
       expect(JSON.stringify(updates)).not.toContain('LATE_ABORT_IGNORING_PROVIDER_TEXT');
     } finally {
       releasePrompt.resolve([{
@@ -2417,11 +2878,13 @@ describe('experimental Pi agent-core runtime contract', () => {
   });
 
   it('keeps same-session ownership across repeated attempts until abort-ignored prompt settles', async () => {
+    jest.useFakeTimers({now: 1000, doNotFake: ['nextTick', 'setImmediate']});
     const sessionId = 'session-pi-abort-repeated-overlap';
     const traceId = 'trace-pi';
     const releasePrompt = createDeferred<unknown[]>();
+    const entered = createDeferred<void>();
     const updates: StreamingUpdate[] = [];
-    FakePiAgent.promptHandler = async () => releasePrompt.promise;
+    FakePiAgent.promptHandler = async () => {entered.resolve(); return releasePrompt.promise;};
     const runtime = new PiAgentCoreRuntime(
       createFakeTraceProcessorService(),
       {kind: 'pi-agent-core', source: 'env'},
@@ -2439,7 +2902,8 @@ describe('experimental Pi agent-core runtime contract', () => {
     runtime.on('update', update => updates.push(update));
 
     const first = runtime.analyze('first', sessionId, traceId, {analysisMode: 'fast'});
-    await delay(80);
+    await entered.promise;
+    await jest.advanceTimersByTimeAsync(80);
     await expect(first).resolves.toMatchObject({
       success: false,
       terminationReason: 'timeout',
@@ -2486,7 +2950,7 @@ describe('experimental Pi agent-core runtime contract', () => {
       content: [{type: 'text', text: 'late cleanup'}],
     }]);
     await waitUntil(() => FakePiAgent.instances.length === 1);
-    await delay(20);
+    await jest.advanceTimersByTimeAsync(20);
     FakePiAgent.promptHandler = undefined;
     FakePiAgent.promptMessages = [{
       role: 'assistant',
@@ -2559,6 +3023,7 @@ describe('experimental Pi agent-core runtime contract', () => {
       },
     );
     runtime.restoreArchitectureCache(traceId, {
+      detectorScope: {version: 1, traceId, packageName: null},
       type: 'WEBVIEW',
       confidence: 0.9,
       evidence: [],
@@ -2813,6 +3278,7 @@ describe('experimental Pi agent-core runtime contract', () => {
     );
     for (let index = 0; index < 51; index += 1) {
       runtime.restoreArchitectureCache(`trace-${index}`, {
+        detectorScope: {version: 1, traceId: `trace-${index}`, packageName: null},
         type: 'STANDARD',
         confidence: 1,
         evidence: [],
@@ -3129,6 +3595,75 @@ describe('experimental Pi agent-core runtime contract', () => {
       });
   }
 
+  it('selected foundation: real native and metric precede focus and share the MCP store', async () => {
+    const restoreSigner = installSelectedNativeSignerMocks();
+    const fixture = await createSelectedFoundationFixture({traceId: 'trace-pi', runId: 'selected-pi', registerExecutor: false});
+    const wired = installSelectedRuntimeFixture(fixture);
+    const requestSelection = {...fixture.input.selectionContext!};
+    const registryReady = jest.spyOn(selectedSkillLoader, 'ensureSkillRegistryInitialized').mockImplementationOnce(async () => {
+      await Promise.resolve();
+      Object.assign(requestSelection, {eventId: 999, ts: 999, dur: 999});
+    });
+    piClassifierDecision = {...piClassifierDecision, taskKind: 'investigation', targetUse: 'current_selection'};
+    const order: string[] = [];
+    const query = fixture.query.getMockImplementation()!;
+    fixture.query.mockImplementation(async (...args) => {order.push('metric'); return query(...args);});
+    const focus = jest.spyOn(focusAppDetectorModule, 'detectFocusApps').mockImplementation(async () => {
+      order.push('focus'); return {apps: [], method: 'none'};
+    });
+    const architecture = jest.spyOn(architectureDetectorModule, 'createArchitectureDetector').mockReturnValue({detect: async () => undefined} as any);
+    const completeness = jest.spyOn(traceCompletenessModule, 'probeTraceCompleteness').mockResolvedValue(undefined as any);
+    const selected = jest.spyOn(sceneEntryEvidence, 'collectSelectedEvidenceForPrompt');
+    const legacy = jest.spyOn(sceneEntryEvidence, 'collectSceneEvidenceForPrompt');
+    const mcp = jest.spyOn(claudeMcpModule, 'createClaudeMcpServer');
+    const prompt = jest.spyOn(systemPromptModule, 'buildSystemPrompt');
+    try {
+      await typedRuntime({trace: fixture.input.traceProcessorService}).analyze('Explain this selected work', 'selected-pi', 'trace-pi',
+        {analysisMode: 'full', runId: 'selected-pi', selectionContext: requestSelection});
+      expect(order).toEqual(['metric', 'focus']);
+      expect(fixture.queryBounded.mock.calls[0][1]).toBe('SELECT id, ts, dur, track_id FROM slice WHERE id = 7');
+      expect(requestSelection).toMatchObject({eventId: 999});
+      expect(selected).toHaveBeenCalledTimes(1); expect(legacy).not.toHaveBeenCalled();
+      expect(wired.createExecutor.mock.results.filter(call => call.type === 'return' && call.value === fixture.executor)).toHaveLength(1);
+      expect(wired.registerSkills).toHaveBeenCalledTimes(1); expect(wired.registerFragments).toHaveBeenCalledTimes(1);
+      const store = selected.mock.calls[0][0].artifactStore;
+      expect(mcp.mock.calls[0][0]).toMatchObject({artifactStore: store, skillExecutor: fixture.executor});
+      expect(prompt.mock.calls[0][0].sceneEvidence).toMatchObject({kind: 'selected_foundation', native: {status: 'captured'}, metric: {status: 'committed'}});
+      expect(store.createEvidenceReadView({ownerKey: 'owner', currentRunId: 'selected-pi', allowedTraces: [{traceId: 'trace-pi', traceSide: 'current'}]})
+        .investigationEvidence!().records).toEqual([expect.objectContaining({upid: 42, utid: 43, value: 80})]);
+    } finally {registryReady.mockRestore(); wired.restore(); restoreSigner(); focus.mockRestore(); architecture.mockRestore(); completeness.mockRestore(); selected.mockRestore(); legacy.mockRestore(); mcp.mockRestore(); prompt.mockRestore();}
+  });
+
+  it('selected foundation: holds the run guard while cancelled native work drains', async () => {
+    const restoreSigner = installSelectedNativeSignerMocks();
+    const sessionId = 'selected-pi-drain';
+    const fixture = await createSelectedFoundationFixture({traceId: 'trace-pi', runId: sessionId, registerExecutor: false});
+    const wired = installSelectedRuntimeFixture(fixture);
+    piClassifierDecision = {...piClassifierDecision, taskKind: 'investigation', targetUse: 'current_selection'};
+
+    let enter!: () => void, release!: () => void;
+    const entered = new Promise<void>(resolve => {enter = resolve;}), held = new Promise<void>(resolve => {release = resolve;});
+    fixture.queryBounded.mockImplementationOnce(async () => {enter(); await held; return fixture.nativeResponse;});
+    const focus = jest.spyOn(focusAppDetectorModule, 'detectFocusApps');
+    const selected = jest.spyOn(sceneEntryEvidence, 'collectSelectedEvidenceForPrompt');
+    const runtime = typedRuntime({trace: fixture.input.traceProcessorService});
+    const operation = runtime.analyze('Explain selected work', sessionId, 'trace-pi',
+      {analysisMode: 'full', runId: sessionId, selectionContext: fixture.input.selectionContext});
+    const settled = operation.then(value => ({value}), error => ({error}));
+    try {
+      await Promise.race([entered, settled.then(() => {throw new Error('analysis settled before selected native lookup');})]);
+      expect(focus).not.toHaveBeenCalled();
+      void runtime.abortSession(sessionId);
+      await Promise.resolve();
+      await expect(runtime.analyze('successor', sessionId, 'trace-pi')).rejects.toThrow(/already in progress/);
+      expect(focus).not.toHaveBeenCalled(); expect(fixture.query).not.toHaveBeenCalled();
+      release(); await settled;
+      expect(focus).not.toHaveBeenCalled(); expect(fixture.query).not.toHaveBeenCalled();
+      expect(selected).toHaveBeenCalledTimes(1);
+      expect(selected.mock.calls[0][0].artifactStore.size).toBe(0);
+    } finally {release(); await settled; wired.restore(); restoreSigner(); focus.mockRestore(); selected.mockRestore();}
+  });
+
   it('scene runtime matrix: runs the pinned Pi provider through shared proposal and private seal', async () => {
     const f = createSceneRuntimeMatrixFixture('pi');
     const runtime = typedRuntime({trace: f.traceProcessorService});
@@ -3166,6 +3701,131 @@ describe('experimental Pi agent-core runtime contract', () => {
     }));
   }
 
+  it.each([undefined, 45_000])('uses product admission for the native absolute budget (explicit=%s)', async taskTimeoutMs => {
+    jest.useFakeTimers({now: 36_000, doNotFake: ['nextTick', 'setImmediate']});
+    passVerification();
+    const sessionId = `pi-admission-${taskTimeoutMs ?? 'default'}`;
+    const runId = `${sessionId}-run`;
+    const owner = new AbortController();
+    const scope = createRuntimeAdmissionScope({runId, admittedAt: 1000, taskTimeoutMs,
+      ownerSignal: owner.signal, assertCurrent() {}});
+    FakePiAgent.promptMessages = [{role: 'assistant', stopReason: 'stop',
+      content: [{type: 'text', text: declaredPiCandidate('The captured value is 17.')}]}];
+    const runtime = typedRuntime({env: {[PI_AGENT_CORE_REQUEST_TIMEOUT_MS_ENV]: '60000',
+      AGENT_QUICK_MAX_TURNS: '1', AGENT_QUICK_PER_TURN_MS: '60000'}});
+    try {
+      const result = await runtime.analyze('question', sessionId, 'trace-pi', scope.bind({analysisMode: 'fast' as const}, sessionId));
+      const context = takeFinalizationContext(result)!;
+      try {
+        expect(context.deadlineMs).toBe(taskTimeoutMs === undefined ? 61_000 : 46_000);
+        expect(piClassifierCalls[0].options.timeoutMs).toBeLessThanOrEqual(taskTimeoutMs === undefined ? 25_000 : 10_000);
+        expect(owner.signal.aborted).toBe(false);
+      } finally {context.dispose();}
+    } finally {scope.dispose(); runtime.cleanupSession(sessionId); sessionContextManager.remove(sessionId);}
+  });
+
+  it('does not classify or create a native Agent when the product task expired during preparation', async () => {
+    jest.useFakeTimers({now: 1000, doNotFake: ['nextTick', 'setImmediate']});
+    const scope = createRuntimeAdmissionScope({runId: 'expired-pi', admittedAt: 0, taskTimeoutMs: 10, assertCurrent() {}});
+    try {
+      const result = await typedRuntime().analyze('question', 'expired-pi', 'trace-pi', scope.bind({}, 'expired-pi'));
+      expect(result.completion).toMatchObject({status: 'incomplete', reason: 'timeout'});
+      expect(piClassifierCalls).toHaveLength(0);
+      expect(FakePiAgent.instances).toHaveLength(0);
+    } finally {scope.dispose(); sessionContextManager.remove('expired-pi');}
+  });
+
+  it('drains an expired focus query without starting later preparation or releasing its guard early', async () => {
+    jest.useFakeTimers({now: 1000, doNotFake: ['nextTick', 'setImmediate']});
+    piClassifierDecision = {...piClassifierDecision, taskKind: 'investigation', scope: 'scene_wide',
+      recommendedComplexity: 'full', deliverable: 'report'};
+    const sessionId = 'pi-focus-task-deadline';
+    const entered = createDeferred<void>();
+    const focus = createDeferred<{columns: string[]; rows: unknown[][]; durationMs: number}>();
+    const traceProcessorService = createFakeTraceProcessorService();
+    traceProcessorService.query.mockImplementationOnce(async () => {entered.resolve(); return focus.promise;});
+    const scene = jest.spyOn(sceneEntryEvidence, 'collectSceneEvidenceForPrompt');
+    const architecture = jest.spyOn(architectureDetectorModule, 'createArchitectureDetector');
+    const completeness = jest.spyOn(traceCompletenessModule, 'probeTraceCompleteness');
+    const owner = new AbortController();
+    const scope = createRuntimeAdmissionScope({runId: 'pi-focus-expiry', admittedAt: 1000, taskTimeoutMs: 50,
+      ownerSignal: owner.signal, assertCurrent() {}});
+    const runtime = new PiAgentCoreRuntime(traceProcessorService, {kind: 'pi-agent-core', source: 'env'}, {
+      env: {[PI_AGENT_CORE_MODEL_JSON_ENV]: PI_TEST_MODEL_JSON, [PI_AGENT_CORE_REQUEST_TIMEOUT_MS_ENV]: '60000',
+        [PI_AGENT_CORE_ABORT_JOIN_TIMEOUT_MS_ENV]: '5'},
+      moduleLoader: async () => ({Agent: FakePiAgent}), providerRuntimeLoader: loadFakePiProviderRuntime,
+    });
+    try {
+      const pending = runtime.analyze('question', sessionId, 'trace-pi', scope.bind({analysisMode: 'full' as const}, sessionId));
+      await entered.promise;
+      await jest.advanceTimersByTimeAsync(55);
+      const result = await pending;
+      expect(result.completion).toMatchObject({status: 'incomplete', reason: 'timeout'});
+      expect(owner.signal.aborted).toBe(false);
+      await expect(runtime.analyze('next', sessionId, 'trace-pi')).rejects.toThrow(/already in progress/);
+      focus.resolve({columns: [], rows: [], durationMs: 1});
+      await jest.advanceTimersByTimeAsync(0);
+      // The admitted focus step may finish its own internal queries; no later prep stage starts.
+      expect(architecture).not.toHaveBeenCalled();
+      expect(completeness).not.toHaveBeenCalled();
+      expect(scene).not.toHaveBeenCalled();
+      expect(FakePiAgent.instances).toHaveLength(0);
+      const next = await runtime.analyze('next', sessionId, 'trace-pi', {analysisMode: 'fast'});
+      expect(next.success).toBe(true);
+      takeFinalizationContext(next)?.dispose();
+    } finally {
+      focus.resolve({columns: [], rows: [], durationMs: 1});
+      await jest.advanceTimersByTimeAsync(0);
+      scope.dispose(); scene.mockRestore(); architecture.mockRestore(); completeness.mockRestore(); runtime.cleanupSession(sessionId); sessionContextManager.remove(sessionId);
+    }
+  });
+
+  it('keeps the original candidate when task expiry interrupts its continuation and holds the guard until prompt drain', async () => {
+    jest.useFakeTimers({now: 1000, doNotFake: ['nextTick', 'setImmediate']});
+    passVerification();
+    const sessionId = 'pi-repair-task-deadline';
+    const body = 'The captured marker is present; causal coverage remains unverified.';
+    const entered = createDeferred<void>();
+    const repair = createDeferred<unknown[]>();
+    const owner = new AbortController();
+    const scope = createRuntimeAdmissionScope({runId: 'pi-repair-run', admittedAt: 1000, taskTimeoutMs: 50,
+      ownerSignal: owner.signal, assertCurrent() {}});
+    const runtime = typedRuntime({env: {[PI_AGENT_CORE_REQUEST_TIMEOUT_MS_ENV]: '60000',
+      [PI_AGENT_CORE_ABORT_JOIN_TIMEOUT_MS_ENV]: '5'}});
+    FakePiAgent.promptHandler = async (_agent, _prompt, index) => {
+      if (index === 2) {entered.resolve(); return repair.promise;}
+      // An output-limited answer earns the one continuation interrupted below.
+      return [{role: 'assistant', stopReason: 'length', content: [{type: 'text', text: body}]}];
+    };
+    try {
+      const running = runtime.analyze('question', sessionId, 'trace-pi', scope.bind({analysisMode: 'fast' as const}, sessionId));
+      await entered.promise;
+      await jest.advanceTimersByTimeAsync(55);
+      const result = await running;
+      expect(result.conclusion).toBe(body);
+      expect(result.completion).toMatchObject({status: 'incomplete', reason: 'output_limit', attemptId: '1'});
+      expect(owner.signal.aborted).toBe(false);
+      const context = takeFinalizationContext(result)!;
+      try {
+        expect(context.deadlineMs).toBe(1050);
+      } finally {context.dispose();}
+      await expect(runtime.analyze('next', sessionId, 'trace-pi')).rejects.toThrow(/already in progress/);
+      repair.resolve([{role: 'assistant', stopReason: 'stop', content: [{type: 'text', text: 'LATE_REPAIR_MUST_NOT_REPLACE_BODY'}]}]);
+      await jest.advanceTimersByTimeAsync(0);
+      expect(result.conclusion).toBe(body);
+      expect(sessionContextManager.getOrCreate(sessionId, 'trace-pi').getAllTurns?.()).toHaveLength(1);
+      FakePiAgent.promptHandler = async () => [{role: 'assistant', stopReason: 'stop',
+        content: [{type: 'text', text: declaredPiCandidate('The next run is independent.')}]}];
+      const next = await runtime.analyze('next', sessionId, 'trace-pi');
+      expect(next.success).toBe(true);
+      takeFinalizationContext(next)?.dispose();
+    } finally {
+      repair.resolve([]);
+      await jest.advanceTimersByTimeAsync(0);
+      scope.dispose(); runtime.cleanupSession(sessionId); sessionContextManager.remove(sessionId);
+    }
+  });
+
   it.each([false, true])('keeps pending exploration advisory after native completion or failure: failed=%s', async nativeError => {
     const body = 'The observed value is 17.';
     const failedNext = {role: 'assistant', stopReason: 'error', errorMessage: 'Queued provider failure', content: []};
@@ -3184,8 +3844,9 @@ describe('experimental Pi agent-core runtime contract', () => {
     const runtime = typedRuntime();
     const sessionId = `typed-pi-advisory-${nativeError}`;
     const result = await runtime.analyze('Read the current value', sessionId, 'trace-pi', {runId: sessionId});
-    expect(FakePiAgent.instances[0].promptCount).toBe(nativeError ? 1 : 2);
-    expect(replies).toEqual(nativeError ? [failedNext] : []);
+    // A completed answer needs no declaration repair; neither outcome spends a second call.
+    expect(FakePiAgent.instances[0].promptCount).toBe(1);
+    expect(replies).toEqual([failedNext]);
     expect(result.conclusion).toBe(body);
     expect(result.completion).toMatchObject({status: nativeError ? 'failed' : 'completed', attemptId: '1',
       conclusionFingerprint: analysisDeliveryFingerprint(body)});
@@ -3224,7 +3885,7 @@ describe('experimental Pi agent-core runtime contract', () => {
       // bounded question needs are gathered after it.
       expect(events).not.toContain('before_classification');
       expect(events).toContain('preflight');
-      expect(FakePiAgent.instances[0].promptCount).toBe(2);
+      expect(FakePiAgent.instances[0].promptCount).toBe(1);
       expect(buildPrompt).toHaveBeenCalledWith(expect.objectContaining({
         onDemandContext: true, strategyRegistry: snapshot.strategyRegistry,
         turnIntent: expect.objectContaining({scope: 'bounded_question', deliverable: 'answer'}),
@@ -3332,8 +3993,9 @@ describe('experimental Pi agent-core runtime contract', () => {
       while (true) {
         dispatched++;
         const message = {role: 'assistant', stopReason: 'toolUse', content: [{type: 'text', text: `attempt ${dispatched}`} ]};
+        const decision = await (agent.options?.finishTurn as any)({message});
         agent.emitForTest({type: 'turn_end', message});
-        if (await (agent.options?.shouldStopAfterTurn as any)({message})) return [message];
+        if (decision) return [message];
         if (dispatched > 5) throw new Error('native turn guard was not enforced');
       }
     };
@@ -3353,6 +4015,578 @@ describe('experimental Pi agent-core runtime contract', () => {
     expect(piClassifierCalls[1].options.signal).toBeInstanceOf(AbortSignal);
   });
 
+  it('names a context-window stop as its own budget and closes out, not as the turn cap', async () => {
+    passVerification();
+    const trace = createFakeTraceProcessorService();
+    trace.query.mockResolvedValue({columns: ['main_state'], rows: [{main_state: 'D'}], durationMs: 1});
+    piClassifierResponses.push(
+      {role: 'assistant', stopReason: 'stop', content: [{type: 'text', text: JSON.stringify(piClassifierDecision)}]},
+      {role: 'assistant', stopReason: 'stop', content: [{type: 'text', text: 'The sampled main thread was in D state. The ANR root cause is unconfirmed.'}]},
+    );
+    FakePiAgent.promptHandler = async agent => {
+      const sql = agent.state.tools.find((tool: any) => tool.name === 'execute_sql') as any;
+      await sql.execute('anr-state', {sql: "SELECT 'D' AS main_state"});
+      const message = {role: 'assistant', stopReason: 'toolUse', content: [{type: 'text', text: 'Retained evidence'}],
+        usage: {input: 95_000, output: 1_000, cacheRead: 0, cacheWrite: 0, totalTokens: 96_000, cost: {total: 0}}};
+      expect(await (agent.options?.finishTurn as any)({message})).toEqual({action: 'end'});
+      agent.emitForTest({type: 'turn_end', message});
+      return [message];
+    };
+    const result = await typedRuntime({trace, env: {AGENT_QUICK_MAX_TURNS: '50'}})
+      .analyze('根据源码分析 ANR 的根因', 'typed-pi-context-limit', 'trace-pi', {analysisMode: 'fast'});
+    expect(result).toMatchObject({partial: true, terminationReason: 'max_context_tokens', rounds: 2,
+      completion: {status: 'incomplete', reason: 'context_limit', attemptId: 'closeout-2'}});
+    expect(result.conclusion).toBe('The sampled main thread was in D state. The ANR root cause is unconfirmed.');
+    expect(piClassifierCalls).toHaveLength(2);
+    expect(piClassifierCalls[1].context.tools).toEqual([]);
+    expect(piClassifierCalls[1].context.messages[0].content).toContain('main_state');
+    expect(result.quickRun?.stopReason).not.toBe('hard_cap');
+    // The closeout tells the model which budget ran out.
+    expect(piClassifierCalls[1].context.messages[0].content).toMatch(/[（(]context_limit[：:]/);
+  });
+
+  it('names a cost-cap stop as its own budget and buys no closeout', async () => {
+    passVerification();
+    piClassifierResponses.push(
+      {role: 'assistant', stopReason: 'stop', content: [{type: 'text', text: JSON.stringify(piClassifierDecision)}]});
+    FakePiAgent.promptHandler = async agent => {
+      const message = {role: 'assistant', stopReason: 'toolUse', content: [{type: 'text', text: 'Retained evidence'}],
+        usage: {input: 1_000, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 1_100, cost: {total: 2}}};
+      expect(await (agent.options?.finishTurn as any)({message})).toEqual({action: 'end'});
+      agent.emitForTest({type: 'turn_end', message});
+      return [message];
+    };
+    const result = await typedRuntime({env: {AGENT_QUICK_MAX_TURNS: '50', SMARTPERFETTO_PI_MAX_BUDGET_USD: '1'}})
+      .analyze('继续', 'typed-pi-budget-limit', 'trace-pi', {analysisMode: 'fast'});
+    expect(result).toMatchObject({conclusion: 'Retained evidence', partial: true, terminationReason: 'max_budget_usd', rounds: 1,
+      completion: {status: 'incomplete', reason: 'budget_limit', attemptId: '1'}});
+    expect(piClassifierCalls).toHaveLength(1);
+  });
+
+  /** A run whose first provider turn fails with `failed`; later turns answer. */
+  async function runWithFailedFirstTurn(sessionId: string, failed: Record<string, unknown>, env: Record<string, string> = {}) {
+    passVerification();
+    piClassifierResponses.push(
+      {role: 'assistant', stopReason: 'stop', content: [{type: 'text', text: JSON.stringify(piClassifierDecision)}]},
+      {role: 'assistant', stopReason: 'stop', content: [{type: 'text', text: 'Closeout from returned data.'}]});
+    let agent: FakePiAgent | undefined;
+    FakePiAgent.promptHandler = async (current, _prompt, index) => {
+      agent = current;
+      const message = index === 1 ? failed
+        : {role: 'assistant', stopReason: 'stop', content: [{type: 'text', text: 'Recovered answer'}]};
+      await (current.options?.finishTurn as any)({message});
+      current.emitForTest({type: 'message_end', message});
+      current.emitForTest({type: 'turn_end', message});
+      return [message];
+    };
+    const runtime = typedRuntime({env: {AGENT_QUICK_MAX_TURNS: '50', ...env}});
+    const updates: StreamingUpdate[] = [];
+    runtime.on('update', update => updates.push(update));
+    const result = await runtime.analyze('继续', sessionId, 'trace-pi', {analysisMode: 'fast'});
+    return {result, agent: agent!, errors: updates.filter(update => update.type === 'error'), updates};
+  }
+
+  it('re-sends a transiently failed turn and withholds its error', async () => {
+    piFailedTurnClass = () => 'transient';
+    const failed = {role: 'assistant', stopReason: 'error', errorMessage: 'Stream ended without finish_reason',
+      content: [{type: 'text', text: 'partial'}]};
+    const {result, agent, errors, updates} = await runWithFailedFirstTurn('typed-pi-transient-retry', failed);
+    expect(agent.continueCount).toBe(1);
+    // The failed reply is not part of the transcript the retry re-sent.
+    expect(agent.state.messages).not.toContain(failed);
+    expect(result).toMatchObject({conclusion: 'Recovered answer', success: true, rounds: 2, completion: {status: 'completed'}});
+    expect(errors).toEqual([]);
+    expect(updates).toEqual(expect.arrayContaining([expect.objectContaining({
+      type: 'progress', content: expect.objectContaining({phase: 'provider_retry', message: expect.stringContaining('2s')}),
+    })]));
+  }, 20_000);
+
+  it('lets a progressing default run finish after the former 1200s total deadline', async () => {
+    jest.useFakeTimers({now: 1000, doNotFake: ['nextTick', 'setImmediate']});
+    passVerification();
+    const entered = createDeferred<void>();
+    const completed = createDeferred<unknown[]>();
+    FakePiAgent.promptHandler = async agent => {
+      entered.resolve();
+      const timer = setInterval(() => agent.emitForTest(piTextDelta('still progressing')), 200_000);
+      try {return await completed.promise;} finally {clearInterval(timer);}
+    };
+    const runtime = typedRuntime();
+    const pending = runtime.analyze('large trace', 'typed-pi-long-default', 'trace-pi', {analysisMode: 'fast'});
+    await entered.promise;
+    await jest.advanceTimersByTimeAsync(1_400_000);
+    expect(FakePiAgent.instances[0].aborted).toBe(false);
+    expect(FakePiAgent.instances[0].continueCount).toBe(0);
+    completed.resolve([{role: 'assistant', stopReason: 'stop', content: [{type: 'text', text: 'Large trace finished'}]}]);
+    expect(await pending).toMatchObject({success: true, conclusion: 'Large trace finished', completion: {status: 'completed'}});
+    sessionContextManager.remove('typed-pi-long-default');
+  });
+
+  it.each([
+    {cap: undefined, deadlineMs: 200},
+    {cap: '75', deadlineMs: 75},
+  ])('honors an explicit quick estimate and a tighter operator cap ($cap)', async ({cap, deadlineMs}) => {
+    jest.useFakeTimers({now: 1000, doNotFake: ['nextTick', 'setImmediate']});
+    const entered = createDeferred<void>();
+    const completed = createDeferred<unknown[]>();
+    FakePiAgent.promptHandler = async () => {entered.resolve(); return completed.promise;};
+    FakePiAgent.abortHandler = () => completed.resolve([]);
+    const sessionId = `typed-pi-explicit-quick-${cap ?? 'estimate'}`;
+    const runtime = typedRuntime({env: {AGENT_QUICK_MAX_TURNS: '2', AGENT_QUICK_PER_TURN_MS: '100',
+      ...(cap ? {[PI_AGENT_CORE_REQUEST_TIMEOUT_MS_ENV]: cap} : {})}});
+    const pending = runtime.analyze('bounded', sessionId, 'trace-pi', {analysisMode: 'fast'});
+    await entered.promise;
+    await jest.advanceTimersByTimeAsync(deadlineMs - 1);
+    expect(FakePiAgent.instances[0].aborted).toBe(false);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(await pending).toMatchObject({success: false, completion: {status: 'incomplete', reason: 'timeout'}});
+    sessionContextManager.remove(sessionId);
+  });
+
+  it.each(['stream_idle', 'request_timeout', 'outage_60s', 'outage_120s'] as const)('retries an injected provider %s and retains completed tools', async failureKind => {
+    const timeoutMs = failureKind === 'stream_idle' ? 300_000 : 1_200_000;
+    const outageMs = failureKind === 'outage_60s' ? 60_000 : failureKind === 'outage_120s' ? 120_000 : 0;
+    const sessionId = `native-pi-retry-${failureKind}`;
+    piFailedTurnClass = message => (message as any)?.errorMessage === 'Provider request timeout after 1200000ms' ? 'transient' : 'other';
+    jest.useFakeTimers({now: 1000, doNotFake: ['nextTick', 'setImmediate']});
+    passVerification();
+    const opened = createDeferred<void>();
+    const idleDone = createDeferred<any>();
+    const trace = createFakeTraceProcessorService();
+    const requests: any[] = [];
+    const backoffs: number[] = [];
+    const outageUntil = 1000 + outageMs;
+    const sleep = jest.spyOn(require('node:timers/promises'), 'setTimeout').mockImplementation(
+      ((ms: number) => {backoffs.push(ms); return new Promise(resolve => setTimeout(resolve, ms));}) as any);
+    let sdk: any;
+    let toolExecutions = 0;
+    // Consume the injected stream with Pi's transcript/abort lifecycle. No real network or wall-clock wait.
+    class ObservedAgent extends FakePiAgent {
+      private current: AbortController | undefined;
+      constructor(options: any) {super(options); sdk = this;}
+      async prompt(input: string): Promise<void> {
+        this.lastPrompt = input;
+        this.state.messages.push({role: 'user', content: [{type: 'text', text: input}]});
+        await this.runStream();
+      }
+      async continue(): Promise<void> {
+        expect(this.current).toBeUndefined();
+        expect((this.state.messages[this.state.messages.length - 1] as any)?.role).not.toBe('assistant');
+        this.continueCount++;
+        await this.runStream();
+      }
+      abort(): void {this.current?.abort();}
+      private async runStream(): Promise<void> {
+        expect(this.current).toBeUndefined();
+        this.current = new AbortController();
+        try {
+          for (;;) {
+            const stream = await (this.options!.streamFn as any)(this.state.model,
+              {messages: [...this.state.messages]}, {signal: this.current.signal});
+            for await (const event of stream) {
+              if (event.type === 'start') this.emitForTest({type: 'message_start', message: event.partial});
+            }
+            const message = await stream.result();
+            this.state.messages.push(message);
+            this.emitForTest({type: 'message_end', message});
+            await (this.options!.finishTurn as any)({message});
+            this.emitForTest({type: 'turn_end', message});
+            if (message.stopReason !== 'toolUse') return;
+            for (const call of message.content) {
+              const tool = this.state.tools.find((item: any) => item.name === call.name) as any;
+              this.emitForTest({type: 'tool_execution_start', toolCallId: call.id, toolName: call.name});
+              toolExecutions++;
+              const result = await tool.execute(call.id, call.arguments);
+              expect(result.isError).not.toBe(true);
+              this.state.messages.push({role: 'toolResult', toolCallId: call.id, content: result.content});
+              this.emitForTest({type: 'tool_execution_end', toolCallId: call.id, toolName: call.name, result});
+            }
+          }
+        } finally {this.current = undefined;}
+      }
+    }
+    const runtime = new PiAgentCoreRuntime(trace, {kind: 'pi-agent-core', source: 'env'}, {
+      env: {[PI_AGENT_CORE_MODEL_JSON_ENV]: PI_TEST_MODEL_JSON, AGENT_QUICK_MAX_TURNS: '50',
+        ...(failureKind === 'request_timeout' ? {[PI_AGENT_CORE_STREAM_IDLE_TIMEOUT_MS_ENV]: '1500000'} : {})},
+      moduleLoader: async () => ({Agent: ObservedAgent as any}),
+      providerRuntimeLoader: async config => {
+        const provider = await loadFakePiProviderRuntime(config);
+        return {...provider, streamFnForPurpose: (purpose: string) => purpose === 'classification' ? provider.streamFn :
+          ((model: any, context: any, options: any) => {
+            requests.push(context.messages);
+            const index = requests.length;
+            const message = {role: 'assistant', api: model.api, provider: model.provider, model: model.id,
+              timestamp: Date.now(), usage: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+                cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0}},
+              stopReason: index === 1 ? 'toolUse' : 'stop', content: index === 1
+                ? [{type: 'toolCall', id: 'before-idle', name: 'lookup_sql_schema', arguments: {keyword: 'slice'}}]
+                : [{type: 'text', text: 'Recovered after provider idle'}]};
+            if (!outageMs && index === 2) {
+              options.signal.addEventListener('abort', () => idleDone.resolve({...message,
+                stopReason: 'aborted', errorMessage: 'Aborted', content: []}), {once: true});
+              if (failureKind === 'request_timeout') setTimeout(() => idleDone.resolve({...message,
+                stopReason: 'error', errorMessage: 'Provider request timeout after 1200000ms', content: []}), timeoutMs);
+              opened.resolve();
+            }
+            if (outageMs && index === 2) opened.resolve();
+            const result = !outageMs && index === 2 ? idleDone.promise : Promise.resolve(
+              index > 1 && Date.now() < outageUntil
+                ? {...message, stopReason: 'error', errorMessage: 'Provider request timeout after 1200000ms', content: []}
+                : message);
+            return {result: () => result, async *[Symbol.asyncIterator]() {
+              yield {type: 'start', partial: {...message, content: []}};
+              const final = await result;
+              yield final.stopReason === 'aborted' ? {type: 'error', reason: 'aborted', error: final}
+                : {type: 'done', reason: final.stopReason, message: final};
+            }};
+          }) as any};
+      },
+    });
+    const updates: StreamingUpdate[] = [];
+    runtime.on('update', update => updates.push(update));
+    try {
+      const pending = runtime.analyze('inspect current trace', sessionId, 'trace-pi', {analysisMode: 'fast'});
+      await opened.promise;
+      if (outageMs) {
+        await jest.advanceTimersByTimeAsync(outageMs + 1);
+        expect(backoffs).toEqual([2000, 4000, 8000, 16000, ...Array(outageMs === 60_000 ? 1 : 3).fill(30000)]);
+      } else {
+        await jest.advanceTimersByTimeAsync(timeoutMs - 1);
+        expect(requests).toHaveLength(2);
+        expect(backoffs).toEqual([]);
+        await jest.advanceTimersByTimeAsync(2001);
+        expect(backoffs).toEqual([2000]);
+      }
+      expect(await pending).toMatchObject({success: true, conclusion: 'Recovered after provider idle', rounds: 2 + backoffs.length,
+        completion: {status: 'completed'}, outputOrigin: 'sdk_final'});
+      expect(requests).toHaveLength(2 + backoffs.length);
+      for (const messages of requests.slice(2)) {
+        expect(messages.filter((message: any) => message.role === 'user')).toHaveLength(1);
+        expect(messages.filter((message: any) => message.role === 'toolResult')).toHaveLength(1);
+      }
+      expect(updates.filter(update => update.type === 'progress' &&
+        (update.content as any)?.phase === 'provider_retry')).toHaveLength(backoffs.length);
+      expect(sdk.state.messages.some((message: any) => message.stopReason === 'aborted' || message.stopReason === 'error')).toBe(false);
+      expect(toolExecutions).toBe(1);
+      expect(updates.filter(update => update.type === 'error')).toEqual([]);
+    } finally {sleep.mockRestore(); sessionContextManager.remove(sessionId);}
+  });
+
+  async function beginSummaryFixture(input: {
+    name: string; maxTurns?: number; billedUsd?: number; stuck?: boolean; holdTool?: boolean; holdCloseout?: boolean;
+    closeoutFailure?: boolean; naturalStop?: boolean;
+    env?: Record<string, string>;
+  }) {
+    passVerification();
+    const sessionId = `typed-pi-summary-${input.name}`;
+    const runId = `${sessionId}-run`;
+    const entered = createDeferred<void>();
+    const promptDone = createDeferred<unknown[]>();
+    const toolEntered = createDeferred<void>();
+    const toolDone = createDeferred<void>();
+    const closeoutEntered = createDeferred<void>();
+    const closeoutDone = createDeferred<Record<string, unknown>>();
+    const trace = createFakeTraceProcessorService();
+    trace.query.mockImplementation(async (...args: unknown[]) => {
+      if (input.holdTool && args.some(arg => typeof arg === 'string' && arg.includes('SELECT 23 AS duration_ms'))) {
+        toolEntered.resolve();
+        await toolDone.promise;
+      }
+      return {columns: ['duration_ms'], rows: [{duration_ms: 23}], durationMs: 1};
+    });
+    piClassifierResponses.push(
+      {role: 'assistant', stopReason: 'stop', content: [{type: 'text', text: JSON.stringify(piClassifierDecision)}]},
+      input.closeoutFailure ? new Error('Summary provider unavailable')
+        : {role: 'assistant', stopReason: 'stop', content: [{type: 'text', text: 'Observed 23 ms; other causes remain unresolved.'}]});
+    FakePiAgent.promptHandler = async agent => {
+      const tool = agent.state.tools.find((item: any) => item.name === 'execute_sql') as any;
+      agent.emitForTest({type: 'tool_execution_start', toolCallId: 'summary-evidence', toolName: 'execute_sql'});
+      const result = await tool.execute('summary-evidence', {sql: 'SELECT 23 AS duration_ms'});
+      agent.emitForTest({type: 'tool_execution_end', toolCallId: 'summary-evidence', toolName: 'execute_sql', result});
+      entered.resolve();
+      if (input.naturalStop) {
+        const message = {role: 'assistant', stopReason: 'toolUse', content: [{type: 'text', text: 'Partial evidence'}]};
+        expect(await (agent.options!.finishTurn as any)({message})).toEqual({action: 'end'});
+        return [message];
+      }
+      const messages = await promptDone.promise;
+      await (agent.options!.finishTurn as any)({message: messages[messages.length - 1]});
+      return messages;
+    };
+    FakePiAgent.abortHandler = () => {
+      if (!input.stuck) promptDone.resolve([{role: 'assistant', stopReason: 'aborted', errorMessage: 'Aborted', content: [],
+        usage: {cost: {total: input.billedUsd ?? 0}}}]);
+    };
+    const runtime = new PiAgentCoreRuntime(trace, {kind: 'pi-agent-core', source: 'env'}, {
+      env: {[PI_AGENT_CORE_MODEL_JSON_ENV]: PI_TEST_MODEL_JSON, AGENT_QUICK_MAX_TURNS: String(input.maxTurns ?? 50),
+        [PI_AGENT_CORE_ABORT_JOIN_TIMEOUT_MS_ENV]: '10', ...input.env},
+      moduleLoader: async () => ({Agent: FakePiAgent}),
+      providerRuntimeLoader: async config => {
+        const provider = await loadFakePiProviderRuntime(config);
+        return {...provider, streamFn: ((...args: Parameters<typeof provider.streamFn>) => {
+          const stream = provider.streamFn(...args);
+          if (piClassifierCalls.length !== 2) return stream;
+          closeoutEntered.resolve();
+          return input.holdCloseout ? {result: () => closeoutDone.promise} : stream;
+        }) as any};
+      },
+    });
+    const updates: StreamingUpdate[] = [];
+    runtime.on('update', update => updates.push(update));
+    const pending = runtime.analyze('inspect trace', sessionId, 'trace-pi', {analysisMode: 'fast', runId});
+    await (input.holdTool ? toolEntered.promise : entered.promise);
+    return {runtime, pending, sessionId, runId, promptDone, toolDone, closeoutEntered, closeoutDone, updates, trace};
+  }
+
+  it('summarizes the exact live run from returned evidence without retrying or claiming completion', async () => {
+    jest.useFakeTimers({now: 1000, doNotFake: ['nextTick', 'setImmediate']});
+    const fixture = await beginSummaryFixture({name: 'live', holdCloseout: true});
+    const {runtime, pending, sessionId, runId, closeoutEntered, closeoutDone, updates} = fixture;
+    expect(runtime.requestSummary(sessionId, 'stale-run')).toBe(false);
+    expect(runtime.requestSummary('other-session', runId)).toBe(false);
+    expect(runtime.requestSummary(sessionId, runId)).toBe(true);
+    expect(runtime.requestSummary(sessionId, runId)).toBe(true);
+    const agent = FakePiAgent.instances[0];
+    expect(await (agent.options!.beforeToolCall as any)({toolCall: {name: 'execute_sql'}})).toMatchObject({block: true});
+    await closeoutEntered.promise;
+    // Acquisition has closed: another click cannot reserve another delivery call.
+    expect(runtime.requestSummary(sessionId, runId)).toBe(false);
+    expect(piClassifierCalls[1].context.tools).toEqual([]);
+    expect(piClassifierCalls[1].context.messages[0].content).toContain('user_requested');
+    expect(piClassifierCalls[1].context.messages[0].content).toContain('duration_ms');
+    expect(piClassifierCalls[1].context.messages[0].content).toContain('23');
+    expect(piClassifierCalls[1].options.timeoutMs).toBe(300_000);
+    closeoutDone.resolve({role: 'assistant', stopReason: 'stop', content: [{type: 'text', text: 'Observed 23 ms; cause remains unresolved.'}]});
+    expect(await pending).toMatchObject({success: true, partial: true, rounds: 2,
+      conclusion: 'Observed 23 ms; cause remains unresolved.', outputOrigin: 'sdk_final', terminationReason: 'user_requested',
+      completion: {status: 'incomplete', reason: 'user_requested', attemptId: 'closeout-2'}});
+    expect(agent.continueCount).toBe(0);
+    expect(piClassifierCalls).toHaveLength(2);
+    expect(updates.filter(update => update.type === 'error')).toEqual([]);
+    expect(runtime.requestSummary(sessionId, runId)).toBe(false);
+    sessionContextManager.remove(sessionId);
+  });
+
+  it('waits for an in-flight tool to settle before summary delivery and executes it once', async () => {
+    jest.useFakeTimers({now: 1000, doNotFake: ['nextTick', 'setImmediate']});
+    const {runtime, pending, sessionId, runId, toolDone, trace} = await beginSummaryFixture({name: 'tool', holdTool: true});
+    expect(runtime.requestSummary(sessionId, runId)).toBe(true);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(piClassifierCalls).toHaveLength(1);
+    toolDone.resolve();
+    expect(await pending).toMatchObject({partial: true, completion: {status: 'incomplete', reason: 'user_requested'}});
+    expect(trace.query.mock.calls.filter((args: unknown[]) => args.some(arg => typeof arg === 'string' && arg.includes('SELECT 23 AS duration_ms')))).toHaveLength(1);
+    expect(FakePiAgent.instances[0].continueCount).toBe(0);
+    expect(piClassifierCalls).toHaveLength(2);
+    sessionContextManager.remove(sessionId);
+  });
+
+  it('does not reserve another delivery call when natural closeout already started', async () => {
+    const {runtime, pending, sessionId, runId, closeoutEntered, closeoutDone} = await beginSummaryFixture({
+      name: 'natural-closeout', maxTurns: 2, naturalStop: true, holdCloseout: true});
+    await closeoutEntered.promise;
+    expect(runtime.requestSummary(sessionId, runId)).toBe(false);
+    closeoutDone.resolve({role: 'assistant', stopReason: 'stop', content: [{type: 'text', text: 'Observed 23 ms; other causes remain unresolved.'}]});
+    expect(await pending).toMatchObject({partial: true, completion: {status: 'incomplete', reason: 'turn_limit'}});
+    expect(piClassifierCalls).toHaveLength(2);
+    sessionContextManager.remove(sessionId);
+  });
+
+  it('retains an honest user-requested partial result when summary delivery fails', async () => {
+    const {runtime, pending, sessionId, runId, updates} = await beginSummaryFixture({name: 'closeout-failed', closeoutFailure: true});
+    expect(runtime.requestSummary(sessionId, runId)).toBe(true);
+    expect(await pending).toMatchObject({partial: true, terminationReason: 'user_requested',
+      completion: {status: 'incomplete', reason: 'user_requested', attemptId: '1'}});
+    expect(FakePiAgent.instances[0].continueCount).toBe(0);
+    expect(piClassifierCalls).toHaveLength(2);
+    expect(updates.filter(update => update.type === 'error')).toEqual([]);
+    sessionContextManager.remove(sessionId);
+  });
+
+  it.each(['turn_cap', 'cost_cap', 'cancel', 'deadline', 'stuck_cleanup'] as const)
+  ('keeps early summary bounded by %s', async scenario => {
+    jest.useFakeTimers({now: 1000, doNotFake: ['nextTick', 'setImmediate']});
+    const fixture = await beginSummaryFixture({name: scenario,
+      maxTurns: scenario === 'turn_cap' ? 1 : 50, billedUsd: scenario === 'cost_cap' ? 2 : 0,
+      stuck: scenario === 'stuck_cleanup', holdTool: scenario === 'deadline',
+      env: {...(scenario === 'cost_cap' ? {SMARTPERFETTO_PI_MAX_BUDGET_USD: '1'} : {}),
+        ...(scenario === 'deadline' ? {[PI_AGENT_CORE_REQUEST_TIMEOUT_MS_ENV]: '25',
+          [PI_AGENT_CORE_ABORT_JOIN_TIMEOUT_MS_ENV]: '100'} : {})}});
+    const {runtime, pending, sessionId, runId, promptDone} = fixture;
+    expect(runtime.requestSummary(sessionId, runId)).toBe(true);
+    if (scenario === 'cancel') runtime.abortSession(sessionId);
+    if (scenario === 'deadline') {
+      await jest.advanceTimersByTimeAsync(25);
+      fixture.toolDone.resolve();
+    }
+    if (scenario === 'stuck_cleanup') await jest.advanceTimersByTimeAsync(100);
+    const result = await pending;
+    if (scenario === 'turn_cap') expect(result).toMatchObject({partial: true, rounds: 1,
+      completion: {status: 'incomplete', reason: 'user_requested'}});
+    if (scenario === 'cost_cap') expect(result).toMatchObject({partial: true,
+      completion: {status: 'incomplete', reason: 'budget_limit'}});
+    if (scenario === 'cancel' || scenario === 'stuck_cleanup') expect(result).toMatchObject({success: false,
+      completion: {status: 'cancelled', reason: 'cancelled'}});
+    if (scenario === 'deadline') expect(result).toMatchObject({success: false,
+      completion: {status: 'incomplete', reason: 'timeout'}});
+    if (scenario !== 'deadline') expect(piClassifierCalls).toHaveLength(1);
+    expect(FakePiAgent.instances[0].continueCount).toBe(0);
+    if (scenario === 'stuck_cleanup') {
+      await expect(runtime.analyze('must not overlap', sessionId, 'trace-pi')).rejects.toThrow('already in progress');
+      promptDone.resolve([{role: 'assistant', stopReason: 'aborted', content: []}]);
+      await jest.advanceTimersByTimeAsync(0);
+    }
+    expect(runtime.requestSummary(sessionId, runId)).toBe(false);
+    sessionContextManager.remove(sessionId);
+  });
+
+  it.each([1, 50])('counts only dispatched calls when summary arrives during preparation (maxTurns=%s)', async maxTurns => {
+    passVerification();
+    const moduleReady = createDeferred<any>();
+    const requested = createDeferred<void>();
+    const sessionId = `typed-pi-summary-before-sdk-${maxTurns}`;
+    const runId = `${sessionId}-run`;
+    const runtime = typedRuntime({env: {AGENT_QUICK_MAX_TURNS: String(maxTurns)},
+      loader: async () => {requested.resolve(); return moduleReady.promise;}});
+    piClassifierResponses.push(
+      {role: 'assistant', stopReason: 'stop', content: [{type: 'text', text: JSON.stringify(piClassifierDecision)}]},
+      {role: 'assistant', stopReason: 'stop', content: [{type: 'text', text: 'No evidence was acquired; investigation remains unresolved.'}]});
+    const pending = runtime.analyze('inspect trace', sessionId, 'trace-pi', {analysisMode: 'fast', runId});
+    await requested.promise;
+    expect(runtime.requestSummary(sessionId, runId)).toBe(true);
+    moduleReady.resolve({Agent: FakePiAgent});
+    expect(await pending).toMatchObject({partial: true, rounds: maxTurns === 1 ? 0 : 1,
+      outputOrigin: maxTurns === 1 ? 'runtime_fallback' : 'sdk_final',
+      completion: {status: 'incomplete', reason: 'user_requested', attemptId: maxTurns === 1 ? '0' : 'closeout-1'}});
+    expect(FakePiAgent.instances[0].promptCount).toBe(0);
+    expect(FakePiAgent.instances[0].continueCount).toBe(0);
+    expect(piClassifierCalls).toHaveLength(maxTurns === 1 ? 1 : 2);
+    sessionContextManager.remove(sessionId);
+  });
+
+  it('does not retry a transient failure when summary arrives during backoff', async () => {
+    jest.useFakeTimers({now: 1000, doNotFake: ['nextTick', 'setImmediate']});
+    const backingOff = createDeferred<void>();
+    const sleep = jest.spyOn(require('node:timers/promises'), 'setTimeout').mockImplementation(
+      ((_ms: number, _value: unknown, options: {signal: AbortSignal}) => {
+        backingOff.resolve();
+        return new Promise((_resolve, reject) => options.signal.addEventListener('abort', () => reject(options.signal.reason), {once: true}));
+      }) as any);
+    passVerification();
+    piFailedTurnClass = () => 'transient';
+    FakePiAgent.promptHandler = async () => [{role: 'assistant', stopReason: 'error', errorMessage: 'transient connection error', content: []}];
+    piClassifierResponses.push(
+      {role: 'assistant', stopReason: 'stop', content: [{type: 'text', text: JSON.stringify(piClassifierDecision)}]},
+      {role: 'assistant', stopReason: 'stop', content: [{type: 'text', text: 'No returned evidence; cause remains unresolved.'}]});
+    const runtime = typedRuntime();
+    const sessionId = 'typed-pi-summary-backoff';
+    const runId = `${sessionId}-run`;
+    try {
+      const pending = runtime.analyze('inspect trace', sessionId, 'trace-pi', {analysisMode: 'fast', runId});
+      await backingOff.promise;
+      expect(runtime.requestSummary(sessionId, runId)).toBe(true);
+      expect(await pending).toMatchObject({partial: true, completion: {status: 'incomplete', reason: 'user_requested'}});
+      expect(FakePiAgent.instances[0].continueCount).toBe(0);
+      expect(piClassifierCalls).toHaveLength(2);
+    } finally {sleep.mockRestore(); sessionContextManager.remove(sessionId);}
+  });
+
+  it.each(['retry_cap', 'mixed_cap', 'turn_cap', 'cost_cap', 'deadline', 'cancel', 'cancel_backoff', 'deadline_backoff', 'stuck_cleanup'] as const)
+  ('keeps provider idle recovery bounded by %s', async scenario => {
+    jest.useFakeTimers({now: 1000, doNotFake: ['nextTick', 'setImmediate']});
+    passVerification();
+    const entered = createDeferred<void>();
+    let pending = createDeferred<unknown[]>();
+    const backoffs: number[] = [];
+    const exhaustsRetryWindow = scenario === 'retry_cap' || scenario === 'mixed_cap';
+    const sleep = jest.spyOn(require('node:timers/promises'), 'setTimeout').mockImplementation(
+      ((ms: number, _value: unknown, options: {signal: AbortSignal}) => {
+        backoffs.push(ms);
+        return scenario.endsWith('_backoff') ? new Promise((_resolve, reject) => {
+          options.signal.addEventListener('abort', () => reject(options.signal.reason), {once: true});
+        }) : exhaustsRetryWindow ? new Promise(resolve => setTimeout(resolve, ms)) : Promise.resolve();
+      }) as any);
+    FakePiAgent.promptHandler = async (agent, _prompt, index) => {
+      if (index === 1) agent.state.messages.push({role: 'user', content: 'one user prompt'});
+      if (scenario === 'mixed_cap' && index === 2) {
+        piFailedTurnClass = () => 'transient';
+        return [{role: 'assistant', stopReason: 'error', errorMessage: 'Stream interrupted', content: []}];
+      }
+      pending = createDeferred<unknown[]>();
+      entered.resolve();
+      const messages = await pending.promise;
+      await (agent.options?.finishTurn as any)({message: messages[messages.length - 1]});
+      return messages;
+    };
+    FakePiAgent.abortHandler = () => {
+      if (scenario !== 'stuck_cleanup') pending.resolve([{role: 'assistant', stopReason: 'aborted', content: [],
+        errorMessage: 'Aborted', usage: {cost: {total: scenario === 'cost_cap' ? 2 : 0}}}]);
+    };
+    const sessionId = `typed-pi-idle-${scenario}`;
+    const runtime = typedRuntime({env: {AGENT_QUICK_MAX_TURNS: scenario === 'turn_cap' ? '1' : '50',
+      [PI_AGENT_CORE_STREAM_IDLE_TIMEOUT_MS_ENV]: '25', [PI_AGENT_CORE_ABORT_JOIN_TIMEOUT_MS_ENV]: '10',
+      ...(scenario === 'cost_cap' ? {SMARTPERFETTO_PI_MAX_BUDGET_USD: '1'} : {}),
+      ...(scenario === 'deadline' ? {[PI_AGENT_CORE_REQUEST_TIMEOUT_MS_ENV]: '1000'} : {}),
+      ...(scenario === 'deadline_backoff' ? {[PI_AGENT_CORE_REQUEST_TIMEOUT_MS_ENV]: '2050'} : {}),
+    }});
+    try {
+      const analysis = runtime.analyze('bounded recovery', sessionId, 'trace-pi', {analysisMode: 'fast'});
+      await entered.promise;
+      if (scenario === 'cancel') await runtime.abortSession(sessionId);
+      await jest.advanceTimersByTimeAsync(100);
+      if (exhaustsRetryWindow) await jest.advanceTimersByTimeAsync(240_000);
+      if (scenario === 'cancel_backoff') await runtime.abortSession(sessionId);
+      if (scenario === 'deadline_backoff') await jest.advanceTimersByTimeAsync(2000);
+      const result = await analysis;
+      expect(result).toMatchObject({success: false, outputOrigin: 'runtime_fallback',
+        completion: {status: scenario.startsWith('cancel') ? 'cancelled' : 'incomplete',
+          reason: scenario.startsWith('cancel') ? 'cancelled' : 'timeout'}});
+      expect(FakePiAgent.instances[0].continueCount).toBe(exhaustsRetryWindow ? 10 : 0);
+      expect(backoffs).toEqual(exhaustsRetryWindow ? [2000, 4000, 8000, 16000, ...Array(6).fill(30000)]
+        : scenario.endsWith('_backoff') ? [2000] : []);
+      expect(sessionContextManager.getOrCreate(sessionId, 'trace-pi').getAllTurns()).toHaveLength(0);
+      if (scenario === 'stuck_cleanup') {
+        await expect(runtime.analyze('must not overlap', sessionId, 'trace-pi')).rejects.toThrow('already in progress');
+        pending.resolve([{role: 'assistant', stopReason: 'aborted', content: []}]);
+        await jest.advanceTimersByTimeAsync(0);
+        FakePiAgent.promptHandler = async () => [{role: 'assistant', content: [{type: 'text', text: 'successor'}]}];
+        await expect(runtime.analyze('clean successor', sessionId, 'trace-pi')).resolves.toMatchObject({success: true});
+      }
+    } finally {sleep.mockRestore(); sessionContextManager.remove(sessionId);}
+  });
+
+  it('does not re-send a provider failure pi-ai reads as permanent and still reports it', async () => {
+    piFailedTurnClass = () => 'other';
+    const {result, agent, errors} = await runWithFailedFirstTurn('typed-pi-auth-failure',
+      {role: 'assistant', stopReason: 'error', errorMessage: '401 invalid api key', content: []});
+    expect(agent.continueCount).toBe(0);
+    expect(result).toMatchObject({success: false, completion: {status: 'failed', reason: 'provider_error'}});
+    expect(errors.length).toBeGreaterThan(0);
+  });
+
+  it.each(['transient', 'context_overflow'] as const)('buys no retry or closeout when a billed %s failure exhausts the cost cap', async failure => {
+    piFailedTurnClass = () => failure;
+    const {result, agent, errors} = await runWithFailedFirstTurn(`typed-pi-billed-${failure}`,
+      {role: 'assistant', stopReason: 'error', errorMessage: 'Provider failed after partial work',
+        content: [{type: 'text', text: 'Partial provider text'}], usage: {cost: {total: 2}}},
+      {SMARTPERFETTO_PI_MAX_BUDGET_USD: '1'});
+    expect(agent.continueCount).toBe(0);
+    expect(result).toMatchObject({partial: true, rounds: 1, terminationReason: 'max_budget_usd',
+      completion: {status: 'incomplete', reason: 'budget_limit'}});
+    expect(piClassifierCalls).toHaveLength(1);
+    expect(errors).toEqual([]);
+  });
+
+  it('closes out a provider context overflow as context_limit instead of failing the run', async () => {
+    piFailedTurnClass = () => 'context_overflow';
+    const {result, agent, errors} = await runWithFailedFirstTurn('typed-pi-context-overflow',
+      {role: 'assistant', stopReason: 'error', errorMessage: '400 context length exceeded', content: []});
+    expect(agent.continueCount).toBe(0);
+    expect(result).toMatchObject({conclusion: 'Closeout from returned data.', partial: true,
+      terminationReason: 'max_context_tokens', completion: {status: 'incomplete', reason: 'context_limit'}});
+    expect(errors).toEqual([]);
+  });
+
   it.each([1, 2])('never exceeds total Pi budget %s when closeout fails or is unavailable', async maxTurns => {
     passVerification();
     piClassifierResponses.push(
@@ -3361,8 +4595,8 @@ describe('experimental Pi agent-core runtime contract', () => {
     );
     FakePiAgent.promptHandler = async agent => {
       const message = {role: 'assistant', stopReason: 'toolUse', content: [{type: 'text', text: 'Retained evidence'}]};
+      expect(await (agent.options?.finishTurn as any)({message})).toEqual({action: 'end'});
       agent.emitForTest({type: 'turn_end', message});
-      expect(await (agent.options?.shouldStopAfterTurn as any)({message})).toBe(true);
       return [message];
     };
     const result = await typedRuntime({env: {AGENT_QUICK_MAX_TURNS: String(maxTurns)}})
@@ -3391,7 +4625,7 @@ describe('experimental Pi agent-core runtime contract', () => {
     const mainLoader = jest.fn(async () => ({Agent: FakePiAgent}));
     const runtime = new PiAgentCoreRuntime(createFakeTraceProcessorService(), {kind: 'pi-agent-core', source: 'env'}, {
       env: {[PI_AGENT_CORE_MODEL_JSON_ENV]: PI_TEST_MODEL_JSON}, moduleLoader: mainLoader,
-      providerRuntimeLoader: async config => ({model: config.model as any, models: {} as any,
+      providerRuntimeLoader: async config => ({...await loadFakePiProviderRuntime(config),
         streamFn: (() => {invoked = true; return {result: () => classifier.promise};}) as any}),
     });
     const pending = runtime.analyze('question', 'typed-pi-cancel-classification', 'trace-pi');
@@ -3457,12 +4691,15 @@ describe('experimental Pi agent-core runtime contract', () => {
       const eligible = ['complete', 'length', 'invalid', 'no-declaration'].includes(outcome);
       try {
         const result = await typedRuntime({env: {AGENT_QUICK_MAX_TURNS: outcome === 'no-reserve' ? '1' : '2',
+          ...(outcome === 'expired' ? {[PI_AGENT_CORE_REQUEST_TIMEOUT_MS_ENV]: '60000'} : {}),
           AGENT_QUICK_TIMEOUT_SECONDS: '1'}}).analyze('query', `pi-output-limit-${outcome}`, 'trace-pi', {analysisMode: 'fast'});
         expect(FakePiAgent.instances[0].promptCount).toBe(eligible ? 2 : 1);
-        if (outcome === 'complete') {
+        if (outcome === 'complete' || outcome === 'invalid' || outcome === 'no-declaration') {
+          // Any completed continuation with an answer body replaces the cut-off candidate;
+          // it needs no declaration, and a stray malformed one is stripped downstream.
           expect(result.completion).toMatchObject({status: 'completed', sdkFinishReason: 'stop', attemptId: '2',
             conclusionFingerprint: analysisDeliveryFingerprint(result.conclusion)});
-          expect(inspectCandidateProtocol(result.conclusion).status).toBe('valid');
+          expect(inspectCandidateProtocol(result.conclusion).canonicalBody).toContain('Observed ten 195 ms lock waits.');
         } else {
           expect(result.completion).toMatchObject({status: outcome === 'error' ? 'failed' : 'incomplete', attemptId: '1'});
           expect(result.completion?.reason).toBe(outcome === 'error' ? 'provider_error' : 'output_limit');
@@ -3502,8 +4739,8 @@ describe('experimental Pi agent-core runtime contract', () => {
         expect(agent.state.tools).toEqual([]);
         expect(await (agent.options!.beforeToolCall as any)({toolCall: {name: 'execute_sql'}})).toMatchObject({block: true});
       }
+      expect(await (agent.options!.finishTurn as any)({message})).toEqual(index === 2 ? {action: 'end'} : undefined);
       agent.emitForTest({type: 'turn_end', message});
-      expect(await (agent.options!.shouldStopAfterTurn as any)({message})).toBe(index === 2);
       return [message];
     };
     const result = await typedRuntime({env: {AGENT_QUICK_MAX_TURNS: '50'}})
@@ -3512,196 +4749,35 @@ describe('experimental Pi agent-core runtime contract', () => {
     expect(result.completion).toMatchObject({status: 'incomplete', reason: 'output_limit', attemptId: '1'});
   });
 
-  it.each(['accepted', 'incomplete', 'claims-dropped', 'relations-dropped', 'relations-swapped'] as const)(
-    'uses one reserved no-tool turn for a bodyless 35-claim invalid relation: %s', async outcome => {
-      passVerification();
-      const claims = Array.from({length: 35}, (_, i) => declaredClaim(`claim:${i}`));
-      const base = {schemaVersion: 'conclusion_contract_v1', mode: 'focused_answer', conclusions: [], clusters: [],
-        evidenceChain: [], claims, uncertainties: [], nextSteps: []};
-      const proposal = {schemaVersion: 'evidence_relation_candidate@1', id: 'proposal:lock', kind: 'lock_owner',
-        direction: 'subject_to_object', subject: {evidenceRefId: 'evidence:subject'},
-        object: {evidenceRefId: 'evidence:object'}, proof: {evidenceRefId: 'evidence:proof'}};
-      const first = renderConclusionContractSidecar({...base, relationProposals: [{...proposal,
-        proofBindings: {subject: {endpointColumn: 'tid', proofColumn: 'owner_tid'}}}]} as any);
-      const second = `Ten waits lasted 195 ms each; the captured owner is identified.\n` +
-        renderConclusionContractSidecar({...base, claims: outcome === 'claims-dropped' ? claims.slice(1) : claims,
-          relationProposals: outcome === 'relations-dropped' ? [] : [{...proposal,
-            ...(outcome === 'relations-swapped' ? {id: 'proposal:replacement'} : {}), proofBindings: {
-            subject: {endpointColumn: 'tid', proofColumn: 'owner_tid'},
-            object: {endpointColumn: 'tid', proofColumn: 'waiter_tid'}}}]} as any);
-      FakePiAgent.promptHandler = async (agent, prompt, index) => {
-        if (index === 2) {
-          expect(agent.state.tools).toEqual([]);
-          expect(prompt).toContain('proofBindings');
-          expect(prompt).toContain('invalid_proof_bindings');
-          expect(await (agent.options!.beforeToolCall as any)({toolCall: {name: 'execute_sql'}}))
-            .toMatchObject({block: true});
-        }
-        const message = {role: 'assistant', stopReason: index === 2 && outcome === 'incomplete' ? 'length' : 'stop',
-          content: [{type: 'text', text: index === 1 ? first : second}]};
-        agent.emitForTest({type: 'turn_end', message});
-        expect(await (agent.options!.shouldStopAfterTurn as any)({message})).toBe(true);
-        return [message];
-      };
-      const result = await typedRuntime({env: {AGENT_QUICK_MAX_TURNS: '2'}})
-        .analyze('query', `pi-pifix-relation-${outcome}`, 'trace-pi', {analysisMode: 'fast'});
-      expect(FakePiAgent.instances[0].promptCount).toBe(2);
-      expect(result.rounds).toBe(2);
-      if (outcome === 'accepted') {
-        expect(inspectCandidateProtocol(result.conclusion)).toMatchObject({status: 'valid', sidecar: {bindingEligibility: 'eligible'}});
-        expect(inspectCandidateProtocol(result.conclusion).sidecar.contract?.claims).toHaveLength(35);
-        const context = takeFinalizationContext(result)!;
-        try {expect(inspectCandidateProtocol(context.getNativeDeclaration(result, new AbortController().signal)?.raw ?? '').status).toBe('valid');}
-        finally {context.dispose();}
-      } else {
-        expect(result.completion?.attemptId).toBe('1');
-        // The rejected correction leaves the first candidate delivered; its one
-        // invalid proposal is item-scoped now (plan A.1), so the 35 claims stay eligible.
-        expect(inspectCandidateProtocol(result.conclusion).sidecar.bindingEligibility).toBe('eligible');
-      }
-    });
-
-  it('repairs closed invalid framing at the acquisition limit without changing its body or claim IDs', async () => {
+  it('issues no declaration repair call when a completed answer carries no declaration', async () => {
     passVerification();
-    const body = 'The one slow Binder transaction is blocked in WMS relayoutWindow.';
-    const good = declaredCandidateWithClaims(body, [declaredClaim('binder:slow'), declaredClaim('wms:lock')]);
-    const first = good.replace('```json', '```json ');
-    FakePiAgent.promptHandler = async (agent, prompt, index) => {
-      if (index === 2) {expect(agent.state.tools).toEqual([]); expect(prompt).toContain('invalid_framing');}
-      const message = {role: 'assistant', stopReason: 'stop', content: [{type: 'text', text: index === 1 ? first : good}]};
-      agent.emitForTest({type: 'turn_end', message});
-      expect(await (agent.options!.shouldStopAfterTurn as any)({message})).toBe(true);
-      return [message];
-    };
-    const result = await typedRuntime({env: {AGENT_QUICK_MAX_TURNS: '2'}})
-      .analyze('query', 'pi-pifix-framing', 'trace-pi', {analysisMode: 'fast'});
-    expect(FakePiAgent.instances[0].promptCount).toBe(2);
-    expect(result.rounds).toBe(2);
-    expect(inspectCandidateProtocol(result.conclusion).canonicalBody.trim()).toBe(body);
-    expect(inspectCandidateProtocol(result.conclusion).sidecar.contract?.claims?.map(claim => claim.id)).toEqual(['binder:slow', 'wms:lock']);
-  });
-
-  it('uses the reserved delivery turn to repair a rejected declaration around the unchanged body', async () => {
-    passVerification();
-    const body = 'Frame 12 missed its deadline.';
-    let completionPrompt = '';
-    FakePiAgent.promptHandler = async (_agent, prompt, index) => {
-      if (index === 2) completionPrompt = prompt;
-      return [{role: 'assistant', stopReason: 'stop', content: [{type: 'text',
-        text: candidateWithPopulation(body, index === 1 ? 'everywhere' : 'cited_rows')}]}];
-    };
-    const result = await typedRuntime().analyze('query', 'pi-invalid-declaration', 'trace-pi', {runId: 'pi-invalid-declaration'});
-    expect(FakePiAgent.instances[0].promptCount).toBe(2);
-    expect(completionPrompt).toContain('invalid_declaration');
-    expect(inspectCandidateProtocol(result.conclusion)).toMatchObject({status: 'valid'});
-    expect(inspectCandidateProtocol(result.conclusion).canonicalBody.trim()).toBe(body);
-  });
-
-  it('does not send a declaration repair that cannot finish in the time left, and records why', async () => {
-    // The real assessment with one second left: the run's own deadline is far longer in this fixture.
-    jest.mocked(runtimeCallStats.admitDeliveryCall).mockImplementation((recorder, input) =>
-      realAdmitDeliveryCall(recorder, {...input, remainingMs: 1_000}));
-    passVerification();
-    const body = 'Frame 12 missed its deadline.';
-    FakePiAgent.promptHandler = async () => [{role: 'assistant', stopReason: 'stop', content: [{type: 'text',
-      text: candidateWithPopulation(body, 'everywhere')}]}];
+    const body = 'Frame 12 missed its deadline by 4.2 ms.';
+    FakePiAgent.promptHandler = async () => [{role: 'assistant', stopReason: 'stop', content: [{type: 'text', text: body}]}];
     const runtimePerformanceRecorder = createRuntimePerformanceRecorder();
     const result = await withEffectiveRuntimeRegistrySnapshot(createEffectiveRuntimeRegistrySnapshot(), () =>
-      typedRuntime().analyze('query', 'pi-repair-budget', 'trace-pi',
+      typedRuntime().analyze('query', 'pi-no-declaration', 'trace-pi',
         {runManifestAttributionSink: createNoopAttributionSink(runtimePerformanceRecorder)}));
     expect(FakePiAgent.instances[0].promptCount).toBe(1);
-    expect(inspectCandidateProtocol(result.conclusion).canonicalBody.trim()).toBe(body);
-    expect(runtimeCallStats.admitDeliveryCall).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
-      model: 'pi-test-model', purpose: 'declaration_repair', inputBytes: expect.any(Number),
-      remainingMs: expect.any(Number), failOpen: false}));
-    expect(runtimePerformanceRecorder.seal().deliveryBudgets).toEqual([{purpose: 'declaration_repair', decision: 'skip',
-      source: 'default', estimateMs: 90_000, remainingMs: 1_000, diagnostic: 'stats_not_configured'}]);
+    expect(result.conclusion.trim()).toBe(body);
+    expect(result.completion).toMatchObject({status: 'completed', attemptId: '1'});
+    expect(runtimeCallStats.admitDeliveryCall).not.toHaveBeenCalledWith(expect.anything(),
+      expect.objectContaining({purpose: 'declaration_repair'}));
+    const receipt = runtimePerformanceRecorder.seal();
+    expect((receipt.modelCalls ?? []).some(call => call.purpose === 'declaration_repair')).toBe(false);
+    expect((receipt.deliveryBudgets ?? []).some(budget => budget.purpose === 'declaration_repair')).toBe(false);
   });
 
-  it('uses the reserved no-tools delivery turn to attach declarations to a full multilingual body', async () => {
+  it('does not correct an undecodable authoring candidate through the ordinary Pi recovery path', async () => {
     passVerification();
-    const body = `${'启动阶段保持原始正文。'.repeat(700)}\n${'Full body remains byte-for-byte stable. '.repeat(140)}`.trimEnd();
-    expect(Buffer.byteLength(body, 'utf8')).toBeGreaterThan(8 * 1024);
-    const repaired = `${body}\n${protocolSidecar}`;
-    let completionPrompt = '';
-    let originalSystemPrompt = '';
-    FakePiAgent.promptHandler = async (agent, prompt, index) => {
-      if (index === 1) originalSystemPrompt = agent.state.systemPrompt;
-      if (index === 2) {
-        completionPrompt = prompt;
-        expect(agent.state.tools).toEqual([]);
-        expect(agent.state.systemPrompt).toBe(originalSystemPrompt);
-        agent.emitForTest({type: 'message_update', assistantMessageEvent: {
-          type: 'text_delta', delta: 'DECLARATION_COMPLETION_MUST_STAY_BUFFERED',
-        }});
-      }
-      return [{role: 'assistant', stopReason: 'stop', content: [{type: 'text', text: index === 1 ? body : repaired}]}];
-    };
-    const runtime = typedRuntime();
-    const updates: StreamingUpdate[] = [];
-    runtime.on('update', update => updates.push(update));
-    const result = await runtime.analyze('query', 'pi-missing-declaration', 'trace-pi', {runId: 'pi-missing-declaration'});
-    expect(FakePiAgent.instances[0].promptCount).toBe(2);
-    expect(completionPrompt).toContain('missing_declaration');
-    const candidateLine = completionPrompt.split('\n').find(line => line.startsWith('{"schemaVersion":1,"kind":"original_native_candidate"'));
-    expect(JSON.parse(candidateLine ?? '{}')).toEqual({schemaVersion: 1, kind: 'original_native_candidate', body});
-    expect(completionPrompt).not.toContain('prior_conclusion_truncated');
-    expect(inspectCandidateProtocol(result.conclusion).status).toBe('valid');
-    expect(inspectCandidateProtocol(result.conclusion).canonicalBody.trim()).toBe(body.trim());
-    expect(result.completion).toMatchObject({status: 'completed', attemptId: '2',
-      conclusionFingerprint: analysisDeliveryFingerprint(result.conclusion)});
-    expect(JSON.stringify(updates)).not.toContain('DECLARATION_COMPLETION_MUST_STAY_BUFFERED');
-  });
-
-  it('repairs an oversized rejected declaration when the unchanged body fits the Pi output cap', async () => {
-    passVerification();
-    const body = 'Frame 12 missed its deadline.';
-    const valid = candidateWithPopulation(body, 'cited_rows');
-    const payload = inspectCandidateProtocol(valid).sidecar.rawPayload;
-    const rejected = valid.replace('```json\n', `\`\`\`JSON\n${' '.repeat(80 * 1024)}`);
-    expect(Buffer.byteLength(rejected, 'utf8')).toBeGreaterThan(64 * 1024);
-    expect(inspectCandidateProtocol(rejected).canonicalBody.trim()).toBe(body);
-    let completionPrompt = '';
-    FakePiAgent.promptHandler = async (agent, prompt, index) => {
-      if (index === 2) {
-        completionPrompt = prompt;
-        expect(agent.state.tools).toEqual([]);
-      }
-      return [{role: 'assistant', stopReason: 'stop', content: [{type: 'text',
-        text: index === 1 ? rejected : JSON.stringify(payload)}]}];
-    };
-    const result = await typedRuntime().analyze('query', 'pi-oversized-rejected-sidecar', 'trace-pi');
-    expect(FakePiAgent.instances[0].promptCount).toBe(2);
-    expect(completionPrompt).toContain('invalid_declaration');
-    expect(completionPrompt).toContain('只输出完整声明 JSON 对象');
-    expect(inspectCandidateProtocol(result.conclusion).status).toBe('valid');
-    expect(inspectCandidateProtocol(result.conclusion).canonicalBody.trim()).toBe(body);
-    expect(result.completion).toMatchObject({status: 'completed', attemptId: '2'});
-    expect(Buffer.byteLength(result.conclusion, 'utf8')).toBeLessThan(64 * 1024);
-  });
-
-  it('does not dispatch declaration completion when the original body cannot fit the Pi output cap', async () => {
-    passVerification();
-    const body = 'x'.repeat(64 * 1024);
-    FakePiAgent.promptMessages = [{role: 'assistant', stopReason: 'stop', content: [{type: 'text', text: body}]}];
-    const result = await typedRuntime().analyze('query', 'pi-declaration-output-cap', 'trace-pi');
+    const native = `Body remains.\n${wrapConclusionAuthoringPayload('{"authoringVersion":"unsupported"}')}`;
+    FakePiAgent.promptMessages = [{role: 'assistant', stopReason: 'stop', content: [{type: 'text', text: native}]}];
+    const result = await typedRuntime().analyze('query', 'pi-authoring-unrecoverable', 'trace-pi');
     expect(FakePiAgent.instances[0].promptCount).toBe(1);
-    expect(result.conclusion).toBe(body);
-    expect(result.completion).toMatchObject({status: 'completed', attemptId: '1'});
-  });
-
-  it('rejects an unchanged Pi repair when the declaration pushes the candidate over the output cap', async () => {
-    passVerification();
-    const body = 'x'.repeat(64 * 1024 - 100);
-    const repaired = `${body}\n${protocolSidecar}`;
-    expect(Buffer.byteLength(body, 'utf8')).toBeLessThan(64 * 1024);
-    expect(Buffer.byteLength(repaired, 'utf8')).toBeGreaterThan(64 * 1024);
-    FakePiAgent.promptHandler = async (_agent, _prompt, index) => [{role: 'assistant', stopReason: 'stop',
-      content: [{type: 'text', text: index === 1 ? body : repaired}]}];
-    const result = await typedRuntime().analyze('query', 'pi-declaration-overflow', 'trace-pi');
-    expect(FakePiAgent.instances[0].promptCount).toBe(2);
-    expect(result.conclusion).toBe(body);
-    expect(result.completion).toMatchObject({status: 'completed', attemptId: '1'});
+    expect(result.completion).toMatchObject({status: 'completed'});
+    expect(inspectCandidateProtocol(result.conclusion).status).toBe('invalid');
+    const context = takeFinalizationContext(result)!;
+    try {expect(context).not.toHaveProperty('getNativeDeclaration');}
+    finally {context.dispose();}
   });
 
   it.each(['sidecar-only', 'invalid-schema'])('repairs native completed %s while preserving the pinned Pi prompt and source protocol', async kind => {
@@ -3735,7 +4811,7 @@ describe('experimental Pi agent-core runtime contract', () => {
       expect(inspectCandidateProtocol(result.conclusion).canonicalBody.trim()).toBe('The marker is present.');
       expect(result.completion).toMatchObject({status: 'completed', attemptId: '2', conclusionFingerprint: analysisDeliveryFingerprint(result.conclusion)});
       const context = takeFinalizationContext(result)!;
-      try {expect(context.getNativeDeclaration(result, new AbortController().signal)?.raw).toBe(complete);}
+      try {expect(context).not.toHaveProperty('getNativeDeclaration');}
       finally {context.dispose();}
       expect(FakePiAgent.instances[0].state.systemPrompt).toBe(originalPrompt);
       const diagnostic = updates.filter(update => update.content?.phase === 'candidate_protocol').map(update => update.content.candidateProtocolDiagnostic);
@@ -3745,56 +4821,22 @@ describe('experimental Pi agent-core runtime contract', () => {
     } finally { authorization.mockRestore(); }
   });
 
-  it('gives the existing Pi relation correction the shared closed schema without a third call', async () => {
-    passVerification();
-    const semantics = {schemaVersion: 'claim_semantics@1', predicate: 'numeric.cell', polarity: 'affirmed',
-      discourse: 'asserted', quantifier: 'one', modality: 'certain', scope: {population: 'cited_rows'}};
-    const claim = (id: string, claimSemantics: unknown = semantics): ConclusionContractClaimItem =>
-      ({id, kind: 'numeric', text: `${id} holds.`, references: [],
-        semantics: claimSemantics as ConclusionContractClaimItem['semantics']});
-    const base: ConclusionContract = {schemaVersion: 'conclusion_contract_v1', mode: 'focused_answer',
-      conclusions: [], clusters: [], evidenceChain: [], claims: [claim('claim-1')], uncertainties: [], nextSteps: [],
-      relationProposals: [{schemaVersion: 'evidence_relation_candidate@1', id: 'proposal:relation_1',
-        kind: 'overlap', direction: 'symmetric', subject: {evidenceRefId: 'evidence-subject'}}]};
-    // The repair needs a repairable invalid claim (plan A.3); the invalid proposal
-    // rides the same correction and gets the exact relation schema.
-    const first = `The marker is present.\n${renderConclusionContractSidecar({...base,
-      claims: [claim('claim-1'), claim('claim-2', {...semantics, polarity: 'sometimes'})],
-      relationProposals: [{...base.relationProposals![0], PRIVATE_RELATION_KEY_CANARY: 'PRIVATE_RELATION_VALUE_CANARY'}]} as any)}`;
-    const complete = `The marker is present.\n${renderConclusionContractSidecar({...base,
-      claims: [claim('claim-1'), claim('claim-2')]})}`;
-    let recoveryPrompt = '';
-    FakePiAgent.promptHandler = async (_agent, input, index) => {
-      if (index === 2) recoveryPrompt = input;
-      return [{role: 'assistant', stopReason: 'stop', content: [{type: 'text', text: index === 1 ? first : complete}]}];
-    };
-    const runtime = typedRuntime(); const updates: any[] = []; runtime.on('update', update => updates.push(update));
-    const result = await runtime.analyze('query', 'pi-relation-protocol', 'trace-pi');
-    expect(FakePiAgent.instances[0].promptCount).toBe(2);
-    expect(recoveryPrompt).toContain('proofBindings');
-    expect(recoveryPrompt).toContain('endpointColumn');
-    expect(recoveryPrompt).toContain('"reason":"unknown_field"');
-    expect(recoveryPrompt.slice(recoveryPrompt.indexOf('{"candidateProtocolDiagnostic"'))).not.toContain('PRIVATE_RELATION_');
-    expect(updates.find(update => update.content?.phase === 'candidate_protocol')?.content.candidateProtocolDiagnostic)
-      .toMatchObject({relationProposalDiagnostics: [{scope: 'item', ordinal: 1, reason: 'unknown_field'}]});
-    const context = takeFinalizationContext(result)!;
-    try {expect(context.getNativeDeclaration(result, new AbortController().signal)?.raw).toBe(complete);}
-    finally {context.dispose();}
-  });
-
-  it.each(['plain-body', 'sidecar-only', 'invalid-schema'])('retains the first Pi declaration when correction returns %s', async kind => {
+  it.each(['plain-body', 'sidecar-only', 'invalid-schema'])('completes a bodyless Pi reply only with a correction that has a body: %s', async kind => {
     passVerification();
     const first = protocolSidecar.replace('"focused_answer"', '"invalid-mode"');
     const second = kind === 'plain-body' ? 'The marker is present.' : kind === 'sidecar-only' ? protocolSidecar : first;
     FakePiAgent.promptHandler = async (_agent, _input, index) => [{role: 'assistant', stopReason: 'stop', content: [{type: 'text', text: index === 1 ? first : second}]}];
     const result = await typedRuntime().analyze('query', `pi-protocol-rejected-${kind}`, 'trace-pi');
     expect(FakePiAgent.instances[0].promptCount).toBe(2);
-    const context = takeFinalizationContext(result)!;
-    try {expect(context.getNativeDeclaration(result, new AbortController().signal)?.raw).toBe(first);}
-    finally {context.dispose();}
-    expect(result.completion?.attemptId).toBe('1');
-    expect(inspectCandidateProtocol(result.conclusion).status).toBe('invalid');
-    // A rejected repair leaves no runtime-written terminal message; finalization assesses the candidate.
+    if (kind === 'plain-body') {
+      // A plain answer needs no declaration to replace a bodyless reply.
+      expect(result.completion?.attemptId).toBe('2');
+      expect(result.conclusion.trim()).toBe('The marker is present.');
+    } else {
+      expect(result.completion?.attemptId).toBe('1');
+      expect(inspectCandidateProtocol(result.conclusion).canonicalBody.trim()).toBe('');
+    }
+    // A rejected correction leaves no runtime-written terminal message; finalization assesses the candidate.
     expect(result.terminationMessage).toBeUndefined();
   });
 
@@ -3809,8 +4851,9 @@ describe('experimental Pi agent-core runtime contract', () => {
     });
     const runtime = typedRuntime(); const updates: any[] = []; runtime.on('update', update => updates.push(update));
     try {
-      await expect(runtime.analyze('query', 'pi-projection-only-invalid', 'trace-pi'))
-        .rejects.toThrow('conclusion_protocol_projection_mismatch');
+      const result = await runtime.analyze('query', 'pi-projection-only-invalid', 'trace-pi');
+      // The projected body no longer matches the native candidate, so finalization cannot bind its completion.
+      takeFinalizationContext(result)?.dispose();
       expect(FakePiAgent.instances[0].promptCount).toBe(1);
       expect(updates.filter(update => update.content?.phase === 'candidate_protocol').map(update =>
         [update.content.candidateProtocolDiagnostic.stage, update.content.candidateProtocolDiagnostic.status]))
@@ -3896,14 +4939,14 @@ describe('experimental Pi agent-core runtime contract', () => {
     });
   });
 
-  it('ends the run when authorization changes during a declaration repair', async () => {
+  it('ends the run when authorization changes during a same-run continuation', async () => {
     passVerification();
     const body = 'Authorized candidate body.';
-    const repaired = `${body}\n${protocolSidecar}`;
+    const repaired = `${body} Completed.`;
     let revoked = false;
     FakePiAgent.promptHandler = async (_agent, _input, index) => {
       if (index === 2) revoked = true;
-      return [{role: 'assistant', stopReason: 'stop', content: [{type: 'text', text: index === 1 ? body : repaired}]}];
+      return [{role: 'assistant', stopReason: index === 1 ? 'length' : 'stop', content: [{type: 'text', text: index === 1 ? body : repaired}]}];
     };
     const realAuthorization = contextAuthorization.assertCurrentAnalysisContextAuthorization;
     const authorization = jest.spyOn(contextAuthorization, 'assertCurrentAnalysisContextAuthorization').mockImplementation((...args) => {
@@ -3917,7 +4960,7 @@ describe('experimental Pi agent-core runtime contract', () => {
     } finally { authorization.mockRestore(); }
   });
 
-  it('keeps the issue-based correction when a rejected declaration is too large to repair', async () => {
+  it('keeps the issue-based correction for an answer whose stray declaration is invalid', async () => {
     const issue = {type: 'missing_evidence', severity: 'error', message: 'Needs evidence', recoveryKind: 'correct_evidence'};
     mockClaudeVerifierVerifyConclusion.mockImplementationOnce(async () => ({passed: false, heuristicIssues: [issue], llmIssues: []}))
       .mockImplementation(async () => ({passed: true, heuristicIssues: [], llmIssues: []}));
@@ -3933,7 +4976,8 @@ describe('experimental Pi agent-core runtime contract', () => {
     await typedRuntime().analyze('same question', 'pi-oversized-declaration', 'trace-pi', {runId: 'r-oversized', analysisMode: 'fast'});
     expect(FakePiAgent.instances[0].promptCount).toBe(2);
     expect(correctionPrompt).not.toContain('invalid_declaration');
-    expect(correctionPrompt).toContain('candidateProtocolDiagnostic');
+    expect(correctionPrompt).toContain('correct_evidence');
+    expect(correctionPrompt).not.toContain('candidateProtocolDiagnostic');
   });
 
   it('gathers no trace facts and binds no trace for a conversation without a mounted trace', async () => {
@@ -4179,7 +5223,8 @@ describe('experimental Pi agent-core runtime contract', () => {
     passVerification();
     const sessionId = 'pi-finalization-exact-result';
     const trace = createFakeTraceProcessorService();
-    const runtime = typedRuntime({trace});
+    // Only the finalizer's ledger read: the run-start status makes its own.
+    const runtime = typedRuntime({trace, env: {SMARTPERFETTO_INVESTIGATION_ACQUISITION_STATUS: 'false'}});
     const readView = jest.spyOn(ArtifactStore.prototype, 'createEvidenceReadView');
     const observation = observePiProjection();
     registerCodeAwareCanary(sessionId, 'PRIVATE_PI_CANARY');
@@ -4203,13 +5248,11 @@ describe('experimental Pi agent-core runtime contract', () => {
       const providerQuery = context.getProviderQuery(new AbortController().signal);
       expect(providerQuery).toEqual({text: 'context only', analysisContextFingerprint});
       expect(Object.isFrozen(providerQuery)).toBe(true);
-      expect(context.getSelection(new AbortController().signal)).toEqual({present: true, kind: 'track_event',
-        context: options.selectionContext, sideResolution: {status: 'unknown'}});
+      expect(context).not.toHaveProperty('getSelection');
       expect(JSON.stringify(result)).not.toContain('"providerQuery"');
       expect(takeFinalizationContext(result)).toBeUndefined();
       expect(context.deliveryContext).toEqual(projected.deliveryContext);
       expect(context.traceIdentity).toEqual({currentTraceId: 'trace-current', referenceTraceId: 'trace-reference'});
-      expect(context.deliveryCall).toEqual({model: 'pi-test-model'});
       expect(readView).toHaveBeenCalledTimes(1);
       expect(readView.mock.calls[0][0].currentRunId).toBe(context.runId);
       expect(readView.mock.calls[0][0].allowedTraces).toEqual([
@@ -4219,18 +5262,10 @@ describe('experimental Pi agent-core runtime contract', () => {
       expect(JSON.stringify(result)).not.toContain(readView.mock.calls[0][0].ownerKey);
       const queriesBefore = trace.query.mock.calls.length;
       expect(piClassifierCalls).toHaveLength(1);
-      runtime.abortSession(sessionId); // The settled main lease cannot cancel the finalizer's own signal.
+      runtime.abortSession(sessionId);
       try {
-        const response = await context.dispatchText({prompt: 'semantic coverage', systemPrompt: '',
-          deadlineMs: Date.now() + 30_000, outputByteLimit: 8192, signal: new AbortController().signal});
-        expect(response.status).toBe('ok');
-        expect(piClassifierCalls).toHaveLength(2);
-        expect(piClassifierCalls[1].model).toBe(FakePiAgent.instances[0].state.model);
-        expect(piClassifierCalls[1].context.tools).toEqual([]);
-        expect(piClassifierCalls[1].context.messages).toHaveLength(1);
-        // The review's output cap follows its byte limit (8 KiB -> 2048 tokens * 1.25), under the model cap.
-        expect(piClassifierCalls[1].options.maxTokens).toBe(2560);
-        expect(piClassifierCalls[1].model).toMatchObject({maxTokens: 4096});
+        // Finalization issues no model call of its own.
+        expect(piClassifierCalls).toHaveLength(1);
         expect(piClassifierCalls[0].options.maxTokens).toBe(1024);
         expect(trace.query.mock.calls.length).toBe(queriesBefore);
         expect(FakePiAgent.instances).toHaveLength(1);
@@ -4274,14 +5309,8 @@ describe('experimental Pi agent-core runtime contract', () => {
     try {
       expect(context.runId).toBe('pi-cancelled-run');
       expect(context.sourceScope).toMatchObject({codeAwareMode: 'off', selectedCodebaseIds: [], hasCodebaseAccess: false});
-      expect(context.hasSemanticTransport).toBe(false);
-      expect(context.getSelection(new AbortController().signal)).toEqual({present: true, kind: 'track_event',
-        context: {kind: 'track_event', eventId: 7, ts: 42},
-        sideResolution: {status: 'resolved', traceSide: 'current', traceId: 'trace-pi'}});
+      expect(context).not.toHaveProperty('getSelection');
       expect(context.deliveryContext).toMatchObject({completion: result.completion});
-      expect(await context.dispatchText({prompt: 'must not dispatch', systemPrompt: '',
-        deadlineMs: Date.now() + 30_000, outputByteLimit: 8192, signal: new AbortController().signal}))
-        .toMatchObject({status: 'unavailable', reason: 'invalid_configuration'});
       expect(piClassifierCalls).toHaveLength(1);
     } finally { context.dispose(); }
   });
@@ -4300,8 +5329,785 @@ describe('experimental Pi agent-core runtime contract', () => {
     });
     expect(result.turnIntent).toMatchObject({scope: 'bounded_question', deliverable: 'answer'});
     expect(result.quickRun).toBeUndefined();
-    expect(FakePiAgent.instances[0].promptCount).toBe(2);
+    expect(FakePiAgent.instances[0].promptCount).toBe(1);
     expect(result.completion?.status).toBe('completed');
   });
 
+  describe('investigation observation before every native request', () => {
+    const answer = 'Observed 18 ms of main-thread binder wait.';
+    // Pi calls prepareRequest before each provider request, the first included, then streams.
+    const requestOnce = async (agent: FakePiAgent, updates: unknown[]) => {
+      const prepare = agent.options!.prepareRequest as (...args: unknown[]) => unknown;
+      const context = {messages: [{role: 'user', content: 'PRIVATE_PI_QUESTION', timestamp: 1}], tools: agent.state.tools};
+      updates.push(await prepare({context, model: agent.state.model, thinkingLevel: 'off'}, new AbortController().signal));
+      await (agent.options!.streamFn as any)(agent.state.model, {messages: []}, {}).result();
+      return [{role: 'assistant', stopReason: 'stop', content: [{type: 'text', text: answer}]}];
+    };
+
+    it.each([[undefined, true], ['off', false], ['0', false]])(
+      'gives the run its note memory and rule facts unless the kill switch is off (%s)', async (flag, enabled) => {
+        passVerification();
+        const createExecutor = jest.spyOn(skillExecutors, 'createSkillExecutor');
+        const mcp = jest.spyOn(claudeMcpModule, 'createClaudeMcpServer');
+        const updates: unknown[] = [];
+        FakePiAgent.promptHandler = async agent => requestOnce(agent, updates);
+        try {
+          await withEffectiveRuntimeRegistrySnapshot(createEffectiveRuntimeRegistrySnapshot(), () =>
+            typedRuntime(flag ? {env: {SMARTPERFETTO_SKILL_RESULT_FACTS: flag}} : {}).analyze('分析启动', `pi-result-facts-${flag}`, 'trace-pi',
+              {analysisMode: 'fast', runManifestAttributionSink: createNoopAttributionSink(createRuntimePerformanceRecorder())}));
+          // Other callers (detectors, adapters) build executors with no options.
+          expect(createExecutor.mock.calls.flatMap(call => call[2] ? [call[2]] : [])).toEqual([{diagnosticFacts: enabled}]);
+          expect(Boolean(mcp.mock.lastCall?.[0].skillResultNotes)).toBe(enabled);
+        } finally {
+          createExecutor.mockRestore();
+          mcp.mockRestore();
+        }
+      });
+
+    it('records one bounded receipt per request, joins its model call and returns no update', async () => {
+      passVerification();
+      piClassifierDecision = {...piClassifierDecision, taskKind: 'investigation', sceneId: 'startup', scope: 'scene_wide'};
+      const recorder = createRuntimePerformanceRecorder();
+      const updates: unknown[] = [];
+      let lateAgent: FakePiAgent | undefined;
+      FakePiAgent.promptHandler = async agent => {lateAgent = agent; return requestOnce(agent, updates);};
+      const result = await withEffectiveRuntimeRegistrySnapshot(createEffectiveRuntimeRegistrySnapshot(), () =>
+        typedRuntime().analyze('分析启动', 'pi-investigation-receipt', 'trace-pi', {analysisMode: 'fast',
+          runManifestAttributionSink: createNoopAttributionSink(recorder)}));
+      expect(result.conclusion.trim()).toBe(answer);
+      expect(result.completion?.status).toBe('completed');
+      expect(updates).toEqual([undefined]);
+      // Finalization disposed the adapter: a late request records nothing.
+      expect(await (lateAgent!.options!.prepareRequest as any)({context: {messages: [], tools: []}})).toBeUndefined();
+      const receipt = recorder.seal();
+      expect(receipt.investigationRequests).toHaveLength(1);
+      const [request] = receipt.investigationRequests!;
+      expect(request).toMatchObject({requestIndex: 1, attempt: 1, purpose: 'answer_turn', status: 'observed',
+        agentContext: {messageCount: 1, toolCount: lateAgent!.state.tools.length}, evidence: 'read',
+        turns: {used: 0}, decision: 'no_change', requirements: {contract: 'resolved'}});
+      expect(request.agentContext!.approxMessageChars).toBeGreaterThan('PRIVATE_PI_QUESTION'.length);
+      expect(request.agentContext!.approxToolChars).toBeGreaterThan(0);
+      const counts = request.requirements!;
+      expect(counts.observed + counts.notObserved + counts.unknownNoProducer + counts.notApplicable).toBeGreaterThan(0);
+      expect(receipt.modelCalls?.filter(call => call.purpose === 'answer_turn')).toEqual([expect.objectContaining({requestIndex: 1})]);
+      expect(JSON.stringify(receipt.investigationRequests)).not.toContain('PRIVATE_PI_QUESTION');
+    });
+
+    it('keeps the run unchanged when deriving the view throws', async () => {
+      passVerification();
+      const failing = jest.spyOn(investigationViewModule, 'createInvestigationViewSource').mockReturnValue({
+        derive: () => {throw new Error('PRIVATE_VIEW_FAILURE');}});
+      try {
+        const recorder = createRuntimePerformanceRecorder();
+        const updates: unknown[] = [];
+        FakePiAgent.promptHandler = async agent => requestOnce(agent, updates);
+        const result = await withEffectiveRuntimeRegistrySnapshot(createEffectiveRuntimeRegistrySnapshot(), () =>
+          typedRuntime().analyze('query', 'pi-investigation-view-failure', 'trace-pi',
+            {runManifestAttributionSink: createNoopAttributionSink(recorder)}));
+        expect(result.conclusion.trim()).toBe(answer);
+        expect(result.completion?.status).toBe('completed');
+        expect(updates).toEqual([undefined]);
+        const receipt = recorder.seal();
+        expect(receipt.investigationRequests).toEqual([expect.objectContaining({requestIndex: 1, status: 'view_failed',
+          agentContext: expect.objectContaining({messageCount: 1})})]);
+        expect(receipt.investigationRequests![0]).not.toHaveProperty('requirements');
+        expect(JSON.stringify(receipt)).not.toContain('PRIVATE_VIEW_FAILURE');
+      } finally {failing.mockRestore();}
+    });
+
+    describe('first-turn requirement acquisition status', () => {
+      async function run(env: Record<string, string>, sessionId: string) {
+        passVerification();
+        piClassifierDecision = {...piClassifierDecision, taskKind: 'investigation', sceneId: 'startup', scope: 'scene_wide'};
+        const observed: {systemPrompt?: string; options?: Record<string, unknown>} = {};
+        FakePiAgent.promptHandler = async agent => {
+          observed.options = agent.options!;
+          observed.systemPrompt = agent.state.systemPrompt;
+          return [{role: 'assistant', stopReason: 'stop', content: [{type: 'text', text: answer}]}];
+        };
+        const result = await typedRuntime({env: {AGENT_QUICK_MAX_TURNS: '6', ...env}}).analyze('分析启动', sessionId, 'trace-pi', {analysisMode: 'fast'});
+        return {result, observed};
+      }
+
+      it('gives each requirement its run-start ledger status by default', async () => {
+        const {result, observed} = await run({}, 'pi-acquisition-default');
+        expect(result.conclusion.trim()).toBe(answer);
+        expect(observed.systemPrompt).toContain('## Requirement acquisition status');
+        const segment = JSON.parse(observed.systemPrompt!.match(/\{"context":"investigation_requirements".*$/m)![0]);
+        const statuses = Object.fromEntries(segment.data.requirements.map((item: any) => [item.id, item.acquisition]));
+        expect(statuses).toMatchObject({thread_state: 'not_observed', finding_coverage: 'unknown_no_producer'});
+      });
+
+      it('leaves the prompt byte-identical without the status when switched off, and never changes the Agent loop', async () => {
+        const buildSpy = jest.spyOn(systemPromptModule, 'buildSystemPrompt');
+        try {
+          const off = await run({SMARTPERFETTO_INVESTIGATION_ACQUISITION_STATUS: 'false'}, 'pi-acquisition-off');
+          const on = await run({}, 'pi-acquisition-on');
+          expect(off.observed.systemPrompt).not.toContain('"acquisition"');
+          const contexts = buildSpy.mock.calls.map(([context]) => context);
+          expect('investigationAcquisition' in contexts[0]).toBe(false);
+          expect(contexts[1].investigationAcquisition).toBeDefined();
+          expect(systemPromptModule.buildSystemPrompt({...contexts[1], investigationAcquisition: undefined}))
+            .toBe(off.observed.systemPrompt);
+          expect(Object.keys(on.observed.options!)).toEqual(Object.keys(off.observed.options!));
+        } finally {buildSpy.mockRestore();}
+      });
+    });
+  });
+
+  describe('answer drafts', () => {
+    function draftController(projection?: Parameters<typeof createProjectedAnswerDraft>[1]) {
+      const updates: StreamingUpdate[] = [];
+      const answerDraft = createAnswerDraftStream('draft-run', update => updates.push(update));
+      const controller = createPiAnswerDraftController({answerDraft, isActive: () => true});
+      controller.beginAttempt(createProjectedAnswerDraft(answerDraft, projection));
+      return {updates, controller};
+    }
+    const hold = () => jest.advanceTimersByTime(200);
+
+    it('filters inline reasoning across deltas without altering plain text', () => {
+      const run = (...deltas: string[]) => {
+        const state = createAnswerReasoningFilterState();
+        return {out: deltas.map(delta => filterAnswerReasoningDelta(delta, state)).join(''), state};
+      };
+      expect(run('plain text, no tags').out).toBe('plain text, no tags');
+      expect(run('<think>hidden</think>visible').out).toBe('visible');
+      expect(run('<THINK>hidden</Think>visible').out).toBe('visible');
+      expect(run('a<th', 'ink>b</thi', 'nk>c').out).toBe('ac');
+      expect(run('a < b and c > d').out).toBe('a < b and c > d');
+      expect(run('x<', 'y').out).toBe('x<y');
+      expect(run('<think>a < b <t').out).toBe('');
+      const open = run('text<th');
+      expect(open.out).toBe('text');
+      expect(open.state.pendingTagPrefix).toBe('<th');
+    });
+
+    it('is declared on the Pi runtime descriptor', () => {
+      expect(runtimeSupportsDraftAnswerStreaming('pi-agent-core')).toBe(true);
+    });
+
+    it('takes only text deltas: thinking, tool JSON, non-text blocks and inline reasoning never reach the draft', () => {
+      jest.useFakeTimers();
+      const {updates, controller} = draftController();
+      controller.onEvent(piAssistantEvent('message_start'));
+      controller.onEvent(piMessageUpdate({type: 'thinking_delta', contentIndex: 0, delta: 'private thought'}));
+      controller.onEvent(piMessageUpdate({type: 'toolcall_delta', contentIndex: 1, delta: '{"sql":"select 1"}'}));
+      controller.onEvent(piTextDelta('not a text block', 1, ['text', 'thinking']));
+      controller.onEvent(piMessageUpdate({type: 'text_delta', delta: 'no index'}));
+      controller.onEvent(piMessageUpdate({type: 'text_delta', text: 'legacy field', contentIndex: 0, partial: {content: [{type: 'text'}]}}));
+      controller.onEvent(piTextDelta('<thi'));
+      controller.onEvent(piTextDelta('nk>inline reasoning</think>Visible'));
+      hold();
+      expect(piDraftEvents(updates)).toEqual([['answer_token', 'Visible', 'draft-run', 0]]);
+      expect(JSON.stringify(updates)).not.toMatch(/private thought|select 1|inline reasoning|not a text block|legacy field/);
+    });
+
+    it('separates text blocks the way the final answer joins them', () => {
+      jest.useFakeTimers();
+      const {updates, controller} = draftController();
+      controller.onEvent(piAssistantEvent('message_start'));
+      controller.onEvent(piTextDelta('First', 0, ['text', 'thinking', 'text']));
+      controller.onEvent(piMessageUpdate({type: 'thinking_delta', contentIndex: 1, delta: 'hidden'}));
+      controller.onEvent(piTextDelta('Second', 2, ['text', 'thinking', 'text']));
+      hold();
+      expect(piDraftEvents(updates)).toEqual([['answer_token', 'First\nSecond', 'draft-run', 0]]);
+    });
+
+    it('does not flash text a tool call follows inside the hold window', () => {
+      jest.useFakeTimers();
+      const {updates, controller} = draftController();
+      controller.onEvent(piAssistantEvent('message_start'));
+      controller.onEvent(piTextDelta('Let me check the trace.'));
+      jest.advanceTimersByTime(100);
+      controller.onEvent(piMessageUpdate({type: 'toolcall_start', contentIndex: 1}));
+      hold();
+      expect(updates).toEqual([]);
+    });
+
+    it('releases a steady stream when the window ends instead of waiting for a pause', () => {
+      jest.useFakeTimers();
+      const {updates, controller} = draftController();
+      controller.onEvent(piAssistantEvent('message_start'));
+      for (const delta of ['a', 'b', 'c', 'd']) {
+        controller.onEvent(piTextDelta(delta));
+        jest.advanceTimersByTime(60);
+      }
+      expect(piDraftEvents(updates)).toEqual([['answer_token', 'abcd', 'draft-run', 0]]);
+      controller.onEvent(piTextDelta('e'));
+      expect(piDraftEvents(updates)).toEqual([
+        ['answer_token', 'abcd', 'draft-run', 0], ['answer_token', 'e', 'draft-run', 0]]);
+    });
+
+    it('revokes answer text that preceded a tool call in the same response', () => {
+      jest.useFakeTimers();
+      const {updates, controller} = draftController();
+      controller.onEvent(piAssistantEvent('message_start'));
+      controller.onEvent(piTextDelta('Let me check the trace.'));
+      hold();
+      controller.onEvent(piMessageUpdate({type: 'toolcall_start', contentIndex: 1}));
+      controller.onEvent(piTextDelta('text after the tool call', 2, ['text', 'toolCall', 'text']));
+      controller.onEvent(piAssistantEvent('message_end', {stopReason: 'toolUse', content: [{type: 'toolCall'}]}));
+      controller.onEvent({type: 'tool_execution_start', toolName: 'execute_sql', toolCallId: 'call-1'});
+      controller.onEvent(piAssistantEvent('message_start'));
+      controller.onEvent(piTextDelta('Final answer'));
+      controller.onEvent(piAssistantEvent('message_end', {stopReason: 'stop', content: [{type: 'text', text: 'Final answer'}]}));
+      expect(piDraftEvents(updates)).toEqual([
+        ['answer_token', 'Let me check the trace.', 'draft-run', 0],
+        ['answer_segment_reset', null, 'draft-run', 1],
+        ['answer_token', 'Final answer', 'draft-run', 1],
+      ]);
+    });
+
+    it('revokes the draft for a new response, a failed response and a new attempt', () => {
+      jest.useFakeTimers();
+      const {updates, controller} = draftController();
+      const answerEnd = piAssistantEvent('message_end', {stopReason: 'stop', content: [{type: 'text', text: 'x'}]});
+      controller.onEvent(piAssistantEvent('message_start'));
+      controller.onEvent(piTextDelta('first'));
+      controller.onEvent(answerEnd);
+      controller.onEvent(piAssistantEvent('message_start'));
+      controller.onEvent(piTextDelta('second'));
+      controller.onEvent(answerEnd);
+      controller.onEvent(piAssistantEvent('message_start'));
+      controller.onEvent(piTextDelta('failed'));
+      hold();
+      controller.onEvent(piAssistantEvent('message_end', {stopReason: 'error', content: [{type: 'text', text: 'failed'}]}));
+      controller.onEvent(piAssistantEvent('message_start'));
+      controller.onEvent(piTextDelta('retried'));
+      controller.onEvent(answerEnd);
+      controller.beginAttempt(createProjectedAnswerDraft(createAnswerDraftStream('other-run', () => undefined), undefined));
+      expect(piDraftEvents(updates)).toEqual([
+        ['answer_token', 'first', 'draft-run', 0],
+        ['answer_segment_reset', null, 'draft-run', 1],
+        ['answer_token', 'second', 'draft-run', 1],
+        ['answer_segment_reset', null, 'draft-run', 2],
+        ['answer_token', 'failed', 'draft-run', 2],
+        ['answer_segment_reset', null, 'draft-run', 3],
+        ['answer_token', 'retried', 'draft-run', 3],
+        ['answer_segment_reset', null, 'draft-run', 4],
+      ]);
+    });
+
+    it('withdraws a private draft when a credential completes across lines, and shows nothing more', () => {
+      jest.useFakeTimers();
+      const sessionId = 'pi-private-draft';
+      const {updates, controller} = draftController(
+        createCodeAwareStreamingTextProjection(sessionId, 'pi-answer-test', 'owner'));
+      try {
+        controller.onEvent(piAssistantEvent('message_start'));
+        controller.onEvent(piTextDelta('Intro line\n'));
+        hold();
+        for (const text of ['api_key=\n', '"synthetic-secret-123456"\n', 'Later line\n']) controller.onEvent(piTextDelta(text));
+        controller.onEvent(piMessageUpdate({type: 'toolcall_start', contentIndex: 1}));
+        controller.onEvent(piAssistantEvent('message_start'));
+        controller.onEvent(piTextDelta('Next response\n'));
+        hold();
+        expect(piDraftEvents(updates)).toEqual([
+          ['answer_token', 'Intro line\n', 'draft-run', 0],
+          ['answer_segment_reset', null, 'draft-run', 1],
+        ]);
+        expect(JSON.stringify(updates)).not.toContain('synthetic-secret-123456');
+      } finally { clearCodeAwareOutputGuards(sessionId); }
+    });
+
+    it('withdraws the draft when the timer path of a projection fails, without throwing', () => {
+      jest.useFakeTimers();
+      const {updates, controller} = draftController({
+        write: () => {throw new Error('projection failed');},
+        flush: () => '',
+        projectComplete: text => text,
+        projectCompleteWithReceipt: text => ({text, altered: false}) as any,
+        altered: false,
+      });
+      controller.onEvent(piAssistantEvent('message_start'));
+      controller.onEvent(piTextDelta('must not surface'));
+      expect(() => hold()).not.toThrow();
+      controller.onEvent(piTextDelta('nor this'));
+      hold();
+      expect(updates).toEqual([]);
+    });
+
+    it('does not release held text once the run is stopped or the controller is disposed', () => {
+      jest.useFakeTimers();
+      const updates: StreamingUpdate[] = [];
+      const answerDraft = createAnswerDraftStream('draft-run', update => updates.push(update));
+      let active = true;
+      const controller = createPiAnswerDraftController({answerDraft, isActive: () => active});
+      controller.beginAttempt(createProjectedAnswerDraft(answerDraft, undefined));
+      controller.onEvent(piAssistantEvent('message_start'));
+      controller.onEvent(piTextDelta('stale'));
+      active = false;
+      hold();
+      controller.dispose();
+      controller.finish();
+      controller.onEvent(piAssistantEvent('message_start'));
+      controller.onEvent(piTextDelta('after dispose'));
+      hold();
+      expect(updates).toEqual([]);
+    });
+
+    it('streams a run answer with its identity and keeps a correction out of the draft', async () => {
+      passVerification();
+      const runtime = typedRuntime();
+      const updates: StreamingUpdate[] = [];
+      runtime.on('update', update => updates.push(update));
+      FakePiAgent.promptHandler = async (agent, _input, index) => {
+        const text = index === 1 ? 'Partial report' : 'Corrected report';
+        const stopReason = index === 1 ? 'length' : 'stop';
+        const message = {role: 'assistant', stopReason, content: [{type: 'text', text}]};
+        agent.emitForTest(piAssistantEvent('message_start'));
+        agent.emitForTest(piTextDelta(text));
+        agent.emitForTest({type: 'message_end', message});
+        return [message];
+      };
+      const result = await runtime.analyze('query', 'pi-draft-correction', 'trace-pi', {runId: 'draft-run', analysisMode: 'fast'});
+      takeFinalizationContext(result)?.dispose();
+      expect(FakePiAgent.instances[0].promptCount).toBe(2);
+      expect(piDraftEvents(updates)).toEqual([
+        ['answer_token', 'Partial report', 'draft-run', 0],
+        ['answer_segment_reset', null, 'draft-run', 1],
+      ]);
+      expect(result.conclusion).toContain('Corrected report');
+    });
+  });
+
+  describe('run supplements', () => {
+    const supplementDecision = {goal: 'refine_current_goal', sceneId: 'general', scopeEffect: 'none',
+      target: 'current_trace', evidenceNeed: 'none', requiredAccess: 'none', deliverable: 'answer', budget: 'unchanged'};
+    const answer = (text: string, stopReason = 'stop') =>
+      ({role: 'assistant', stopReason, content: [{type: 'text', text}]});
+    const toolTurn = () => ({role: 'assistant', stopReason: 'toolUse',
+      content: [{type: 'toolCall', id: 'call-1', name: 'execute_sql', arguments: {}}]});
+    const flushAsync = async () => {
+      for (let i = 0; i < 30; i++) await new Promise(resolve => setImmediate(resolve));
+    };
+    const classifierReply = (value: unknown) => ({role: 'assistant', stopReason: 'stop',
+      content: [{type: 'text', text: JSON.stringify(value)}]});
+    /** Same scheduling as Pi's agent loop: steering polls before each request and after finishTurn. */
+    async function scriptedLoop(agent: FakePiAgent, turns: Array<Record<string, any>>,
+      duringTurn?: (turn: number) => Promise<void>): Promise<number> {
+      let pending = agent.drainSteeringForTest();
+      let requests = 0;
+      let index = 0;
+      for (;;) {
+        for (const message of pending) {
+          agent.emitForTest({type: 'message_end', message});
+          agent.state.messages.push(message);
+        }
+        await (agent.options?.prepareRequest as any)?.({context: {messages: agent.state.messages, tools: []}}, undefined);
+        requests++;
+        await duringTurn?.(index);
+        const message = turns[Math.min(index++, turns.length - 1)];
+        agent.state.messages.push(message);
+        const decision = await (agent.options?.finishTurn as any)({message, toolResults: []});
+        agent.emitForTest({type: 'turn_end', message, toolResults: []});
+        if (decision?.action === 'end') return requests;
+        pending = agent.drainSteeringForTest();
+        const hasToolCall = message.content.some((part: any) => part?.type === 'toolCall');
+        if (!hasToolCall && pending.length === 0) return requests;
+      }
+    }
+    function runWithChannel(channel: RunSupplementChannel, input: {
+      runtime?: PiAgentCoreRuntime;
+      env?: Record<string, string>;
+      sink?: RunManifestAttributionSink;
+    } = {}) {
+      const runtime = input.runtime ?? typedRuntime({env: input.env});
+      return runtime.analyze('question', channel.runId, 'trace-pi', {
+        analysisMode: 'fast', runId: channel.runId, runSupplementChannel: channel,
+        ...(input.sink ? {runManifestAttributionSink: input.sink} : {}),
+      });
+    }
+
+    it('joins a supplement submitted before the first prompt to request one, as a user-role JSON body', async () => {
+      passVerification();
+      piClassifierResponses.push(classifierReply(piClassifierDecision), classifierReply(supplementDecision));
+      const channel = new RunSupplementChannel({runId: 'run-steer-before-prompt'});
+      channel.submit({idempotencyKey: 'key-1', text: 'focus on the render thread'});
+      const recorder = createRuntimePerformanceRecorder();
+      FakePiAgent.promptHandler = async agent => {
+        await flushAsync();
+        expect(agent.options?.steeringMode).toBe('all');
+        expect((agent.steeringQueue as any[]).length).toBe(1);
+        await scriptedLoop(agent, [answer('done')]);
+        return [answer('done')];
+      };
+      const sink = createNoopAttributionSink(recorder);
+      const result = await withEffectiveRuntimeRegistrySnapshot(createEffectiveRuntimeRegistrySnapshot(),
+        () => runWithChannel(channel, {sink}));
+      takeFinalizationContext(result)?.dispose();
+      const [receipt] = channel.receipts();
+      expect(receipt).toMatchObject({state: 'delivered'});
+      const records = channel.deliveredRecords({includeText: true});
+      expect(records).toEqual([expect.objectContaining({deliveredRequestIndex: 1, text: 'focus on the render thread'})]);
+      const [agent] = FakePiAgent.instances;
+      const delivered = agent.state.messages.find((m: any) => m.role === 'user') as any;
+      expect(delivered.content[0].text).toContain(JSON.stringify({text: 'focus on the render thread'}));
+      expect(recorder.seal().runSupplements).toEqual({delivered: 1});
+    });
+
+    it('enters at the tool boundary of the running turn, not before it', async () => {
+      passVerification();
+      piClassifierResponses.push(classifierReply(piClassifierDecision), classifierReply(supplementDecision));
+      const channel = new RunSupplementChannel({runId: 'run-steer-during-tool'});
+      FakePiAgent.promptHandler = async agent => {
+        await scriptedLoop(agent, [toolTurn(), answer('done')], async turn => {
+          if (turn !== 0) return;
+          channel.submit({idempotencyKey: 'key-1', text: 'mid tool note'});
+          await flushAsync();
+        });
+        return [answer('done')];
+      };
+      takeFinalizationContext(await runWithChannel(channel))?.dispose();
+      expect(channel.receipts()[0]).toMatchObject({state: 'delivered'});
+      expect(channel.deliveredRecords({includeText: false})).toEqual([
+        expect.objectContaining({deliveredRequestIndex: 2}),
+      ]);
+    });
+
+    it('keeps the draft revoked when a supplement enters at a tool boundary', async () => {
+      passVerification();
+      piClassifierResponses.push(classifierReply(piClassifierDecision), classifierReply(supplementDecision));
+      const channel = new RunSupplementChannel({runId: 'run-draft-supplement'});
+      const runtime = typedRuntime();
+      const updates: StreamingUpdate[] = [];
+      runtime.on('update', update => updates.push(update));
+      FakePiAgent.promptHandler = async agent => {
+        await scriptedLoop(agent, [toolTurn(), answer('done')], async turn => {
+          agent.emitForTest(piAssistantEvent('message_start'));
+          if (turn === 0) {
+            agent.emitForTest(piTextDelta('Let me check the trace.'));
+            agent.emitForTest(piMessageUpdate({type: 'toolcall_start', contentIndex: 1}));
+            channel.submit({idempotencyKey: 'key-1', text: 'mid tool note'});
+            await flushAsync();
+          } else {
+            agent.emitForTest(piTextDelta('Final answer'));
+            agent.emitForTest(piAssistantEvent('message_end', {stopReason: 'stop', content: [{type: 'text', text: 'Final answer'}]}));
+          }
+        });
+        return [answer('done')];
+      };
+      takeFinalizationContext(await runWithChannel(channel, {runtime}))?.dispose();
+      expect(channel.receipts()[0]).toMatchObject({state: 'delivered'});
+      expect(piDraftEvents(updates)).toEqual([['answer_token', 'Final answer', 'run-draft-supplement', 0]]);
+    });
+
+    it('never steers onto a finished answer: not_applied with no extra provider request', async () => {
+      passVerification();
+      piClassifierResponses.push(classifierReply(piClassifierDecision), classifierReply(supplementDecision));
+      const channel = new RunSupplementChannel({runId: 'run-finished-answer'});
+      let withSupplement = 0;
+      FakePiAgent.promptHandler = async agent => {
+        withSupplement = await scriptedLoop(agent, [answer('done')], async () => {
+          channel.submit({idempotencyKey: 'key-1', text: 'too late'});
+          await flushAsync();
+        });
+        return [answer('done')];
+      };
+      takeFinalizationContext(await runWithChannel(channel))?.dispose();
+      expect(channel.receipts()[0]).toMatchObject({state: 'not_applied', reason: 'window_closed'});
+
+      let without = 0;
+      FakePiAgent.promptHandler = async agent => {
+        without = await scriptedLoop(agent, [answer('done')]);
+        return [answer('done')];
+      };
+      const baseline = await typedRuntime().analyze('question', 'run-baseline', 'trace-pi',
+        {analysisMode: 'fast', runId: 'run-baseline'});
+      takeFinalizationContext(baseline)?.dispose();
+      expect(withSupplement).toBeLessThanOrEqual(without);
+      expect(withSupplement).toBe(1);
+    });
+
+    it('marks a supplement queued when the turn budget runs out as not_applied and sends no further request', async () => {
+      passVerification();
+      piClassifierResponses.push(classifierReply(piClassifierDecision), classifierReply(supplementDecision));
+      const channel = new RunSupplementChannel({runId: 'run-turn-limit'});
+      let requests = 0;
+      FakePiAgent.promptHandler = async agent => {
+        requests = await scriptedLoop(agent, [toolTurn(), toolTurn(), toolTurn()], async turn => {
+          if (turn !== 1) return;
+          channel.submit({idempotencyKey: 'key-1', text: 'at the limit'});
+          await flushAsync();
+        });
+        return [answer('limit reached')];
+      };
+      // Three turns leave two for acquisition and one for delivery.
+      takeFinalizationContext(await runWithChannel(channel, {env: {AGENT_QUICK_MAX_TURNS: '3'}}))?.dispose();
+      // Submitted during the last permitted turn: the limit ended the loop before the boundary drained it.
+      expect(channel.receipts()[0]).toMatchObject({state: 'not_applied', reason: 'turn_budget'});
+      expect(requests).toBe(2);
+    });
+
+    it('clears undelivered supplements before the correction prompt so they cannot contaminate it', async () => {
+      passVerification();
+      piClassifierResponses.push(classifierReply(piClassifierDecision), classifierReply(supplementDecision));
+      const channel = new RunSupplementChannel({runId: 'run-correction'});
+      const queueDuringCorrection: unknown[][] = [];
+      FakePiAgent.promptHandler = async (agent, _input, index) => {
+        if (index === 2) {
+          queueDuringCorrection.push([...agent.steeringQueue]);
+          return [answer('The corrected final answer has a body.')];
+        }
+        channel.submit({idempotencyKey: 'key-1', text: 'never delivered'});
+        await flushAsync();
+        // A truncated answer with no tool call: finishTurn ends the turn with the supplement still queued.
+        await (agent.options?.finishTurn as any)({message: answer('', 'length'), toolResults: []});
+        return [answer('', 'length')];
+      };
+      takeFinalizationContext(await runWithChannel(channel))?.dispose();
+      expect(channel.receipts()[0]).toMatchObject({state: 'not_applied', reason: 'window_closed'});
+      expect(queueDuringCorrection).toEqual([[]]);
+      expect(FakePiAgent.instances[0].prompts.join('\n')).not.toContain('never delivered');
+    });
+
+    it('carries delivered supplements into the closeout prompt', async () => {
+      passVerification();
+      const trace = createFakeTraceProcessorService();
+      trace.query.mockResolvedValue({columns: ['duration_ms'], rows: [{duration_ms: 23}], durationMs: 1});
+      piClassifierResponses.push(
+        classifierReply(piClassifierDecision), classifierReply(supplementDecision),
+        {role: 'assistant', stopReason: 'stop', content: [{type: 'text', text: 'Observed 23 ms.'}]},
+      );
+      const channel = new RunSupplementChannel({runId: 'run-closeout'});
+      FakePiAgent.promptHandler = async agent => {
+        const sql = agent.state.tools.find((tool: any) => tool.name === 'execute_sql') as any;
+        await sql.execute('closeout-evidence', {sql: 'SELECT 23 AS duration_ms'});
+        channel.submit({idempotencyKey: 'key-1', text: 'mention the 23 ms figure'});
+        await flushAsync();
+        const message = toolTurn();
+        const pending = agent.drainSteeringForTest();
+        for (const steered of pending) agent.emitForTest({type: 'message_end', message: steered});
+        await (agent.options?.prepareRequest as any)?.({context: {messages: agent.state.messages, tools: []}}, undefined);
+        agent.emitForTest({type: 'turn_end', message});
+        expect(await (agent.options?.finishTurn as any)({message, toolResults: []})).toEqual({action: 'end'});
+        return [message];
+      };
+      const result = await runWithChannel(channel, {
+        runtime: typedRuntime({trace, env: {AGENT_QUICK_MAX_TURNS: '2'}}),
+      });
+      takeFinalizationContext(result)?.dispose();
+      expect(channel.receipts()[0]).toMatchObject({state: 'delivered'});
+      const closeoutPrompt = (piClassifierCalls[piClassifierCalls.length - 1] as any).context.messages[0].content;
+      expect(closeoutPrompt).toContain('mention the 23 ms figure');
+    });
+
+    it('still carries delivered supplements into the closeout prompt when the closeout template is missing', async () => {
+      passVerification();
+      const trace = createFakeTraceProcessorService();
+      trace.query.mockResolvedValue({columns: ['duration_ms'], rows: [{duration_ms: 23}], durationMs: 1});
+      piClassifierResponses.push(
+        classifierReply(piClassifierDecision), classifierReply(supplementDecision),
+        {role: 'assistant', stopReason: 'stop', content: [{type: 'text', text: 'Observed 23 ms.'}]},
+      );
+      const realRender = localizedStrategyTemplate.renderRequiredLocalizedStrategyTemplate;
+      const render = jest.spyOn(localizedStrategyTemplate, 'renderRequiredLocalizedStrategyTemplate')
+        .mockImplementation((name, language, vars) => {
+          if (name === 'prompt-run-supplement-closeout') throw new Error('Required strategy template is missing');
+          return realRender(name, language, vars);
+        });
+      const channel = new RunSupplementChannel({runId: 'run-closeout-fallback'});
+      FakePiAgent.promptHandler = async agent => {
+        const sql = agent.state.tools.find((tool: any) => tool.name === 'execute_sql') as any;
+        await sql.execute('closeout-evidence', {sql: 'SELECT 23 AS duration_ms'});
+        channel.submit({idempotencyKey: 'key-1', text: 'keep this note'});
+        await flushAsync();
+        for (const steered of agent.drainSteeringForTest()) agent.emitForTest({type: 'message_end', message: steered});
+        const message = toolTurn();
+        agent.emitForTest({type: 'turn_end', message});
+        await (agent.options?.finishTurn as any)({message, toolResults: []});
+        return [message];
+      };
+      try {
+        const result = await runWithChannel(channel, {runtime: typedRuntime({trace, env: {AGENT_QUICK_MAX_TURNS: '2'}})});
+        takeFinalizationContext(result)?.dispose();
+      } finally { render.mockRestore(); }
+      const closeoutPrompt = (piClassifierCalls[piClassifierCalls.length - 1] as any).context.messages[0].content;
+      expect(closeoutPrompt).toContain('keep this note');
+    });
+
+    it('aborts an in-flight classification when the window closes, so no provider call outlives it', async () => {
+      passVerification();
+      const verdict = createDeferred<Record<string, unknown>>();
+      piClassifierResponses.push(classifierReply(piClassifierDecision), verdict.promise as any);
+      const channel = new RunSupplementChannel({runId: 'run-classification-abort'});
+      let aborted: boolean | undefined;
+      FakePiAgent.promptHandler = async () => {
+        channel.submit({idempotencyKey: 'key-1', text: 'still classifying'});
+        await flushAsync();
+        const call = piClassifierCalls[piClassifierCalls.length - 1] as any;
+        expect(call.options.signal.aborted).toBe(false);
+        channel.closeAcquisition('window_closed');
+        aborted = call.options.signal.aborted;
+        verdict.resolve(classifierReply(supplementDecision));
+        return [answer('done')];
+      };
+      takeFinalizationContext(await runWithChannel(channel))?.dispose();
+      expect(aborted).toBe(true);
+      expect(channel.receipts()[0]).toMatchObject({state: 'not_applied', reason: 'window_closed'});
+    });
+
+    it('settles queued supplements as run_stopped when the run is aborted', async () => {
+      passVerification();
+      piClassifierResponses.push(classifierReply(piClassifierDecision), classifierReply(supplementDecision));
+      const runId = 'run-abort';
+      const channel = new RunSupplementChannel({runId});
+      const never = createDeferred<unknown[]>();
+      const entered = createDeferred<void>();
+      FakePiAgent.promptHandler = async () => {
+        channel.submit({idempotencyKey: 'key-1', text: 'abort me'});
+        await flushAsync();
+        // An aborted turn is a hard exit; it must not relabel the queued supplement as window_closed.
+        await (FakePiAgent.instances[FakePiAgent.instances.length - 1].options?.finishTurn as any)({
+          message: {role: 'assistant', stopReason: 'aborted', content: []}, toolResults: []});
+        expect(channel.receipts()[0].state).toBe('queued');
+        entered.resolve();
+        return never.promise;
+      };
+      const runtime = typedRuntime();
+      const running = runWithChannel(channel, {runtime});
+      await entered.promise;
+      expect(channel.receipts()[0].state).toBe('queued');
+      await runtime.abortSession(runId);
+      never.resolve([answer('late')]);
+      await running.catch(() => undefined);
+      expect(channel.receipts()[0]).toMatchObject({state: 'not_applied', reason: 'run_stopped'});
+    });
+
+    it('reports the run as unsupported when the loaded module cannot steer', async () => {
+      passVerification();
+      class ModuleWithoutSteer extends FakePiAgent {
+        override steer = undefined as any;
+      }
+      const channel = new RunSupplementChannel({runId: 'run-no-steer'});
+      const runtime = typedRuntime({loader: async () => ({Agent: ModuleWithoutSteer})});
+      FakePiAgent.promptHandler = async () => [answer('done')];
+      takeFinalizationContext(await runWithChannel(channel, {runtime}))?.dispose();
+      expect(channel.isUnsupported).toBe(true);
+      expect(channel.submit({idempotencyKey: 'key-2', text: 'late'})).toEqual({status: 'unsupported'});
+    });
+
+    it('leaves the request unchanged when no channel is issued', async () => {
+      passVerification();
+      FakePiAgent.promptHandler = async () => [answer('done')];
+      const result = await typedRuntime().analyze('question', 'run-no-channel', 'trace-pi',
+        {analysisMode: 'fast', runId: 'run-no-channel'});
+      takeFinalizationContext(result)?.dispose();
+      expect(FakePiAgent.instances[0].options?.steeringMode).toBeUndefined();
+      expect(FakePiAgent.instances[0].state.messages.some((m: any) => m.role === 'user')).toBe(false);
+    });
+  });
+
+});
+
+describe('Pi catalog model references', () => {
+  const reference = {providers: ['zai-coding-cn', 'zai'], id: 'glm-5.3-flash', baseUrl: 'https://open.bigmodel.cn/api/paas/v4'};
+
+  it('parses a catalog reference into an attribution-only model and keeps credential fields', () => {
+    const config = parsePiAgentCoreModelConfig(JSON.stringify({catalog: reference, apiKeyEnv: 'ZAI_CODING_CN_API_KEY',
+      thinkingLevel: 'low'}));
+    expect(config.catalog).toEqual(reference);
+    expect(config.model).toEqual({id: 'glm-5.3-flash', baseUrl: reference.baseUrl});
+    expect(config).toMatchObject({apiKeyEnv: 'ZAI_CODING_CN_API_KEY', thinkingLevel: 'low'});
+  });
+
+  it.each([
+    [{catalog: reference, id: 'glm-5.3-flash'}, 'must not combine catalog'],
+    [{catalog: {...reference, providers: []}}, 'builtin provider ids'],
+    [{catalog: {...reference, providers: ['Bad Id']}}, 'builtin provider ids'],
+    [{catalog: {...reference, id: ''}}, 'non-empty'],
+    [{catalog: {...reference, baseUrl: 'ftp://x'}}, 'HTTP(S)'],
+    [{catalog: {...reference, baseUrl: 'https://user:pw@host'}}, 'credential-free'],
+    [{catalog: {...reference, extra: true}}, 'unknown fields'],
+  ])('rejects an invalid catalog reference %j', (json, message) => {
+    expect(() => parsePiAgentCoreModelConfig(JSON.stringify(json))).toThrow(message);
+  });
+
+  it('pins the key env, a rotated key and the installed SDK version in the runtime fingerprint', () => {
+    const modelJson = JSON.stringify({catalog: reference, apiKeyEnv: 'ZAI_CODING_CN_API_KEY'});
+    const first = piRuntimeFingerprintInput({SMARTPERFETTO_PI_AGENT_CORE_MODEL_JSON: modelJson, ZAI_CODING_CN_API_KEY: 'k1'});
+    const rotated = piRuntimeFingerprintInput({SMARTPERFETTO_PI_AGENT_CORE_MODEL_JSON: modelJson, ZAI_CODING_CN_API_KEY: 'k2'});
+    expect(first.entries).toContainEqual(['env:ZAI_CODING_CN_API_KEY', 'k1']);
+    expect(first.entries).toContainEqual(['sdk:@earendil-works/pi-ai', installedPiAiVersion()]);
+    expect(installedPiAiVersion()).toMatch(/^\d+\.\d+\.\d+/);
+    expect(rotated.entries).not.toEqual(first.entries);
+  });
+
+  it('resolves the first listed builtin provider that has the model and keeps the configured endpoint', async () => {
+    const models: Record<string, Record<string, Record<string, unknown>>> = {
+      zai: {'glm-5.3-flash': {id: 'glm-5.3-flash', provider: 'zai', baseUrl: 'https://api.z.ai'}},
+      'zai-coding-cn': {'glm-5.3-flash': {id: 'glm-5.3-flash', provider: 'zai-coding-cn', baseUrl: 'https://coding'}},
+    };
+    const loader = jest.fn(async (_specifier: string) => ({
+      getBuiltinModel: (provider: string, id: string) => models[provider]?.[id],
+    }));
+    await expect(resolvePiCatalogModel(reference, loader)).resolves.toEqual({id: 'glm-5.3-flash',
+      provider: 'zai-coding-cn', baseUrl: reference.baseUrl});
+    expect(loader).toHaveBeenCalledWith('@earendil-works/pi-ai/providers/all');
+    await expect(resolvePiCatalogModel({providers: ['zai'], id: 'glm-4.7-flash'}, loader))
+      .rejects.toThrow('Pi catalog has no model glm-4.7-flash under zai');
+  });
+});
+
+describe('piRunThinkingLevel', () => {
+  const gateway = {thinkingLevel: 'low', runThinkingFollowsScene: true} as const;
+
+  it('keeps the authored level on every other route', () => {
+    expect(piRunThinkingLevel({thinkingLevel: 'high'}, true, 'anr')).toBe('high');
+    expect(piRunThinkingLevel({thinkingLevel: undefined}, false, 'anr')).toBe('off');
+  });
+
+  it('follows the budget and the scene strategy on a gateway', () => {
+    expect(piRunThinkingLevel(gateway, true, 'general')).toBe('low');
+    expect(piRunThinkingLevel(gateway, false, 'anr')).toBe('medium');
+    expect(piRunThinkingLevel(gateway, false, 'general')).toBe('high');
+    expect(piRunThinkingLevel(gateway, false, 'not-a-scene' as never)).toBe('high');
+  });
+
+  it('lets an operator override a full run but not a quick one', () => {
+    expect(piRunThinkingLevel(gateway, false, 'general', 'low')).toBe('low');
+    expect(piRunThinkingLevel(gateway, false, 'anr', 'max')).toBe('high');
+    expect(piRunThinkingLevel(gateway, true, 'anr', 'high')).toBe('low');
+  });
+
+  it('keeps the scene effort for an unrecognized override', () => {
+    expect(piRunThinkingLevel(gateway, false, 'anr', 'banana')).toBe('medium');
+    expect(piRunThinkingLevel(gateway, false, 'general', ' LOW ')).toBe('low');
+  });
+});
+
+describe('piContextNearlyFull', () => {
+  const usage = (input: number, output = 0) => ({usage: {input, output, cacheRead: 0, cacheWrite: 0, totalTokens: input + output} as never});
+
+  it('stops acquisition once the reserve no longer fits', () => {
+    expect(piContextNearlyFull(usage(90_000, 1_000), 128_000)).toBe(false);
+    expect(piContextNearlyFull(usage(111_616), 128_000)).toBe(true);
+    expect(piContextNearlyFull(usage(110_000, 1_616), 128_000)).toBe(true);
+  });
+
+  it('never fires without a window or usage', () => {
+    expect(piContextNearlyFull(usage(500_000), 0)).toBe(false);
+    expect(piContextNearlyFull({}, 128_000)).toBe(false);
+  });
+});
+
+describe('resolvePiRuntimeTimeouts', () => {
+  it('multiplies the per-turn estimate by the effective turn limit, under the operator cap', () => {
+    expect(resolvePiRuntimeTimeouts({AGENT_FULL_PER_TURN_MS: '1000', AGENT_MAX_TURNS: '20'}).requestTimeoutMs).toBe(20_000);
+    expect(resolvePiRuntimeTimeouts({AGENT_FULL_PER_TURN_MS: '120000', AGENT_FULL_REQUEST_TIMEOUT_MS: '3600000'}).requestTimeoutMs).toBe(3_600_000);
+    expect(resolvePiRuntimeTimeouts({AGENT_FULL_PER_TURN_MS: '120000'}).requestTimeoutMs).toBe(100 * 120_000);
+  });
+
+  it('configures stream idle independently from the overall request deadline', () => {
+    expect(resolvePiRuntimeTimeouts({})).toMatchObject({streamIdleTimeoutMs: 300_000, requestTimeoutMs: 0});
+    expect(resolvePiRuntimeTimeouts({[PI_AGENT_CORE_STREAM_IDLE_TIMEOUT_MS_ENV]: '450000',
+      AGENT_STREAM_IDLE_TIMEOUT_MS: '600000', [PI_AGENT_CORE_REQUEST_TIMEOUT_MS_ENV]: '900000'}))
+      .toMatchObject({streamIdleTimeoutMs: 450_000, requestTimeoutMs: 900_000});
+    expect(resolvePiRuntimeTimeouts({[PI_AGENT_CORE_STREAM_IDLE_TIMEOUT_MS_ENV]: '-1', AGENT_STREAM_IDLE_TIMEOUT_MS: '600000'}))
+      .toMatchObject({streamIdleTimeoutMs: 600_000, requestTimeoutMs: 0});
+  });
+
+  it('keeps the operator deadline without a per-turn estimate', () => {
+    expect(resolvePiRuntimeTimeouts({AGENT_FULL_REQUEST_TIMEOUT_MS: '7000'}).requestTimeoutMs).toBe(7_000);
+  });
 });

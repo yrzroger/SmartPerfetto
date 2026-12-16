@@ -1,6 +1,7 @@
 module.exports = {
   preset: 'ts-jest',
   testEnvironment: 'node',
+  setupFilesAfterEnv: ['<rootDir>/tests/setup/memoryIsolation.cjs'],
   roots: ['<rootDir>/src', '<rootDir>/tests'],
   // __tests__ also contains imported helpers; select actual suite filenames.
   testMatch: [
@@ -18,7 +19,7 @@ module.exports = {
     '^.+\.ts$': 'ts-jest',
   },
   moduleNameMapper: {
-    '^@anthropic-ai/claude-agent-sdk$': '<rootDir>/src/agentv3/__mocks__/claude-agent-sdk.ts',
+    '^@anthropic-ai/claude-agent-sdk$': '<rootDir>/src/agentRuntime/engines/claude/__mocks__/claude-agent-sdk.ts',
   },
   collectCoverageFrom: [
     'src/**/*.ts',

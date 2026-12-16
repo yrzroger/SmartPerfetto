@@ -3,6 +3,7 @@
 // This file is part of SmartPerfetto. See LICENSE for details.
 
 import {randomUUID} from 'crypto';
+import {withMemoryEvaluationSnapshot} from './memoryEvaluationContext';
 
 import type {
   AnalysisResult,
@@ -10,8 +11,12 @@ import type {
 } from '../../agent/core/orchestratorTypes';
 import type {StreamingUpdate} from '../../agent/types';
 import {createAgentOrchestrator} from '../../agentRuntime';
+import {
+  isRecordedProductionRuntimeKind,
+  type RecordedProductionRuntimeKind,
+  type RecordedRuntimeKind,
+} from '../../agentRuntime/runtimeKinds';
 import {parseOutputLanguage} from '../../agentv3/outputLanguage';
-import {assessFinalReportContractCompleteness} from '../finalReportContractGate';
 import type {ProviderService} from '../providerManager/providerService';
 import type {ProviderScope} from '../providerManager/types';
 import type {TraceProcessorService} from '../traceProcessorService';
@@ -100,6 +105,17 @@ import {
   canonicalJsonString,
 } from './canonicalJson';
 import type {EvalCaseStore} from './evalCaseStore';
+
+
+/**
+ * The pinned label the replay's manifest records. A production label (even a
+ * removed engine's) replays on the effective runtime; an experimental label
+ * never had a production pin, so its baseline is stale.
+ */
+function productionPinnedRuntimeLabel(runtime: RecordedRuntimeKind): RecordedProductionRuntimeKind {
+  if (!isRecordedProductionRuntimeKind(runtime)) throw new Error('evaluation_baseline_runtime_retired');
+  return runtime;
+}
 
 export interface EvaluationReplayRolePlan {
   roleVariant: EvaluationRoleVariantV1;
@@ -203,6 +219,8 @@ export function assertRolePlan(
       ? roleRefs.materializedRefs.filter(ref => selectedKeys.has(refKey(ref)))
       : [];
   const expectedObservedKeys = new Set(expectedObserved.map(refKey));
+  const optionalObserved = plan.roleVariant.memorySelection ? expectedObserved : [];
+  const requiredObserved = plan.roleVariant.memorySelection ? [] : expectedObserved;
   const expectedForbidden = roleRefs.treatmentNamespaceRefs.filter(
     ref => !expectedObservedKeys.has(refKey(ref)),
   );
@@ -228,12 +246,14 @@ export function assertRolePlan(
       !== canonicalJsonString(
         plan.injectionContract.reservedTreatmentNamespace,
       )
-    || canonicalJsonString(expectedObserved.map(refKey))
+    || canonicalJsonString(requiredObserved.map(refKey))
       !== canonicalJsonString(
         plan.injectionContract.expectedObservedRefs.map(
           entry => refKey(entry.ref),
         ),
       )
+    || canonicalJsonString(optionalObserved.map(refKey))
+      !== canonicalJsonString((plan.injectionContract.optionalObservedRefs ?? []).map(entry => refKey(entry.ref)))
     || canonicalJsonString(expectedForbidden.map(refKey))
       !== canonicalJsonString(
         plan.injectionContract.forbiddenObservedRefs.map(refKey),
@@ -497,7 +517,7 @@ export class OrchestratorReplayExecutor implements ReplayExecutor {
       runId: randomUUID(),
       sessionId: randomUUID(),
       scope: replay.evalCase.scope,
-      runtime: replay.pinned.runtime,
+      runtime: productionPinnedRuntimeLabel(replay.pinned.runtime),
       providerId: replay.pinned.providerId,
       providerSnapshotHash: environmentStart.providerSnapshotHash,
       ...(replay.pinned.model ? {model: replay.pinned.model} : {}),
@@ -680,10 +700,13 @@ export class OrchestratorReplayExecutor implements ReplayExecutor {
       return await withEvaluationInjectionContext({
         contract: rolePlan.injectionContract,
       }, () => {
-        const runWithRole = (callback: () => Promise<ReplayExecutorResult>) =>
-          replay.role === 'candidate'
+        const runWithRole = (callback: () => Promise<ReplayExecutorResult>) => {
+          const run = () => replay.role === 'candidate'
             ? withEvaluationRoleVariant(rolePlan.roleVariant, callback)
             : callback();
+          const memory = rolePlan.roleVariant.memorySelection;
+          return memory ? withMemoryEvaluationSnapshot(memory, run) : run();
+        };
         return runWithRole(() => withRunManifestLifecycle(
             lifecycle,
             async () => {
@@ -736,12 +759,8 @@ export class OrchestratorReplayExecutor implements ReplayExecutor {
               ?? preparedVerification.claimVerificationResult;
             const claimSupport = result.claimSupport
               ?? preparedVerification.claimSupport;
-            const reportContractPass =
-              invalidDataEnvelopeCount === 0
-              && !assessFinalReportContractCompleteness({
-                conclusion: result.conclusion,
-                query: replay.evalCase.query,
-              });
+            // No report-coverage gate exists; only the replay's own envelopes can fail it.
+            const reportContractPass = invalidDataEnvelopeCount === 0;
             const exposureReceipt = sealEvaluationExposureReceipt();
             if (result.success && result.rounds === 0) {
               recordEvaluationFirstOutputNotApplicable();

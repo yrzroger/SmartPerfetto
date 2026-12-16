@@ -9,20 +9,15 @@ import { spawnSync } from 'child_process';
 import {
   resolveAgentRuntimeSelection,
   resolveAgentRuntimeSelectionForDiagnostics,
-  type BackendAgentRuntimeKind,
   type RuntimeSelection,
 } from '../../agentRuntime/runtimeSelection';
 import {
   getRuntimeDiagnostics,
 } from '../../agentRuntime/runtimeDiagnostics';
+import { runtimeDeprecationNotices } from '../../agentRuntime/legacyRuntimeFallback';
 import type { RuntimeDiagnosticsPayload } from '../../agentRuntime/runtimeDescriptorTypes';
-import {
-  EXPERIMENTAL_OPENCODE_RUNTIME_KIND,
-  EXPERIMENTAL_PI_AGENT_CORE_RUNTIME_KIND,
-  OPENCODE_RUNTIME_KIND,
-  PI_AGENT_CORE_RUNTIME_KIND,
-  QODER_AGENT_RUNTIME_KIND,
-} from '../../agentRuntime/runtimeKinds';
+import type { RecordedRuntimeKind } from '../../agentRuntime/runtimeKinds';
+import { PI_AGENT_CORE_RUNTIME_KIND } from '../../agentRuntime/runtimeKinds';
 import { hasOpenAICredentials } from '../../agentOpenAI/openAiConfig';
 import { getTraceProcessorPath } from '../../services/workingTraceProcessor';
 import { getProviderService } from '../../services/providerManager';
@@ -43,7 +38,7 @@ export interface RuntimeGuardResult {
 
 export interface RuntimeGuardOptions {
   providerId?: string | null;
-  runtimeOverride?: BackendAgentRuntimeKind;
+  runtimeOverride?: RecordedRuntimeKind;
   aiFeature?: AiCapabilityFeature;
 }
 
@@ -59,7 +54,7 @@ function chosenSdkBinaryPath(sdkBinary: unknown): string | undefined {
 
 function buildSqliteNativeCheck(): DoctorCheck {
   try {
-    const Database = require('better-sqlite3') as typeof import('better-sqlite3');
+    const Database = (require('../../services/sqliteDatabase') as typeof import('../../services/sqliteDatabase')).default;
     const database = new Database(':memory:');
     try {
       const row = database.prepare('SELECT 1 AS value').get() as {value: number} | undefined;
@@ -78,10 +73,29 @@ function buildSqliteNativeCheck(): DoctorCheck {
       name: 'sqlite_native',
       ok: false,
       status: 'error',
-      message: 'SQLite native binding is unavailable. Review dependency installation scripts and rebuild under Node.js 24; see docs/reference/cli.md.',
+      message: 'SQLite native binding is unavailable on this platform. Use Node.js 24 on a supported platform, or rebuild better-sqlite3; see docs/reference/cli.md.',
       details: {error: error instanceof Error ? error.message : String(error)},
     };
   }
+}
+
+const PI_SETUP_HINT =
+  'Configure an active provider (any template or custom), set the Anthropic/OpenAI/Bedrock/Vertex env your endpoint uses, ' +
+  'or set SMARTPERFETTO_PI_AGENT_CORE_MODEL_JSON.';
+
+function piSetupHint(diagnostics: RuntimeDiagnosticsPayload): string {
+  return typeof diagnostics.modelUnavailableReason === 'string' && typeof diagnostics.configHint === 'string'
+    ? diagnostics.configHint
+    : PI_SETUP_HINT;
+}
+
+function runtimeNotReadyError(problem: string, remedy: string): Error {
+  return new Error([
+    problem,
+    remedy,
+    providerConfigurationHelp(parseOutputLanguage(process.env.SMARTPERFETTO_OUTPUT_LANGUAGE), 'cli'),
+    'Run `smp doctor --format text` for the resolved runtime and provider details.',
+  ].join(' '));
 }
 
 export function assertAnalysisRuntimeReady(options: RuntimeGuardOptions = {}): RuntimeGuardResult {
@@ -92,38 +106,18 @@ export function assertAnalysisRuntimeReady(options: RuntimeGuardOptions = {}): R
 
   if (selection.kind === 'openai-agents-sdk') {
     if (!hasOpenAICredentials(providerId)) {
-      throw new Error(
-        [
-          'OpenAI runtime is selected but no usable OpenAI-compatible credentials were found.',
-          'Set OPENAI_API_KEY, configure an active OpenAI/Ollama provider, or use a localhost OpenAI-compatible endpoint.',
-          providerConfigurationHelp(parseOutputLanguage(process.env.SMARTPERFETTO_OUTPUT_LANGUAGE), 'cli'),
-          'Run `smp doctor --format text` for the resolved runtime and provider details.',
-        ].join(' '),
+      throw runtimeNotReadyError(
+        'OpenAI runtime is selected but no usable OpenAI-compatible credentials were found.',
+        'Set OPENAI_API_KEY, configure an active OpenAI/Ollama provider, or use a localhost OpenAI-compatible endpoint.',
       );
     }
     return { selection, diagnostics };
   }
 
-  if (
-    selection.kind === EXPERIMENTAL_PI_AGENT_CORE_RUNTIME_KIND ||
-    selection.kind === PI_AGENT_CORE_RUNTIME_KIND
-  ) {
-    return { selection, diagnostics };
-  }
-
-  if (selection.kind === EXPERIMENTAL_OPENCODE_RUNTIME_KIND || selection.kind === OPENCODE_RUNTIME_KIND) {
-    return { selection, diagnostics };
-  }
-
-  if (selection.kind === QODER_AGENT_RUNTIME_KIND) {
-    if (diagnostics.sdkInstalled !== true) {
-      throw new Error(
-        'Qoder Agent SDK runtime is selected but @qoder-ai/qoder-agent-sdk is not installed. Review its terms, then install the optional SDK explicitly.',
-      );
+  if (selection.kind === PI_AGENT_CORE_RUNTIME_KIND) {
+    if (diagnostics.configured !== true) {
+      throw runtimeNotReadyError('Pi Agent Core runtime is selected but no Pi model is configured.', piSetupHint(diagnostics));
     }
-    // Qoder supports an explicit PAT/CLI path or the local qodercli login.
-    // Let the SDK surface a precise authentication error when that login is
-    // unavailable instead of applying the Claude native-binary guard.
     return { selection, diagnostics };
   }
 
@@ -208,19 +202,10 @@ export function collectDoctorReport(cliHome: string): DoctorReport {
   const active = providers.find((p) => p.isActive);
   const nodeMajor = Number.parseInt(process.version.replace(/^v/, '').split('.')[0] || '0', 10);
 
-  const qoderSdkInstalled = selection.kind !== QODER_AGENT_RUNTIME_KIND ||
-    runtimeDiagnostics.sdkInstalled === true;
   // Analyses following the active provider are refused while providers.json is unreadable.
-  const runtimeConfigured = !providerStoreError && qoderSdkInstalled && (
-    runtimeDiagnostics.configured ||
-    selection.kind === QODER_AGENT_RUNTIME_KIND
-  );
+  const runtimeConfigured = !providerStoreError && runtimeDiagnostics.configured;
   const runtimeStatus: DoctorCheck['status'] = aiPolicy.aiEnabled
-    ? runtimeConfigured
-      ? runtimeDiagnostics.configured
-        ? 'ok'
-        : 'warn'
-      : 'error'
+    ? runtimeConfigured ? 'ok' : 'error'
     : 'warn';
   const runtimeOk = aiPolicy.aiEnabled ? runtimeConfigured : true;
   const runtimeMessage = aiPolicy.aiEnabled
@@ -228,21 +213,14 @@ export function collectDoctorReport(cliHome: string): DoctorReport {
       ? providerStoreError.message
       : runtimeDiagnostics.configured
       ? `${selection.kind} credentials/configuration detected`
-      : selection.kind === QODER_AGENT_RUNTIME_KIND && !qoderSdkInstalled
-        ? 'Qoder Agent SDK is not installed; review its terms and install the optional SDK explicitly'
-        : selection.kind === 'claude-agent-sdk'
+      : selection.kind === 'claude-agent-sdk'
         ? 'Claude SDK has no configured credentials.'
-        : selection.kind === QODER_AGENT_RUNTIME_KIND
-          ? 'Qoder SDK has no explicit PAT or CLI path; local qodercli login fallback will be used if available'
-        : selection.kind === PI_AGENT_CORE_RUNTIME_KIND ||
-            selection.kind === EXPERIMENTAL_PI_AGENT_CORE_RUNTIME_KIND
-          ? 'Pi agent-core runtime needs SMARTPERFETTO_PI_AGENT_CORE_MODEL_JSON or a configured custom provider'
-          : selection.kind === EXPERIMENTAL_OPENCODE_RUNTIME_KIND ||
-            selection.kind === OPENCODE_RUNTIME_KIND
-            ? 'OpenCode runtime needs @opencode-ai/sdk and opencode-ai available, plus OpenAI-compatible model configuration'
-            : 'OpenAI runtime needs OPENAI_API_KEY or a localhost/OpenAI-compatible provider'
+        : selection.kind === PI_AGENT_CORE_RUNTIME_KIND
+          ? piSetupHint(runtimeDiagnostics)
+          : 'OpenAI runtime needs OPENAI_API_KEY or a localhost/OpenAI-compatible provider'
     : 'AI is disabled; runtime credentials are not required for deterministic CLI flows';
 
+  const deprecationNotices = runtimeDeprecationNotices();
   const checks: DoctorCheck[] = [
     {
       name: 'node',
@@ -269,8 +247,7 @@ export function collectDoctorReport(cliHome: string): DoctorReport {
       status: runtimeStatus,
       message: aiPolicy.aiEnabled &&
         !providerStoreError &&
-        !runtimeDiagnostics.configured &&
-        selection.kind !== QODER_AGENT_RUNTIME_KIND
+        !runtimeDiagnostics.configured
         ? `${runtimeMessage} ${providerConfigurationHelp(parseOutputLanguage(process.env.SMARTPERFETTO_OUTPUT_LANGUAGE), 'cli')}`
         : runtimeMessage,
       details: {
@@ -280,6 +257,14 @@ export function collectDoctorReport(cliHome: string): DoctorReport {
         ...(providerStoreError ? {code: providerStoreError.code} : {}),
       },
     },
+    ...(deprecationNotices.length > 0
+      ? [{
+          name: 'runtime_deprecation',
+          ok: true,
+          status: 'warn' as const,
+          message: deprecationNotices.join(' '),
+        }]
+      : []),
     ...(aiPolicy.aiEnabled && selection.kind === 'claude-agent-sdk'
       ? [buildClaudeSdkBinaryCheck(runtimeDiagnostics.sdkBinary)]
       : []),

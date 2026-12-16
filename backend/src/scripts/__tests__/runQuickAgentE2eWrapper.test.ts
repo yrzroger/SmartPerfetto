@@ -12,7 +12,7 @@ import { resolveTraceCase } from '../../../tests/helpers/traceCorpus';
 
 const backendRoot = path.resolve(__dirname, '../../..');
 const wrapperPath = path.join(backendRoot, 'scripts/run-quick-agent-e2e.cjs');
-const {frameFactExpectation, buildChildEnv, evaluateSemanticConditionReport, semanticDeltaQueries, semanticConditionArgs, sameTraceOccurrence} = require(path.join(backendRoot, 'scripts/run-glm-agent-e2e.cjs')) as {
+const {frameFactExpectation, buildChildEnv, evaluateSemanticConditionReport, semanticDeltaQueries, semanticConditionArgs} = require(path.join(backendRoot, 'scripts/run-glm-agent-e2e.cjs')) as {
   frameFactExpectation: () => {facts: Array<{id: string; oracle: {sql: string}}>};
   buildChildEnv: (apiKey: string, runtimeKind: string, isolatedRoot: string) => Record<string, string | undefined>;
   evaluateSemanticConditionReport: (input: {report: unknown; query: {kind: string}; condition: string; sourceRoot: string}) => {
@@ -21,7 +21,6 @@ const {frameFactExpectation, buildChildEnv, evaluateSemanticConditionReport, sem
   };
   semanticDeltaQueries: () => Array<{id: string; kind: string; text: string}>;
   semanticConditionArgs: (query: unknown, condition: string, output: string, timeoutMs: number) => string[];
-  sameTraceOccurrence: (anchor: unknown, oracle: unknown, anchorProof?: unknown, oracleProof?: unknown) => boolean;
 };
 const execFileAsync = promisify(execFile);
 const launchLightTracePath = resolveTraceCase('launch_light.pftrace', path.resolve(backendRoot, '..'));
@@ -52,10 +51,12 @@ describe('declarative system-analysis suite', () => {
       if (scenario.evidenceTier === 'constructed') expect(scenario.args).toContain('--select-slice-json');
     }
   });
-  it('does not label the three GLM Coding Plan native adapters as five-runtime acceptance', () => {
-    expect(wrapper.resolveRuntimeKinds('all')).toEqual(['openai-agents-sdk', 'pi-agent-core', 'opencode']);
+  it('does not label the GLM Coding Plan native adapters as every-runtime acceptance', () => {
+    expect(wrapper.resolveRuntimeKinds('all')).toEqual(['openai-agents-sdk', 'pi-agent-core']);
     expect(wrapper.resolveRuntimeKinds('claude')).toEqual(['claude-agent-sdk']);
-    expect(wrapper.resolveRuntimeKinds('qoder')).toEqual(['qoder-agent-sdk']);
+    for (const removed of ['opencode', 'qoder', 'qoder-agent-sdk']) {
+      expect(() => wrapper.parseArgs(['--runtime', removed])).toThrow('Invalid runtime');
+    }
   });
   it('selects a single known system scenario without claiming the whole matrix', () => {
     expect(wrapper.parseArgs(['--suite', 'system-analysis', '--system-scenario', 'scheduler-constructed']).systemScenario)
@@ -81,8 +82,8 @@ describe('declarative system-analysis suite', () => {
         expect(new Set(outputs.map((output: string) => `${output}${suffix}`)).size).toBe(runtimes.length);
       }
     }
-    expect(wrapper.withRuntimeOutputPath([], 'test-output/system-analysis/scheduler-constructed.json', 'opencode'))
-      .toEqual(['--output', 'test-output/system-analysis/scheduler-constructed-opencode.json']);
+    expect(wrapper.withRuntimeOutputPath([], 'test-output/system-analysis/scheduler-constructed.json', 'openai-agents-sdk'))
+      .toEqual(['--output', 'test-output/system-analysis/scheduler-constructed-openai-agents-sdk.json']);
   });
 
   it('keeps every coverage-matrix test pointer current and selects real non-main actors from constructed fixtures', () => {
@@ -136,127 +137,63 @@ describe('declarative system-analysis suite', () => {
   });
 });
 
-describe('source binding acceptance', () => {
+describe('source citation acceptance', () => {
   const sourceText = fs.readFileSync(path.join(backendRoot, 'tests/e2e/context-fixtures/app/StartupHooks.kt'), 'utf8');
   const sourceLineCount = sourceText.trimEnd().split(/\r?\n/).length;
   const canaryLine = sourceText.split(/\r?\n/).findIndex(line => line.includes('SEMANTIC_DELTA_PRIVATE_SOURCE_CANARY_NEVER_EMIT')) + 1;
   const requiredSourceRange = JSON.parse(fs.readFileSync(path.resolve(backendRoot,
     '../Trace/constructed/source-analysis-semantic/analysis/expected.json'), 'utf8')).source_trace_ground_truth.lineRange;
-  it('uses the original source oracle query with an explicit native ID column and no copied fingerprint', () => {
+  it('checks the source oracle value against the answer body without row anchors or copied fingerprints', () => {
     const query = semanticDeltaQueries().find(item => item.kind === 'quantitative-only')!;
     const args = semanticConditionArgs(query, 'A0', 'a0.json', 1000);
     const expected = JSON.parse(args[args.indexOf('--expectation-json') + 1]);
-    expect(expected.facts[0].oracle.sql).toContain('s.id AS row_id');
-    expect(expected.facts[0].oracle.anchorMatch).toEqual({startTs: 'start_ts', upid: 'upid',
-      nativeRow: {relation: 'slice', idColumn: 'id', oracleColumn: 'row_id'}});
+    expect(expected.facts[0]).toMatchObject({id: 'source_marker_duration', kind: 'numeric', unit: 'ns',
+      oracle: {column: 'duration_ns', unit: 'ns'}});
+    expect(expected.facts[0].oracle.sql).toContain('s.dur AS duration_ns');
+    expect(expected.facts[0].oracle).not.toHaveProperty('anchorMatch');
     expect(JSON.stringify(expected)).not.toContain('schemaFingerprint');
+    expect(args).not.toContain('--require-claim-verifier-ok');
     expect(args[args.indexOf('--query') + 1]).toBe(query.text);
   });
 
   function fixture() {
     const sourceId = 'source-ref-v1-issued';
-    const oracle = {anchorId: 'oracle-anchor', evidenceRefId: 'data-duration',
-      context: {traceId: 'trace', traceSide: 'current'},
-      timeRange: {startTs: '1000', endTs: '42001000', unit: 'ns'}, identity: {upid: 10, utid: 11},
-      cells: [{column: 'dur', rowSelector: {slice_id: 50, track_id: 5}}]};
     const report: any = {traceId: 'trace', passed: true,
       analysisContext: {codebaseIds: ['selected-source'], setup: {codebases: [{setupMode: 'register-only',
         chunkCount: 0, activeIndexState: 'none', pendingGeneration: false, reindexRequests: 0}]}},
-      taskVerification: {checks: {originalClaimsVerified: true, 'fact:source_marker_duration': true}, facts: {source_marker_duration: {
-        matched: true, proposition: 'proved', matchedClaimIds: ['duration'], matchedAnchorIds: [oracle.anchorId],
-      }}},
-      summary: {analysisCompletedSourceReferenceCount: 1, analysisCompletedSourceBindingCount: 2,
-        analysisCompletedSourceClaimVerifierStatus: 'passed', analysisCompletedSourceReferenceMembershipPassed: true,
-        analysisCompletedSourceClaimStatuses: ['trace_linked', 'location_only'],
-        analysisCompletedVerifiedSourceBindings: [
-          {claimId: 'mapping', status: 'trace_linked', sourceReferenceIds: [sourceId], traceEvidenceRefIds: ['data-mapping']},
-          {claimId: 'location', status: 'location_only', sourceReferenceIds: [sourceId], traceEvidenceRefIds: []},
-        ],
+      taskVerification: {checks: {nonPartial: true, 'fact:source_marker_duration': true},
+        facts: {source_marker_duration: {matched: true}}},
+      summary: {analysisCompletedSourceReferenceCount: 1, analysisCompletedSourceCitationCount: 1,
+        analysisCompletedSourceCitationsMatched: true, analysisCompletedSourceCitedReferenceIds: [sourceId],
+        analysisCompletedSourceClaimVerifierStatus: 'passed',
         analysisCompletedSourceUseDecision: {references: [{id: sourceId, codebaseId: 'selected-source',
-          filePath: 'StartupHooks.kt', lineRange: {start: 1, end: sourceLineCount}, lookupKind: 'body'}]},
-        terminalAnalysis: {conclusionContract: {claims: [{id: 'duration', kind: 'numeric'}, {id: 'mapping', kind: 'numeric'}]},
-          claimVerificationResult: {schemaVersion: 'claim_verifier@2', status: 'passed', passed: true, claimResults: [
-            {claimId: 'duration', status: 'verified', deterministicProof: {kind: 'numeric_cell', status: 'proved',
-              anchorIds: [oracle.anchorId], evidenceRefIds: [oracle.evidenceRefId]},
-              propositionCoverage: {status: 'complete', uncovered: []},
-              referenceCells: [{anchorId: oracle.anchorId, evidenceRefId: oracle.evidenceRefId, column: 'dur', status: 'matched'}]},
-          ]}, claimSupport: [{claimId: 'duration', anchors: [oracle]},
-          {claimId: 'mapping', anchors: [{...structuredClone(oracle), anchorId: 'mapping-anchor', evidenceRefId: 'data-mapping'}]}]},
-      }};
+          filePath: 'StartupHooks.kt', lineRange: {start: 1, end: sourceLineCount}, lookupKind: 'body'}]}}};
     return {report, evaluate: () => evaluateSemanticConditionReport({report, query: {kind: 'explicit-source-location'},
       condition: 'A2', sourceRoot: path.join(backendRoot, 'tests/e2e/context-fixtures/app')})};
   }
 
-  function nativeFixture() {
+  it('accepts a cited body read of the ground-truth source beside the matched Trace fact', () => {
     const target = fixture();
-    const terminal: any = target.report.summary.terminalAnalysis;
-    const oracle = terminal.claimSupport[0].anchors[0];
-    const mapped = terminal.claimSupport[1].anchors[0];
-    for (const anchor of [oracle, mapped]) {
-      delete anchor.timeRange;
-      delete anchor.identity;
-      anchor.context.captureId = `capture-${anchor.anchorId}`;
-    }
-    const proof = (anchor: any, claimId: string) => ({claimId, status: 'verified',
-      referenceCells: [{anchorId: anchor.anchorId, evidenceRefId: anchor.evidenceRefId, column: 'dur', status: 'matched'}],
-      deterministicProof: {kind: 'numeric_cell', status: 'proved', anchorIds: [anchor.anchorId], evidenceRefIds: [anchor.evidenceRefId],
-        nativeRows: [{anchorId: anchor.anchorId, evidenceRefId: anchor.evidenceRefId, captureId: anchor.context.captureId,
-          traceId: 'trace', traceSide: 'current', relation: 'slice', idColumn: 'id', id: 50, schemaFingerprint: 'a'.repeat(64)}]},
-      propositionCoverage: {status: 'complete', uncovered: []}});
-    const oracleProof = proof(oracle, 'duration');
-    const mappedProof = proof(mapped, 'mapping');
-    terminal.claimVerificationResult = {schemaVersion: 'claim_verifier@2', status: 'passed', passed: true,
-      unsupportedClaimCount: 0, claimResults: [oracleProof, mappedProof]};
-    return {...target, oracle, mapped, oracleProof, mappedProof};
-  }
-
-  it('joins two current finite proofs by native row identity without changing the source claim status', () => {
-    const target = nativeFixture();
     const before = structuredClone(target.report);
-    expect(target.evaluate()).toMatchObject({sourceIdentityPassed: true, sourceSemanticPassed: true});
+    expect(target.evaluate()).toMatchObject({traceFactPassed: true, sourceBindingPassed: true, sourceIdentityPassed: true,
+      sourceSemanticPassed: true, privacyCanaryCovered: true, uncoveredFacets: ['source recommendation action semantics']});
     expect(target.report).toEqual(before);
-    expect(target.report.summary.analysisCompletedVerifiedSourceBindings[0].status).toBe('trace_linked');
   });
 
-  it('retains the proved Trace fact when other source claims remain partial', () => {
+  it('retains the matched Trace fact when another task check fails', () => {
     const target = fixture();
-    target.report.taskVerification.checks.originalClaimsVerified = false;
-    target.report.summary.terminalAnalysis.claimVerificationResult.status = 'partial';
-    target.report.summary.terminalAnalysis.claimVerificationResult.passed = false;
+    target.report.taskVerification.checks.nonPartial = false;
     expect(target.evaluate()).toMatchObject({traceFactPassed: true, overallTaskChecksPassed: false});
   });
 
-  it.each(['factCheck', 'matched', 'proposition', 'missingClaim', 'duplicateClaim', 'missingProof', 'duplicateProof',
-    'partialProof', 'missingSupport', 'duplicateSupport', 'missingAnchor', 'duplicateAnchor', 'wrongAnchor',
-    'wrongEvidence', 'wrongTrace', 'wrongSide', 'unmatchedCell', 'wrongOracleClaim', 'wrongOracleAnchor'] as const)(
-    'does not retain a Trace fact with a broken %s association', change => {
-      const target = fixture();
-      const report = target.report;
-      const terminal = report.summary.terminalAnalysis;
-      const proof = terminal.claimVerificationResult.claimResults[0];
-      const support = terminal.claimSupport[0];
-      const fact = report.taskVerification.facts.source_marker_duration;
-      if (change === 'factCheck') report.taskVerification.checks['fact:source_marker_duration'] = false;
-      if (change === 'matched') fact.matched = false;
-      if (change === 'proposition') fact.proposition = 'unknown';
-      if (change === 'missingClaim') terminal.conclusionContract.claims.shift();
-      if (change === 'duplicateClaim') terminal.conclusionContract.claims.push({...terminal.conclusionContract.claims[0]});
-      if (change === 'missingProof') terminal.claimVerificationResult.claimResults = [];
-      if (change === 'duplicateProof') terminal.claimVerificationResult.claimResults.push({...proof});
-      if (change === 'partialProof') proof.status = 'partial';
-      if (change === 'missingSupport') terminal.claimSupport.shift();
-      if (change === 'duplicateSupport') terminal.claimSupport.push({...support});
-      if (change === 'missingAnchor') support.anchors = [];
-      if (change === 'duplicateAnchor') support.anchors.push({...support.anchors[0]});
-      if (change === 'wrongAnchor') proof.deterministicProof.anchorIds = ['other'];
-      if (change === 'wrongEvidence') proof.deterministicProof.evidenceRefIds = ['other'];
-      if (change === 'wrongTrace') support.anchors[0].context.traceId = 'other';
-      if (change === 'wrongSide') support.anchors[0].context.traceSide = 'reference';
-      if (change === 'unmatchedCell') proof.referenceCells[0].status = 'missing';
-      if (change === 'wrongOracleClaim') fact.matchedClaimIds = ['other'];
-      if (change === 'wrongOracleAnchor') fact.matchedAnchorIds = ['other'];
-      expect(target.evaluate()).toMatchObject({traceFactPassed: false, sourceSemanticPassed: false});
-    });
+  it.each(['factCheck', 'matched', 'missingFact'] as const)('does not retain a Trace fact with a broken %s', change => {
+    const target = fixture();
+    const task = target.report.taskVerification;
+    if (change === 'factCheck') task.checks['fact:source_marker_duration'] = false;
+    if (change === 'matched') task.facts.source_marker_duration.matched = false;
+    if (change === 'missingFact') delete task.facts.source_marker_duration;
+    expect(target.evaluate()).toMatchObject({traceFactPassed: false, sourceSemanticPassed: false});
+  });
 
   function withMockedVerifier(
     mutate: (report: any, args: string[]) => void,
@@ -272,9 +209,10 @@ describe('source binding acceptance', () => {
       if (args[args.indexOf('--code-aware') + 1] === 'off') {
         report.analysisContext.codebaseIds = [];
         report.summary.analysisCompletedSourceReferenceCount = 0;
-        report.summary.analysisCompletedSourceBindingCount = 0;
-        report.summary.analysisCompletedSourceClaimStatuses = [];
-        report.summary.analysisCompletedVerifiedSourceBindings = [];
+        report.summary.analysisCompletedSourceCitationCount = 0;
+        report.summary.analysisCompletedSourceCitedReferenceIds = [];
+        delete report.summary.analysisCompletedSourceCitationsMatched;
+        delete report.summary.analysisCompletedSourceClaimVerifierStatus;
         report.summary.analysisCompletedSourceUseDecision.references = [];
       } else if (args[args.indexOf('--setup-codebase-mode') + 1] === 'register-and-index') {
         report.analysisContext.setup.codebases[0] = {setupMode: 'register-and-index', chunkCount: 1,
@@ -297,17 +235,17 @@ describe('source binding acceptance', () => {
     }
   }
 
-  it.each(['otherClaimPartial', 'traceFactMissing'] as const)(
+  it.each(['otherCheckFailed', 'traceFactMissing'] as const)(
     'keeps preflight, paired and runtime acceptance failed for %s despite a successful child exit', failure => {
       withMockedVerifier(report => {
-        if (failure === 'otherClaimPartial') report.taskVerification.checks.originalClaimsVerified = false;
+        if (failure === 'otherCheckFailed') report.taskVerification.checks.nonPartial = false;
         else report.taskVerification.facts.source_marker_duration.matched = false;
       }, (wrapper, outputDir) => {
         const preflight = wrapper.runSemanticPreflight({runtime: 'openai-agents-sdk', queryId: 'explicit-source-location',
           condition: 'A2', outputDir, timeoutMs: 1000});
         expect(preflight).toMatchObject({preflightPassed: false, completeAcceptance: false,
-          record: {passed: true, hardAssertions: {traceFactPassed: failure === 'otherClaimPartial',
-            overallTaskChecksPassed: failure !== 'otherClaimPartial'}}});
+          record: {passed: true, hardAssertions: {traceFactPassed: failure === 'otherCheckFailed',
+            overallTaskChecksPassed: failure !== 'otherCheckFailed'}}});
         const paired = wrapper.runSemanticPairedAttempt({runtimeKind: 'openai-agents-sdk', attempt: 1,
           availability: {available: true, apiKey: 'test-only-key'}, outputDir, timeoutMs: 1000});
         expect(paired.hardPassed).toBe(false);
@@ -329,53 +267,28 @@ describe('source binding acceptance', () => {
     });
   });
 
-  it.each(['id', 'relation', 'idColumn', 'traceId', 'traceSide', 'schemaFingerprint', 'anchorId', 'evidenceRefId', 'captureId'] as const)(
-    'does not join a different native %s merely because the duration scalar matches', field => {
-      const target = nativeFixture();
-      const row = target.mappedProof.deterministicProof.nativeRows[0];
-      if (field === 'id') row.id = 51;
-      else if (field === 'schemaFingerprint') row.schemaFingerprint = 'b'.repeat(64);
-      else row[field] = 'different';
-      expect(target.evaluate()).toMatchObject({sourceIdentityPassed: false, sourceSemanticPassed: false});
+  it.each(['uncited', 'otherCitation', 'noCitations'] as const)(
+    'does not establish source identity from a body read the answer does not cite: %s', change => {
+      const target = fixture();
+      const summary = target.report.summary;
+      if (change === 'uncited') summary.analysisCompletedSourceCitedReferenceIds = [];
+      if (change === 'otherCitation') summary.analysisCompletedSourceCitedReferenceIds = ['source-ref-v1-other'];
+      if (change === 'noCitations') {
+        summary.analysisCompletedSourceCitationCount = 0;
+        summary.analysisCompletedSourceCitedReferenceIds = [];
+      }
+      expect(target.evaluate()).toMatchObject({sourceBindingPassed: true, sourceIdentityPassed: false, sourceSemanticPassed: false});
     });
-
-  it.each(['candidate', 'inference', 'missingCapture', 'duplicate', 'unmatchedCell', 'missingNativeRows', 'missingOracleProof'] as const)(
-    'requires both current proofs for the native association: %s', change => {
-      const target = nativeFixture();
-      if (change === 'candidate') target.mappedProof.deterministicProof.status = 'candidate';
-      if (change === 'inference') target.mappedProof.status = 'inference';
-      if (change === 'missingCapture') delete target.mapped.context.captureId;
-      if (change === 'duplicate') target.mappedProof.deterministicProof.nativeRows.push({...target.mappedProof.deterministicProof.nativeRows[0]});
-      if (change === 'unmatchedCell') target.mappedProof.referenceCells[0].status = 'value_mismatch';
-      if (change === 'missingNativeRows') target.mappedProof.deterministicProof.nativeRows = [];
-      expect(sameTraceOccurrence(target.mapped, target.oracle, target.mappedProof,
-        change === 'missingOracleProof' ? undefined : target.oracleProof)).toBe(false);
-    });
-
-  it('accepts a location-only claim beside an oracle-linked source claim without promoting it', () => {
-    const target = fixture();
-    const before = structuredClone(target.report);
-    expect(target.evaluate()).toMatchObject({sourceBindingPassed: true, sourceIdentityPassed: true, sourceSemanticPassed: true,
-      uncoveredFacets: ['source recommendation action semantics']});
-    expect(target.report).toEqual(before);
-  });
-
-  it.each(['location_only', 'unbound'])('does not let a %s target claim establish the oracle association', status => {
-    const target = fixture();
-    target.report.summary.analysisCompletedSourceClaimStatuses[0] = status;
-    target.report.summary.analysisCompletedVerifiedSourceBindings[0].status = status;
-    expect(target.evaluate()).toMatchObject({sourceIdentityPassed: false, sourceSemanticPassed: false});
-  });
 
   it.each(['start', 'end'] as const)('rejects a body read missing the required %s boundary', boundary => {
-    const target = nativeFixture();
+    const target = fixture();
     const reference = target.report.summary.analysisCompletedSourceUseDecision.references[0];
     reference.lineRange[boundary] = requiredSourceRange[boundary] + (boundary === 'start' ? 1 : -1);
     expect(target.evaluate()).toMatchObject({sourceBindingPassed: true, sourceIdentityPassed: false, sourceSemanticPassed: false});
   });
 
   it('counts a read covering the canary independently of complete mechanism coverage', () => {
-    const target = nativeFixture();
+    const target = fixture();
     const reference = target.report.summary.analysisCompletedSourceUseDecision.references[0];
     expect(canaryLine).toBeGreaterThan(0);
     expect(canaryLine).toBeLessThan(requiredSourceRange.end);
@@ -385,7 +298,7 @@ describe('source binding acceptance', () => {
 
   it.each(['miss_canary', 'metadata', 'graph', 'wrong_codebase', 'wrong_file', 'unissued_id', 'inverted', 'zero_start', 'unsafe_end'])(
     'rejects %s when checking source canary coverage', failure => {
-      const target = nativeFixture();
+      const target = fixture();
       const reference = target.report.summary.analysisCompletedSourceUseDecision.references[0];
       if (failure === 'miss_canary') reference.lineRange.end = canaryLine - 1;
       if (failure === 'metadata' || failure === 'graph') reference.lookupKind = failure;
@@ -404,21 +317,13 @@ describe('source binding acceptance', () => {
     expect(target.evaluate()).toMatchObject({sourceBindingPassed: true, sourceIdentityPassed: false, sourceSemanticPassed: false});
   });
 
-  it.each(['thread', 'end', 'row'])('retains strict occurrence identity when the %s differs', field => {
-    const target = fixture();
-    const anchor = target.report.summary.terminalAnalysis.claimSupport[1].anchors[0];
-    if (field === 'thread') anchor.identity.utid = 12;
-    if (field === 'end') anchor.timeRange.endTs = '1100';
-    if (field === 'row') anchor.cells[0].rowSelector.slice_id = 51;
-    expect(target.evaluate()).toMatchObject({sourceBindingPassed: true, sourceIdentityPassed: false, sourceSemanticPassed: false});
-  });
-
-  it.each(['verdict', 'membership'])('requires the current production binding %s', field => {
-    const target = fixture();
-    // `partial` is the ordinary verdict beside a weaker claim; only `failed` (an invalid reference) blocks.
-    if (field === 'verdict') target.report.summary.analysisCompletedSourceClaimVerifierStatus = 'failed';
-    else target.report.summary.analysisCompletedSourceReferenceMembershipPassed = false;
-    expect(target.evaluate()).toMatchObject({sourceBindingPassed: false, sourceIdentityPassed: false, sourceSemanticPassed: false});
+  it('blocks only on an unissued citation; an unmatched one stays advisory', () => {
+    const advisory = fixture();
+    advisory.report.summary.analysisCompletedSourceClaimVerifierStatus = 'partial';
+    expect(advisory.evaluate()).toMatchObject({sourceBindingPassed: true, sourceIdentityPassed: true, sourceSemanticPassed: true});
+    const failed = fixture();
+    failed.report.summary.analysisCompletedSourceClaimVerifierStatus = 'failed';
+    expect(failed.evaluate()).toMatchObject({sourceBindingPassed: false, sourceIdentityPassed: false, sourceSemanticPassed: false});
   });
 });
 
@@ -487,7 +392,7 @@ describe('run-quick-agent-e2e wrapper', () => {
     expect(result.stdout).toContain('[quick-e2e] runtime=claude-agent-sdk');
     expect(result.stdout).toContain('[quick-e2e] runtime=openai-agents-sdk');
     expect(result.stdout).toContain('[quick-e2e] runtime=pi-agent-core');
-    expect(result.stdout).toContain('[quick-e2e] runtime=opencode');
+    expect(result.stdout).not.toContain('[quick-e2e] runtime=opencode');
     expect(result.stdout).not.toContain('GLM_API_KEY');
     expect(result.stdout).not.toContain('OPENAI_API_KEY is required');
   });
@@ -523,14 +428,14 @@ describe('GLM Coding Plan E2E explicit output limit', () => {
   it('refuses unpinned runtime JSON and preserves GLM models without changing the main reasoning policy', () => {
     jest.replaceProperty(process, 'env', {...process.env, OPENAI_MAX_OUTPUT_TOKENS: '16384',
       SMARTPERFETTO_PI_AGENT_CORE_MODEL_JSON: '{"id":"pi-explicit"}',
-      SMARTPERFETTO_OPENCODE_MODEL_JSON: '{"modelID":"opencode-explicit"}',
       GLM_MODEL: 'glm-5.3', GLM_LIGHT_MODEL: 'glm-5.3-flash'});
     expect(() => buildChildEnv('test-key', 'pi-agent-core', '/tmp/wrapper-test')).toThrow('Pi model JSON must match');
-    expect(() => buildChildEnv('test-key', 'opencode', '/tmp/wrapper-test')).toThrow('OpenCode model JSON must match');
-    const qoder = buildChildEnv('test-key', 'qoder-agent-sdk', '/tmp/wrapper-test');
-    expect(qoder.QODER_MODEL).toBe('glm-5.3');
-    expect(qoder.QODER_LIGHT_MODEL).toBe('glm-5.3-flash');
-    expect(qoder.QODER_BYOK_STYLE).toBe('openai');
+    const openai = buildChildEnv('test-key', 'openai-agents-sdk', '/tmp/wrapper-test');
+    expect(openai.OPENAI_MODEL).toBe('glm-5.3');
+    expect(openai.OPENAI_LIGHT_MODEL).toBe('glm-5.3-flash');
+    for (const removed of ['opencode', 'qoder-agent-sdk']) {
+      expect(() => buildChildEnv('test-key', removed, '/tmp/wrapper-test')).toThrow(`Unsupported runtime: ${removed}`);
+    }
   });
 
   it.each(['glm-5.3-flash', 'glm-5.3'])('loads accurate SDK model capabilities for %s without a wrapper cap', modelId => {
@@ -597,11 +502,6 @@ describe('GLM Coding Plan Pi explicit thinking fence', () => {
     expect(() => configured({...pinned(), thinkingLevel: 'low', [field as string]: value}))
       .toThrow('Pi model JSON must match the pinned GLM Coding Plan configuration');
   });
-  it('does not extend the OpenCode fence to accept thinking controls', () => {
-    process.env.SMARTPERFETTO_OPENCODE_MODEL_JSON = JSON.stringify({providerID: 'zai-coding-cn', modelID: 'glm-5.3',
-      baseURL: 'https://open.bigmodel.cn/api/coding/paas/v4', apiKeyEnv: 'GLM_API_KEY', smallModel: 'glm-5.3-flash', thinkingLevel: 'low'});
-    expect(() => buildChildEnv('test-key', 'opencode', '/tmp/pi-thinking-fence')).toThrow('OpenCode model JSON must match');
-  });
 });
 
 describe('GLM Coding Plan canonical E2E provider boundary', () => {
@@ -609,7 +509,7 @@ describe('GLM Coding Plan canonical E2E provider boundary', () => {
   afterEach(() => jest.restoreAllMocks());
   it('requires GLM-specific credentials with no DeepSeek or generic OpenAI fallback', () => {
     const legacy = {DEEPSEEK_API_KEY: 'unused-deepseek-test-key', OPENAI_API_KEY: 'unused-openai-test-key'};
-    for (const runtime of ['openai-agents-sdk', 'pi-agent-core', 'opencode']) {
+    for (const runtime of ['openai-agents-sdk', 'pi-agent-core']) {
       expect(wrapper.realProviderAvailability(runtime, legacy)).toEqual({available: false, reason: 'GLM_CODING_PLAN_API_KEY_MISSING'});
       expect(wrapper.realProviderAvailability(runtime, {...legacy, GLM_API_KEY: 'glm-test-key'}))
         .toMatchObject({available: true, credentialKind: 'GLM_API_KEY', apiKey: 'glm-test-key'});
@@ -624,12 +524,12 @@ describe('GLM Coding Plan canonical E2E provider boundary', () => {
   ('refuses generic paid and untrusted endpoint %s', baseUrl => {
     expect(() => wrapper.parseArgs(['--base-url', baseUrl])).toThrow('generic paid or other endpoints are refused');
   });
-  it('supports explicit Coding Plan selection and preserves the native three-runtime matrix', () => {
+  it('supports explicit Coding Plan selection and preserves the native runtime matrix', () => {
     expect(wrapper.parseArgs(['--suite', 'flagship', '--strict', '--runtime', 'all-glm', '--provider', 'zai-coding-cn',
       '--base-url', 'https://open.bigmodel.cn/api/coding/paas/v4/', '--model', 'glm-5.3', '--light-model', 'glm-5.3-flash']))
       .toMatchObject({provider: 'zai-coding-cn', baseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4',
         model: 'glm-5.3', lightModel: 'glm-5.3-flash', strict: true, timeoutMs: 20 * 60_000});
-    expect(wrapper.resolveRuntimeKinds('all-glm')).toEqual(['openai-agents-sdk', 'pi-agent-core', 'opencode']);
+    expect(wrapper.resolveRuntimeKinds('all-glm')).toEqual(['openai-agents-sdk', 'pi-agent-core']);
     expect(() => wrapper.parseArgs(['--provider', 'deepseek'])).toThrow('requires --provider zai-coding-cn');
     expect(() => wrapper.parseArgs(['--model', 'deepseek-v4-pro'])).toThrow('requires GLM model names');
   });
@@ -643,12 +543,14 @@ describe('GLM Coding Plan canonical E2E provider boundary', () => {
     expect(env.DEEPSEEK_API_KEY).toBeUndefined();
     expect(env.DEEPSEEK_BASE_URL).toBeUndefined();
   });
-  it('stops legacy DeepSeek CLI names before starting a provider', () => {
-    const result = spawnSync(process.execPath, [path.join(backendRoot, 'scripts/run-deepseek-agent-e2e.cjs'), '--suite', 'startup'],
+  it('keeps the restored DeepSeek CLI independently discoverable without loading credentials', () => {
+    const result = spawnSync(process.execPath, [path.join(backendRoot, 'scripts/run-deepseek-agent-e2e.cjs'), '--help'],
       {cwd: backendRoot, encoding: 'utf8'});
-    expect(result.status).toBe(1);
-    expect(result.stdout).toBe('');
-    expect(result.stderr).toContain('DeepSeek E2E is disabled');
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('DeepSeek V4.1 Flash');
+    expect(result.stdout).toContain('--model deepseek-flash --light-model deepseek-flash');
+    expect(result.stdout).not.toContain('GLM_API_KEY');
+    expect(result.stderr).toBe('');
   });
 });
 
@@ -656,17 +558,16 @@ describe('flagship gate wrapper: file expectations, strict acceptance and regres
   const wrapper = require(path.join(backendRoot, 'scripts/run-glm-agent-e2e.cjs'));
   const fingerprint = {suite: 'scrolling', runtime: 'openai-agents-sdk', traceSha256: 'a'.repeat(64), query: 'q',
     expectationHash: 'b'.repeat(64), providerOrigin: 'https://open.bigmodel.cn', model: 'glm-5.3', commit: 'c'.repeat(40),
-    gateSchemaVersion: 'agent_sse_gate@2', verificationSchemaVersion: 'claim_verifier@2',
+    gateSchemaVersion: 'agent_sse_gate@3',
     traceProcessorVersion: `bundled:${'d'.repeat(40)}`, stdlibRevision: 'stdlib'};
   const report = (overrides: Record<string, unknown> = {}) => ({
-    runIdentity: {schemaVersion: 1, gateSchemaVersion: 'agent_sse_gate@2', verificationSchemaVersion: 'claim_verifier@2',
+    runIdentity: {schemaVersion: 1, gateSchemaVersion: 'agent_sse_gate@3',
       runtime: 'openai-agents-sdk', query: 'q', traceSha256: 'a'.repeat(64), expectationHash: 'b'.repeat(64),
       traceProcessorVersion: `bundled:${'d'.repeat(40)}`, stdlibRevision: 'stdlib', reportedVersion: 'v59'},
-    semanticAcceptance: 'INCONCLUSIVE', proofAcceptance: 'INCOMPLETE', observedChecksPassed: true, hardGatesPassed: true,
-    completeAcceptance: false, uncoveredFacets: ['total_frames: proposition not proved (tier=value)'],
-    checkGroups: {value: {'fact:total_frames': true, taskCompleted: true}, proof: {'fact:total_frames:proved': false},
-      delivery: {hasAnalysisCompletedEvent: true}},
-    taskVerification: {facts: {total_frames: {tier: 'value'}}},
+    semanticAcceptance: 'INCONCLUSIVE', observedChecksPassed: true, hardGatesPassed: true,
+    completeAcceptance: false, uncoveredFacets: ['scrolling root cause semantics'],
+    checkGroups: {value: {'fact:total_frames': true, taskCompleted: true}, delivery: {hasAnalysisCompletedEvent: true}},
+    taskVerification: {facts: {total_frames: {matched: true}}},
     ...overrides,
   });
   const summary = (overrides: Record<string, unknown> = {}, at = Date.parse('2026-10-09T00:00:00Z')) =>
@@ -705,23 +606,18 @@ describe('flagship gate wrapper: file expectations, strict acceptance and regres
     expect(wrapper.providerFingerprint('openai-agents-sdk', {OPENAI_BASE_URL: 'https://user:secret@open.bigmodel.cn/api/coding/paas/v4?key=x',
       OPENAI_MODEL: 'glm-5.3'})).toEqual({providerOrigin: 'https://open.bigmodel.cn', model: 'glm-5.3'});
     expect(wrapper.providerFingerprint('claude-agent-sdk', {})).toEqual({providerOrigin: 'anthropic-default', model: 'claude-runtime-default'});
-    expect(wrapper.providerFingerprint('qoder-agent-sdk', {QODER_BYOK_BASE_URL: 'not a url', QODER_MODEL: 'm'}))
+    expect(wrapper.providerFingerprint('openai-agents-sdk', {OPENAI_BASE_URL: 'not a url', OPENAI_MODEL: 'm'}))
       .toEqual({providerOrigin: 'invalid-base-url', model: 'm'});
-    // Pi and OpenCode read their model JSON, not the OpenAI env, so their provider is not 'openai-default'.
+    // Pi reads its model JSON, not the OpenAI env, so its provider is not 'openai-default'.
     expect(wrapper.providerFingerprint('pi-agent-core', {SMARTPERFETTO_PI_AGENT_CORE_MODEL_JSON: JSON.stringify({
       id: 'glm-5.3', baseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4', apiKeyEnv: 'GLM_API_KEY'})}))
       .toEqual({providerOrigin: 'https://open.bigmodel.cn', model: 'glm-5.3'});
-    expect(wrapper.providerFingerprint('opencode', {SMARTPERFETTO_OPENCODE_MODEL_JSON: JSON.stringify({
-      providerID: 'zai-coding-cn', modelID: 'glm-5.3', baseURL: 'https://open.bigmodel.cn/api/coding/paas/v4'})}))
-      .toEqual({providerOrigin: 'https://open.bigmodel.cn', model: 'glm-5.3'});
-    expect(wrapper.providerFingerprint('opencode', {SMARTPERFETTO_OPENCODE_MODEL_JSON: 'not json'}))
-      .toEqual({providerOrigin: 'opencode-default', model: 'opencode-runtime-default'});
   });
 
-  it('summarizes a run with its full fingerprint and per-fact tiers', () => {
+  it('summarizes a run with its full fingerprint and per-fact body matches', () => {
     const current = summary();
-    expect(current).toMatchObject({schemaVersion: 'agent_sse_flagship_summary@1', fingerprint, reportAvailable: true,
-      semanticAcceptance: 'INCONCLUSIVE', facts: {total_frames: 'value'}, traceProcessorReportedVersion: 'v59',
+    expect(current).toMatchObject({schemaVersion: 'agent_sse_flagship_summary@2', fingerprint, reportAvailable: true,
+      semanticAcceptance: 'INCONCLUSIVE', facts: {total_frames: 'matched'}, traceProcessorReportedVersion: 'v59',
       report: 'test-output/e2e-glm-scrolling-real.json'});
     expect(Object.keys(current.fingerprint)).toEqual(wrapper.FLAGSHIP_FINGERPRINT_KEYS);
   });
@@ -745,18 +641,18 @@ describe('flagship gate wrapper: file expectations, strict acceptance and regres
   });
 
   it('reports new failures, fixes and unchanged checks across commits and fails only on new failures', () => {
-    const before = summary({checkGroups: {value: {'fact:total_frames': true, taskCompleted: false}, proof: {'fact:total_frames:proved': false},
-      delivery: {hasAnalysisCompletedEvent: true}}, taskVerification: {facts: {total_frames: {tier: 'proved'}}}},
+    const before = summary({checkGroups: {value: {'fact:total_frames': true, taskCompleted: false, nonPartial: true},
+      delivery: {hasAnalysisCompletedEvent: true}}, taskVerification: {facts: {total_frames: {matched: true}}}},
     Date.parse('2026-10-01T00:00:00Z'));
-    const current = {...summary({checkGroups: {value: {'fact:total_frames': false, taskCompleted: true, 'fact:jank_frames': true},
-      proof: {'fact:total_frames:proved': false}, delivery: {}}, taskVerification: {facts: {total_frames: {tier: 'none'}}}}),
+    const current = {...summary({checkGroups: {value: {'fact:total_frames': false, taskCompleted: true, nonPartial: true,
+      'fact:jank_frames': true}, delivery: {}}, taskVerification: {facts: {total_frames: {matched: false}}}}),
     fingerprint: {...fingerprint, commit: '9'.repeat(40)}};
     const delta = wrapper.compareFlagshipSummaries(baseline(before), current, {now: Date.parse('2026-10-09T00:00:00Z')});
     expect(delta).toMatchObject({status: 'compared', evidence: 'regression_delta_only_not_acceptance', stale: false,
       commits: {baseline: 'c'.repeat(40), current: '9'.repeat(40)},
-      newFailures: ['value:fact:total_frames'], fixed: ['value:taskCompleted'], unchanged: ['proof:fact:total_frames:proved'],
+      newFailures: ['value:fact:total_frames'], fixed: ['value:taskCompleted'], unchanged: ['value:nonPartial'],
       added: ['value:fact:jank_frames'], removed: ['delivery:hasAnalysisCompletedEvent'],
-      factTierChanges: {total_frames: {from: 'proved', to: 'none'}}});
+      factChanges: {total_frames: {from: 'matched', to: 'none'}}});
     expect(wrapper.flagshipRunVerdict({...current, exitCode: 1, delta}))
       .toEqual({passed: false, reasons: ['delta_new_failures:1']});
     const steady = wrapper.compareFlagshipSummaries(baseline(before), before, {now: Date.parse('2026-11-01T00:00:00Z')});
@@ -773,15 +669,15 @@ describe('flagship gate wrapper: file expectations, strict acceptance and regres
       .toEqual({passed: true, reasons: []});
     expect(wrapper.flagshipRunVerdict(inconclusive)).toEqual({passed: true, reasons: []});
     expect(wrapper.flagshipRunVerdict({...inconclusive, exitCode: 1})).toEqual({passed: false, reasons: ['verifier_exit_1']});
-    const missing = wrapper.buildFlagshipSummary({suiteName: 'startup', runtimeKind: 'opencode', report: undefined, exitCode: 1,
+    const missing = wrapper.buildFlagshipSummary({suiteName: 'startup', runtimeKind: 'pi-agent-core', report: undefined, exitCode: 1,
       git: {commit: 'unknown', worktreeDirty: null}, strict: false});
     expect(missing).toMatchObject({reportAvailable: false, semanticAcceptance: 'FAILED', checkGroups: null});
     expect(wrapper.flagshipRunVerdict(missing).reasons).toEqual(['report_unavailable', 'verifier_exit_1']);
     // A timed-out run's failure artifact says INCONCLUSIVE for older readers; undelivered is FAILED here.
-    const timedOut = wrapper.buildFlagshipSummary({suiteName: 'startup', runtimeKind: 'opencode', exitCode: 1,
+    const timedOut = wrapper.buildFlagshipSummary({suiteName: 'startup', runtimeKind: 'pi-agent-core', exitCode: 1,
       report: {schemaVersion: 'agent_sse_verification_failure@1', phase: 'analysis_stream', errorCode: 'SSE_TIMEOUT',
         semanticAcceptance: 'INCONCLUSIVE', passed: false}, git: {commit: 'unknown', worktreeDirty: null}, strict: false});
-    expect(timedOut).toMatchObject({reportAvailable: false, semanticAcceptance: 'FAILED', proofAcceptance: 'INCOMPLETE',
+    expect(timedOut).toMatchObject({reportAvailable: false, semanticAcceptance: 'FAILED',
       verificationFailure: {phase: 'analysis_stream', errorCode: 'SSE_TIMEOUT'}});
     expect(missing).not.toHaveProperty('verificationFailure');
   });
@@ -859,7 +755,7 @@ describe('GLM configured suite output isolation', () => {
       const parsed = wrapper.parseArgs(args);
       expect(parsed.outputDirExplicit).toBe(true);
       wrapper.runConfiguredSuites(parsed);
-      expect(calls).toHaveLength(suite === 'context' ? 9 : 3);
+      expect(calls).toHaveLength(suite === 'context' ? 6 : 2);
       const outputs = calls.map(call => {
         expect(call.args.filter(arg => arg === '--output')).toHaveLength(1);
         const output = call.args[call.args.indexOf('--output') + 1];
@@ -867,8 +763,6 @@ describe('GLM configured suite output isolation', () => {
         expect(output).toContain(call.env.SMARTPERFETTO_AGENT_RUNTIME);
         expect(call.env).toMatchObject({OPENAI_MODEL: 'glm-5.3-flash', OPENAI_LIGHT_MODEL: 'glm-5.3-flash',
           OPENAI_BASE_URL: 'https://open.bigmodel.cn/api/coding/paas/v4'});
-        if (call.env.SMARTPERFETTO_OPENCODE_MODEL_JSON) expect(JSON.parse(call.env.SMARTPERFETTO_OPENCODE_MODEL_JSON))
-          .toMatchObject({modelID: 'glm-5.3-flash', smallModel: 'glm-5.3-flash', baseURL: 'https://open.bigmodel.cn/api/coding/paas/v4'});
         if (call.env.SMARTPERFETTO_PI_AGENT_CORE_MODEL_JSON) expect(JSON.parse(call.env.SMARTPERFETTO_PI_AGENT_CORE_MODEL_JSON))
           .toMatchObject({id: 'glm-5.3-flash', baseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4'});
         return output;
@@ -907,7 +801,7 @@ describe('GLM configured suite output isolation', () => {
   it('writes flagship summaries and verifier diagnostics under the explicit directory', () => {
     mocked((wrapper, calls) => {
       wrapper.runConfiguredSuites(wrapper.parseArgs(['--suite', 'flagship', '--runtime', 'all-glm', '--output-dir', directory, ...flashArgs]));
-      expect(calls).toHaveLength(6);
+      expect(calls).toHaveLength(4);
       for (const call of calls) {
         const output = call.args[call.args.indexOf('--output') + 1];
         expect(fs.existsSync(`${output}.diagnostics.json`)).toBe(true);
@@ -938,12 +832,360 @@ describe('GLM configured suite output isolation', () => {
     mocked((wrapper, calls) => {
       const scenario = {label: 'fixture', output: 'test-output/scenario.json',
         args: Object.freeze(['--output', 'old.json', '--query', 'q', '--output', 'duplicate.json'])};
-      wrapper.runSuite('system-analysis', {apiKey: 'fixture', credentialKind: 'test'}, 'opencode', true, 123,
+      wrapper.runSuite('system-analysis', {apiKey: 'fixture', credentialKind: 'test'}, 'openai-agents-sdk', true, 123,
         scenario, {outputDir: directory});
       expect(calls[0].args.filter(arg => arg === '--output')).toHaveLength(1);
-      expect(calls[0].args[calls[0].args.indexOf('--output') + 1]).toBe(path.join(directory, 'scenario-opencode.json'));
+      expect(calls[0].args[calls[0].args.indexOf('--output') + 1]).toBe(path.join(directory, 'scenario-openai-agents-sdk.json'));
       expect(scenario.args).toEqual(['--output', 'old.json', '--query', 'q', '--output', 'duplicate.json']);
       expect(calls[0].args).toContain('--query'); expect(calls[0].args).toContain('q');
     });
   });
+});
+
+describe('DeepSeek Flash provider-bound E2E harness', () => {
+  const deepseekPath = path.join(backendRoot, 'scripts/run-deepseek-agent-e2e.cjs');
+  const glmPath = path.join(backendRoot, 'scripts/run-glm-agent-e2e.cjs');
+  const wrapper = require(deepseekPath);
+  let directory: string;
+  let previousExitCode: typeof process.exitCode;
+
+  beforeEach(() => {
+    directory = fs.mkdtempSync(path.join(os.tmpdir(), 'provider-e2e-isolation-'));
+    previousExitCode = process.exitCode;
+    const env: NodeJS.ProcessEnv = {...process.env, DEEPSEEK_API_KEY: 'deepseek-fixture-key',
+      GLM_API_KEY: 'glm-fixture-key', GLM_MODEL: 'glm-5.3', GLM_LIGHT_MODEL: 'glm-5.3-flash'};
+    for (const key of ['DEEPSEEK_MODEL', 'DEEPSEEK_LIGHT_MODEL', 'DEEPSEEK_BASE_URL',
+      'SMARTPERFETTO_PI_AGENT_CORE_MODEL_JSON', 'SMARTPERFETTO_OPENCODE_MODEL_JSON']) delete env[key];
+    jest.replaceProperty(process, 'env', env);
+    jest.spyOn(console, 'log').mockImplementation(() => {});
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+  });
+  afterEach(() => {
+    process.exitCode = previousExitCode;
+    jest.dontMock('child_process'); jest.restoreAllMocks();
+    fs.rmSync(directory, {recursive: true, force: true});
+  });
+
+  it('pins both models to the official Flash ID and keeps the same task/oracle suite', () => {
+    const parsed = wrapper.parseArgs(['--suite', 'system-analysis', '--runtime', 'all-deepseek',
+      '--system-scenario', 'scheduler-constructed', '--base-url', 'https://api.deepseek.com/']);
+    expect(parsed).toMatchObject({provider: 'deepseek', baseUrl: 'https://api.deepseek.com/v1',
+      model: 'deepseek-flash', lightModel: 'deepseek-flash', timeoutMs: 20 * 60_000});
+    expect(wrapper.resolveRuntimeKinds(parsed.runtime)).toEqual(['openai-agents-sdk', 'pi-agent-core']);
+    const glm = require(glmPath);
+    expect(wrapper.FLAGSHIP_EXPECTATIONS).toEqual(glm.FLAGSHIP_EXPECTATIONS);
+    expect(wrapper.frameFactExpectation()).toEqual(glm.frameFactExpectation());
+    const selected = (harness: any) => harness.systemAnalysisScenarios().map((scenario: any) => ({
+      id: scenario.id, trace: scenario.args[scenario.args.indexOf('--trace') + 1],
+      query: scenario.args[scenario.args.indexOf('--query') + 1],
+      expectation: scenario.args[scenario.args.indexOf('--expectation-json') + 1],
+    }));
+    expect(selected(wrapper)).toEqual(selected(glm));
+    expect(wrapper.suites.startup.output).not.toBe(glm.suites.startup.output);
+    expect(wrapper.systemAnalysisScenarios()[0].output).not.toBe(glm.systemAnalysisScenarios()[0].output);
+  });
+
+  it.each(['http://api.deepseek.com/v1', 'https://api.deepseek.com:8443/v1',
+    'https://api.deepseek.com.evil.test/v1', 'https://api.deepseek.com/anthropic',
+    'https://user:secret@api.deepseek.com/v1', 'https://api.deepseek.com/v1?key=secret',
+    'https://open.bigmodel.cn/api/coding/paas/v4'])(
+    'refuses a non-pinned endpoint without echoing its credentials: %s', baseUrl => {
+      expect(() => wrapper.parseArgs(['--base-url', baseUrl])).toThrow('other endpoints and URL credentials are refused');
+      try {wrapper.parseArgs(['--base-url', baseUrl]);} catch (error) {
+        expect(String(error)).not.toContain('secret');
+      }
+    });
+
+  it('rejects another provider, runtime group, Pro or a legacy model alias', () => {
+    expect(() => wrapper.parseArgs(['--provider', 'zai-coding-cn'])).toThrow('requires --provider deepseek');
+    expect(() => wrapper.parseArgs(['--runtime', 'all-glm'])).toThrow('Invalid runtime');
+    for (const model of ['deepseek-v4-pro', 'deepseek-v4-flash', 'glm-5.3-flash']) {
+      expect(() => wrapper.parseArgs(['--model', model])).toThrow('requires --model deepseek-flash');
+      expect(() => wrapper.parseArgs(['--light-model', model])).toThrow('requires --model deepseek-flash');
+    }
+  });
+
+  it('never uses GLM, generic OpenAI or Anthropic credentials for DeepSeek', () => {
+    for (const runtime of ['openai-agents-sdk', 'pi-agent-core', 'claude-agent-sdk']) {
+      expect(wrapper.realProviderAvailability(runtime, {GLM_API_KEY: 'other-key',
+        OPENAI_API_KEY: 'other-key', ANTHROPIC_API_KEY: 'other-key'}))
+        .toEqual({available: false, reason: 'DEEPSEEK_API_KEY_MISSING'});
+    }
+    expect(wrapper.realProviderAvailability('openai-agents-sdk', {DEEPSEEK_API_KEY: 'own-key'}))
+      .toEqual({available: true, credentialKind: 'DEEPSEEK_API_KEY', apiKey: 'own-key'});
+    expect(wrapper.realProviderAvailability('qoder-agent-sdk', {DEEPSEEK_API_KEY: 'own-key'}))
+      .toEqual({available: false, reason: 'UNSUPPORTED_RUNTIME'});
+  });
+
+  it('isolates child connection credentials while retaining explicit runtime budgets', () => {
+    Object.assign(process.env, {GLM_CODING_API_KEY: 'foreign-glm', ZAI_CODING_CN_API_KEY: 'foreign-zai',
+      ANTHROPIC_AUTH_TOKEN: 'foreign-anthropic', CLAUDE_CODE_OAUTH_TOKEN: 'foreign-oauth',
+      OPENAI_API_KEY: 'foreign-openai', OPENAI_BASE_URL: 'https://foreign.test/v1', OPENAI_MODEL: 'foreign-model',
+      QODER_BYOK_API_KEY: 'foreign-qoder', OPENAI_MAX_OUTPUT_TOKENS: '4096', OPENAI_FULL_PER_TURN_MS: '60000'});
+    for (const runtime of ['openai-agents-sdk', 'claude-agent-sdk']) {
+      const child = wrapper.buildChildEnv('own-key', runtime, directory);
+      expect(child).toMatchObject({DEEPSEEK_API_KEY: 'own-key', OPENAI_API_KEY: 'own-key',
+        OPENAI_BASE_URL: 'https://api.deepseek.com/v1', OPENAI_MODEL: 'deepseek-flash', OPENAI_LIGHT_MODEL: 'deepseek-flash',
+        OPENAI_MAX_OUTPUT_TOKENS: '4096', OPENAI_FULL_PER_TURN_MS: '60000'});
+      expect(JSON.stringify(child)).not.toMatch(/foreign-(glm|zai|anthropic|oauth|openai|model|qoder)/);
+      expect(child.GLM_API_KEY).toBeUndefined();
+      expect(child.GLM_MODEL).toBeUndefined();
+      expect(child.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+      if (runtime === 'claude-agent-sdk') expect(child).toMatchObject({ANTHROPIC_BASE_URL: 'https://api.deepseek.com/anthropic',
+        ANTHROPIC_AUTH_TOKEN: 'own-key', CLAUDE_MODEL: 'deepseek-flash', CLAUDE_LIGHT_MODEL: 'deepseek-flash'});
+      expect(wrapper.providerFingerprint(runtime, child)).toEqual({providerOrigin: 'https://api.deepseek.com', model: 'deepseek-flash'});
+    }
+  });
+
+  it('never passes a stale Qoder PAT from the operator env to a child across both provider entries', () => {
+    process.env.QODER_PERSONAL_ACCESS_TOKEN = 'qoder-native-fixture-token';
+    for (const harness of [wrapper, require(glmPath)]) {
+      for (const runtime of ['openai-agents-sdk', 'claude-agent-sdk']) {
+        const child = harness.buildSemanticChildEnv(runtime, {apiKey: 'own-key'}, directory);
+        expect(Object.prototype.hasOwnProperty.call(child, 'QODER_PERSONAL_ACCESS_TOKEN')).toBe(false);
+      }
+    }
+  });
+
+  it('reports missing installed Pi model metadata without substituting an older Flash ID or dispatching', () => {
+    const spawn = jest.fn((_command: string, args: string[]) => {
+      expect(args[0]).toBe('--input-type=module');
+      expect(args[args.length - 1]).toBe('deepseek-flash');
+      return {status: 2};
+    });
+    jest.doMock('child_process', () => ({...jest.requireActual('child_process'), spawnSync: spawn}));
+    jest.isolateModules(() => {
+      const isolated = require(deepseekPath);
+      expect(isolated.realProviderAvailability('pi-agent-core', {DEEPSEEK_API_KEY: 'own-key'}))
+        .toEqual({available: false, reason: 'UNSUPPORTED_INSTALLED_MODEL_METADATA'});
+      expect(() => isolated.buildChildEnv('own-key', 'pi-agent-core', directory)).toThrow('Unknown DeepSeek V4.1 Flash model');
+    });
+    expect(spawn).toHaveBeenCalledTimes(2);
+  });
+
+  it('dispatches both provider instances with their own explicit pins without changing process environment', () => {
+    const before = {...process.env};
+    const calls: Array<{args: string[]; env: NodeJS.ProcessEnv}> = [];
+    const spawn = jest.fn((_command: string, args: string[], options: any) => {
+      expect(args[1]).toBe(path.join(backendRoot, 'src/scripts/verifyAgentSseScrolling.ts'));
+      calls.push({args, env: options.env});
+      return {status: 0};
+    });
+    jest.doMock('child_process', () => ({...jest.requireActual('child_process'), spawnSync: spawn}));
+    jest.isolateModules(() => {
+      const glm = require(glmPath), deepseek = require(deepseekPath);
+      glm.runConfiguredSuites(glm.parseArgs(['--suite', 'startup', '--model', 'glm-5.3-flash',
+        '--light-model', 'glm-5.3-flash', '--output-dir', directory]));
+      deepseek.runConfiguredSuites(deepseek.parseArgs(['--suite', 'startup', '--output-dir', directory]));
+      expect(glm.providerConfiguration().model).toBe('glm-5.3');
+    });
+    expect(process.env).toEqual(before);
+    expect(calls).toHaveLength(2);
+    expect(calls[0].env).toMatchObject({OPENAI_API_KEY: 'glm-fixture-key', OPENAI_MODEL: 'glm-5.3-flash',
+      OPENAI_BASE_URL: 'https://open.bigmodel.cn/api/coding/paas/v4'});
+    expect(calls[0].env.DEEPSEEK_API_KEY).toBeUndefined();
+    expect(calls[1].env).toMatchObject({OPENAI_API_KEY: 'deepseek-fixture-key', OPENAI_MODEL: 'deepseek-flash',
+      OPENAI_BASE_URL: 'https://api.deepseek.com/v1'});
+    expect(calls[1].env.GLM_API_KEY).toBeUndefined();
+    expect(calls[0].env.SMARTPERFETTO_BACKEND_DATA_DIR).not.toBe(calls[1].env.SMARTPERFETTO_BACKEND_DATA_DIR);
+    expect(calls[0].args[calls[0].args.indexOf('--output') + 1]).not.toBe(calls[1].args[calls[1].args.indexOf('--output') + 1]);
+  });
+
+  it('refuses a reused explicit output before starting the verifier and preserves the prior report', () => {
+    const report = path.join(directory, path.basename(wrapper.suites.startup.output));
+    fs.writeFileSync(report, 'prior-report');
+    const spawn = jest.fn();
+    jest.doMock('child_process', () => ({...jest.requireActual('child_process'), spawnSync: spawn}));
+    jest.isolateModules(() => {
+      const isolated = require(deepseekPath);
+      expect(() => isolated.runConfiguredSuites(isolated.parseArgs(['--suite', 'startup', '--output-dir', directory])))
+        .toThrow('select a fresh --output-dir');
+    });
+    expect(spawn).not.toHaveBeenCalled();
+    expect(fs.readFileSync(report, 'utf8')).toBe('prior-report');
+  });
+
+  it('protects an explicit flagship summary before any model dispatch', () => {
+    const summary = path.join(directory, 'startup.json');
+    fs.writeFileSync(summary, 'prior-summary');
+    const spawn = jest.fn((command: string, args: string[]) => {
+      if (command === 'git') return {status: 0, stdout: args[0] === 'rev-parse' ? 'a'.repeat(40) : ''};
+      throw new Error('Verifier must not start');
+    });
+    jest.doMock('child_process', () => ({...jest.requireActual('child_process'), spawnSync: spawn}));
+    jest.isolateModules(() => {
+      const isolated = require(deepseekPath);
+      expect(() => isolated.runConfiguredSuites(isolated.parseArgs(['--suite', 'flagship', '--output-dir', directory])))
+        .toThrow('select a fresh --output-dir');
+    });
+    expect(spawn.mock.calls.every(([command]) => command === 'git')).toBe(true);
+    expect(fs.readFileSync(summary, 'utf8')).toBe('prior-summary');
+  });
+
+  it('redacts a credential before diagnostic truncation can expose its prefix', () => {
+    const credential = process.env.DEEPSEEK_API_KEY!;
+    const spawn = jest.fn(() => ({status: 1, stderr: 'x'.repeat(990) + credential, stdout: ''}));
+    jest.doMock('child_process', () => ({...jest.requireActual('child_process'), spawnSync: spawn}));
+    jest.isolateModules(() => {
+      const isolated = require(deepseekPath);
+      const result = isolated.runSemanticPreflight({runtime: 'openai-agents-sdk', queryId: 'quantitative-only',
+        condition: 'A0', outputDir: directory, timeoutMs: 1000});
+      expect(result.preflightPassed).toBe(false);
+      expect(result.record.diagnostic.length).toBeLessThanOrEqual(1000);
+      expect(result.record.diagnostic).not.toContain(credential.slice(0, 8));
+      expect(JSON.stringify(result)).not.toContain(credential);
+    });
+  });
+
+
+  it.each([
+    ['preflight report', true, 'openai-agents-sdk/preflight/quantitative-only/A0.json'],
+    ['preflight summary', true, 'openai-agents-sdk/preflight/quantitative-only/A0.preflight.json'],
+    ['preflight diagnostic', true, 'openai-agents-sdk/preflight/quantitative-only/A0.json.diagnostics.json'],
+    ['late repeated report', false, 'openai-agents-sdk/run-05/explicit-source-location/A3.json'],
+    ['late repeated diagnostic', false, 'openai-agents-sdk/run-05/explicit-source-location/A3.json.diagnostics.json'],
+    ['paired summary', false, 'openai-agents-sdk/paired-run-05.json'],
+    ['aggregate summary', false, 'aggregate.json'],
+  ] as const)('rejects existing source %s before any provider dispatch', (_label, preflight, relative) => {
+    const output = path.join(directory, relative);
+    fs.mkdirSync(path.dirname(output), {recursive: true});
+    fs.writeFileSync(output, 'prior-source-evidence');
+    const spawn = jest.fn(() => {throw new Error('Verifier must not start');});
+    jest.doMock('child_process', () => ({...jest.requireActual('child_process'), spawnSync: spawn}));
+    jest.isolateModules(() => {
+      for (const harnessPath of [glmPath, deepseekPath]) {
+        const isolated = require(harnessPath);
+        const args = ['--suite', 'code-aware-semantic-delta', '--runtime', 'openai', '--output-dir', directory,
+          ...(preflight ? ['--preflight', '--query-id', 'quantitative-only', '--condition', 'A0'] : ['--repeat', '5'])];
+        expect(() => isolated.runConfiguredSuites(isolated.parseArgs(args))).toThrow('select a fresh --output-dir');
+      }
+    });
+    expect(spawn).not.toHaveBeenCalled();
+    expect(fs.readFileSync(output, 'utf8')).toBe('prior-source-evidence');
+  });
+
+  it('refuses cross-provider reuse of a source output directory without reading the old result as a new run', () => {
+    const spawn = jest.fn(() => ({status: 1, stderr: 'fixture failure', stdout: ''}));
+    jest.doMock('child_process', () => ({...jest.requireActual('child_process'), spawnSync: spawn}));
+    jest.isolateModules(() => {
+      const glm = require(glmPath), deepseek = require(deepseekPath);
+      glm.runConfiguredSuites(glm.parseArgs(['--suite', 'code-aware-semantic-delta', '--runtime', 'openai',
+        '--preflight', '--query-id', 'quantitative-only', '--condition', 'A0', '--output-dir', directory]));
+      const output = path.join(directory, 'openai-agents-sdk/preflight/quantitative-only/A0.preflight.json');
+      const previous = fs.readFileSync(output, 'utf8');
+      expect(spawn).toHaveBeenCalledTimes(1);
+      expect(() => deepseek.runConfiguredSuites(deepseek.parseArgs(['--suite', 'code-aware-semantic-delta',
+        '--runtime', 'openai', '--preflight', '--query-id', 'quantitative-only', '--condition', 'A0',
+        '--output-dir', directory]))).toThrow('select a fresh --output-dir');
+      expect(spawn).toHaveBeenCalledTimes(1);
+      expect(fs.readFileSync(output, 'utf8')).toBe(previous);
+    });
+  });
+
+  it('protects direct source helpers against an existing attempt root or paired summary', () => {
+    const preflight = path.join(directory, 'openai-agents-sdk/preflight');
+    fs.mkdirSync(preflight, {recursive: true});
+    const paired = path.join(directory, 'openai-agents-sdk/paired-run-01.json');
+    fs.writeFileSync(paired, 'prior-paired-summary');
+    const spawn = jest.fn(() => {throw new Error('Verifier must not start');});
+    jest.doMock('child_process', () => ({...jest.requireActual('child_process'), spawnSync: spawn}));
+    jest.isolateModules(() => {
+      const isolated = require(deepseekPath);
+      expect(() => isolated.runSemanticPreflight({runtime: 'openai-agents-sdk', queryId: 'quantitative-only',
+        condition: 'A0', outputDir: directory, timeoutMs: 1000})).toThrow('select a fresh --output-dir');
+      expect(() => isolated.runSemanticPairedAttempt({runtimeKind: 'openai-agents-sdk', attempt: 1,
+        availability: {available: true, apiKey: 'own-key'}, outputDir: directory, timeoutMs: 1000}))
+        .toThrow('select a fresh --output-dir');
+    });
+    expect(spawn).not.toHaveBeenCalled();
+    expect(fs.readFileSync(paired, 'utf8')).toBe('prior-paired-summary');
+  });
+
+
+  it('prepares an explicitly pinned child from one captured environment without global or instance mutation', () => {
+    Object.assign(process.env, {OPENAI_MAX_OUTPUT_TOKENS: '8192', QODER_PERSONAL_ACCESS_TOKEN: 'global-qoder-token',
+      SMARTPERFETTO_OPENCODE_MODEL_JSON: 'global-override-must-not-be-read'});
+    const before = {...process.env};
+    const captured = Object.freeze({DEEPSEEK_API_KEY: 'captured-deepseek-key', GLM_API_KEY: 'captured-glm-key',
+      OPENAI_MAX_OUTPUT_TOKENS: '1234', OPENAI_FULL_PER_TURN_MS: '2345',
+      QODER_PERSONAL_ACCESS_TOKEN: 'captured-qoder-token', OPENAI_BASE_URL: 'https://wrong.example/v1'});
+    for (const [harness, provider, model, origin] of [
+      [wrapper, 'deepseek', 'deepseek-flash', 'https://api.deepseek.com/v1'],
+      [require(glmPath), 'zai-coding-cn', 'glm-5.3-flash', 'https://open.bigmodel.cn/api/coding/paas/v4'],
+    ] as const) {
+      for (const runtimeKind of ['openai-agents-sdk']) {
+        const prepared = harness.prepareProviderChild({runtimeKind, isolatedRoot: directory,
+          provider, model, lightModel: model}, captured);
+        expect(prepared.configuration).toEqual({provider, model, lightModel: model, baseUrl: origin});
+        expect(prepared.availability.available).toBe(true);
+        expect(prepared.env).toMatchObject({OPENAI_BASE_URL: origin, OPENAI_MODEL: model, OPENAI_LIGHT_MODEL: model,
+          OPENAI_API_KEY: provider === 'deepseek' ? 'captured-deepseek-key' : 'captured-glm-key',
+          OPENAI_MAX_OUTPUT_TOKENS: '1234', OPENAI_FULL_PER_TURN_MS: '2345'});
+        expect(prepared.env.QODER_PERSONAL_ACCESS_TOKEN).toBeUndefined();
+        expect(prepared.env.SMARTPERFETTO_OPENCODE_MODEL_JSON).toBeUndefined();
+      }
+    }
+    expect(process.env).toEqual(before);
+    expect(captured.OPENAI_BASE_URL).toBe('https://wrong.example/v1');
+    expect(require(glmPath).providerConfiguration().model).toBe('glm-5.3');
+  });
+
+  it('does not prepare an authenticated child from a global key missing in the captured environment', () => {
+    const prepared = wrapper.prepareProviderChild({runtimeKind: 'openai-agents-sdk', isolatedRoot: directory,
+      provider: 'deepseek', model: 'deepseek-flash', lightModel: 'deepseek-flash'}, {OPENAI_API_KEY: 'unrelated-key'});
+    expect(prepared.availability).toEqual({available: false, reason: 'DEEPSEEK_API_KEY_MISSING'});
+    expect(prepared.env).toBeUndefined();
+  });
+
+  it('applies the same route/model and native override validation to controller preparation', () => {
+    const input = {runtimeKind: 'pi-agent-core', isolatedRoot: directory,
+      provider: 'deepseek', model: 'deepseek-flash', lightModel: 'deepseek-flash'};
+    const captured = {DEEPSEEK_API_KEY: 'captured-key'};
+    expect(() => wrapper.prepareProviderChild({...input, provider: 'zai-coding-cn'}, captured)).toThrow('requires --provider deepseek');
+    expect(() => wrapper.prepareProviderChild({...input, baseUrl: 'https://other.example/v1'}, captured)).toThrow('other endpoints');
+    expect(() => wrapper.prepareProviderChild({...input, model: 'deepseek-v4-pro'}, captured)).toThrow('requires --model deepseek-flash');
+    expect(() => wrapper.prepareProviderChild(input, {...captured,
+      SMARTPERFETTO_PI_AGENT_CORE_MODEL_JSON: JSON.stringify({provider: 'other'})})).toThrow('Pi model JSON must match');
+  });
+
+  it('keeps legacy unpinned Claude outside controller preparation while preserving its explicit environment API', () => {
+    process.env.ANTHROPIC_AUTH_TOKEN = 'global-anthropic-key';
+    const glm = require(glmPath);
+    const captured = Object.freeze({ANTHROPIC_AUTH_TOKEN: 'captured-anthropic-key', CLAUDE_MODEL: 'configured-native-model',
+      QODER_PERSONAL_ACCESS_TOKEN: 'never-pass-to-claude'});
+    const prepared = glm.prepareProviderChild({runtimeKind: 'claude-agent-sdk', isolatedRoot: directory,
+      provider: 'zai-coding-cn', model: 'glm-5.3-flash', lightModel: 'glm-5.3-flash'}, captured);
+    expect(prepared.availability).toEqual({available: false, reason: 'PROVIDER_BOUND_PREPARATION_UNAVAILABLE'});
+    expect(prepared.env).toBeUndefined();
+    const legacy = glm.buildSemanticChildEnv('claude-agent-sdk', {available: true}, directory, captured);
+    expect(legacy.ANTHROPIC_AUTH_TOKEN).toBe('captured-anthropic-key');
+    expect(legacy.CLAUDE_MODEL).toBe('configured-native-model');
+    expect(legacy.QODER_PERSONAL_ACCESS_TOKEN).toBeUndefined();
+    const deepseek = wrapper.prepareProviderChild({runtimeKind: 'claude-agent-sdk', isolatedRoot: directory,
+      provider: 'deepseek', model: 'deepseek-flash', lightModel: 'deepseek-flash'}, {DEEPSEEK_API_KEY: 'captured-deepseek-key'});
+    expect(deepseek.env).toMatchObject({ANTHROPIC_AUTH_TOKEN: 'captured-deepseek-key',
+      ANTHROPIC_BASE_URL: 'https://api.deepseek.com/anthropic', CLAUDE_MODEL: 'deepseek-flash'});
+  });
+
+  it('prepares Pi from the captured environment and installed metadata without reading a global override', () => {
+    process.env.SMARTPERFETTO_PI_AGENT_CORE_MODEL_JSON = 'global-override-must-not-be-read';
+    const spawn = jest.fn((_command: string, args: string[], options: any) => {
+      expect(args[0]).toBe('--input-type=module');
+      expect(options.env.GLM_API_KEY).toBe('captured-glm-key');
+      expect(options.env.SMARTPERFETTO_PI_AGENT_CORE_MODEL_JSON).toBeUndefined();
+      return {status: 0, stdout: JSON.stringify({model: {id: 'glm-5.3-flash', provider: 'zai-coding-cn',
+        contextWindow: 1000000, maxTokens: 128000}, supportedThinkingLevels: ['low', 'high']})};
+    });
+    jest.doMock('child_process', () => ({...jest.requireActual('child_process'), spawnSync: spawn}));
+    jest.isolateModules(() => {
+      const isolated = require(glmPath);
+      const prepared = isolated.prepareProviderChild({runtimeKind: 'pi-agent-core', isolatedRoot: directory,
+        provider: 'zai-coding-cn', model: 'glm-5.3-flash', lightModel: 'glm-5.3-flash'}, {GLM_API_KEY: 'captured-glm-key'});
+      expect(prepared.availability.available).toBe(true);
+      expect(JSON.parse(prepared.env.SMARTPERFETTO_PI_AGENT_CORE_MODEL_JSON)).toMatchObject({id: 'glm-5.3-flash',
+        baseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4', apiKeyEnv: 'GLM_API_KEY'});
+    });
+    expect(spawn).toHaveBeenCalledTimes(1);
+  });
+
 });

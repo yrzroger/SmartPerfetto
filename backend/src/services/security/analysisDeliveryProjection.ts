@@ -6,9 +6,10 @@ import type {AnalysisResult} from '../../agent/core/orchestratorTypes';
 import type {InvestigationEvidenceRecord} from '../evidence/investigationEvidenceLedger';
 import type {InvestigationLedgerAcquisitionRow} from '../../types/analysisInvestigationAssessment';
 import {INVESTIGATION_CONDITION_OPERATORS} from '../../types/analysisInvestigation';
-import {isProductionAgentRuntimeKind} from '../../agentRuntime/runtimeKinds';
+import {isRecordedProductionRuntimeKind} from '../../agentRuntime/runtimeKinds';
 import {SOURCE_NEEDS} from '../../types/sourceNeed';
 import {
+  ANALYSIS_COMPLETION_REASONS,
   analysisDeliveryFingerprint,
   type AnalysisCandidateIdentity,
   type AnalysisAssuranceStatus,
@@ -24,7 +25,8 @@ import {
 
 export type AnalysisDeliveryFields = Pick<AnalysisResult,
   'turnIntent' | 'completion' | 'outputOrigin' | 'runtimeAppendix' |
-  'reportAssessment' | 'investigationAssessment' | 'deliveryAssurance' | 'knowledgeUse'>;
+  'reportAssessment' | 'investigationAssessment' | 'deliveryAssurance' | 'knowledgeUse' |
+  'conclusionEvidence'>;
 
 /** Preserve surviving field order because existing bindings hash the serialized contract. */
 export function preserveProjectedFieldOrder<T>(original: unknown, projection: T, depth = 0): T {
@@ -149,8 +151,14 @@ function boundCandidate(value: AnalysisCandidateIdentity, conclusion: string): b
     value.conclusionFingerprint && value.conclusionFingerprint === analysisDeliveryFingerprint(conclusion));
 }
 
+/**
+ * A projection that alters the checked inputs withdraws a pass. `not_applicable`
+ * states the axis has no subject or no checking mechanism (retired claim,
+ * report and investigation coverage; source without access or citations), and
+ * no text projection can create one, so it is kept.
+ */
 function downgrade(status: AnalysisAssuranceStatus): AnalysisAssuranceStatus {
-  return status === 'passed' || status === 'not_applicable' ? 'not_checked' : status;
+  return status === 'passed' ? 'not_checked' : status;
 }
 
 function copyAssuranceStatus(value: unknown): AnalysisAssuranceStatus {
@@ -168,6 +176,14 @@ function copyAssuranceStatus(value: unknown): AnalysisAssuranceStatus {
 /** Explicit serialization only. These stored fields never issue current-run authority. */
 export function copyAnalysisDeliveryFields(input: AnalysisDeliveryFields): AnalysisDeliveryFields {
   const output: AnalysisDeliveryFields = {};
+  const measurements = input.conclusionEvidence;
+  if (measurements?.schemaVersion === 'scrolling_conclusion@1' &&
+      typeof measurements.markdown === 'string' && measurements.markdown.trim() &&
+      Array.isArray(measurements.evidenceRefIds) &&
+      measurements.evidenceRefIds.every(id => typeof id === 'string' && id.length > 0)) {
+    output.conclusionEvidence = {schemaVersion: measurements.schemaVersion, markdown: measurements.markdown,
+      evidenceRefIds: [...measurements.evidenceRefIds]};
+  }
   const intent = input.turnIntent;
   if (intent?.schemaVersion === 1 && member(intent.status, ['resolved', 'unavailable']) &&
       member(intent.source, ['semantic', 'fallback', 'product']) &&
@@ -181,6 +197,7 @@ export function copyAnalysisDeliveryFields(input: AnalysisDeliveryFields): Analy
       taskKind: intent.taskKind, sceneId: opaqueId(intent.sceneId), scope: intent.scope,
       recommendedComplexity: intent.recommendedComplexity, deliverable: intent.deliverable,
       evidenceAccess: intent.evidenceAccess, registryFingerprint: opaqueId(intent.registryFingerprint),
+      ...(member(intent.targetUse, ['current_selection', 'other_target', 'unknown']) ? {targetUse: intent.targetUse} : {}),
       ...(member(intent.sourceNeed, SOURCE_NEEDS) ? {sourceNeed: intent.sourceNeed} : {}),
       ...(typeof intent.reason === 'string' ? {reason: intent.reason} : {}),
       ...(typeof intent.actualModel === 'string' ? {actualModel: intent.actualModel} : {}),
@@ -191,17 +208,17 @@ export function copyAnalysisDeliveryFields(input: AnalysisDeliveryFields): Analy
     };
   }
   const completion = input.completion;
-  if (completion?.schemaVersion === 1 && isProductionAgentRuntimeKind(completion.runtimeKind) &&
+  if (completion?.schemaVersion === 1 && isRecordedProductionRuntimeKind(completion.runtimeKind) &&
       member(completion.status, ['completed', 'incomplete', 'failed', 'cancelled', 'unknown'])) {
     output.completion = {
       schemaVersion: 1, ...candidate(completion), runtimeKind: completion.runtimeKind,
       status: completion.status,
-      ...(member(completion.reason, ['output_limit', 'turn_limit', 'timeout', 'budget_limit', 'provider_error', 'cancelled'])
+      ...(member(completion.reason, ANALYSIS_COMPLETION_REASONS)
         ? {reason: completion.reason} : {}),
       ...(typeof completion.sdkFinishReason === 'string' ? {sdkFinishReason: completion.sdkFinishReason} : {}),
     };
   }
-  if (member(input.outputOrigin, ['sdk_final', 'assistant_stream', 'evidence_rendered', 'runtime_fallback'])) {
+  if (member(input.outputOrigin, ['sdk_final', 'assistant_stream', 'model_tool_arguments', 'evidence_rendered', 'runtime_fallback'])) {
     output.outputOrigin = input.outputOrigin;
   }
   const appendix = input.runtimeAppendix;
@@ -210,7 +227,7 @@ export function copyAnalysisDeliveryFields(input: AnalysisDeliveryFields): Analy
     output.runtimeAppendix = {
       schemaVersion: 1, origin: 'runtime_fallback', sourceCandidate: candidate(appendix.sourceCandidate),
       text: appendix.text,
-      ...(member(appendix.reason, ['output_limit', 'turn_limit', 'timeout', 'budget_limit', 'provider_error', 'cancelled'])
+      ...(member(appendix.reason, ANALYSIS_COMPLETION_REASONS)
         ? {reason: appendix.reason} : {}),
     };
   }
@@ -319,6 +336,13 @@ export function analysisProjectionChanged(before: unknown, after: unknown): bool
   return analysisDeliveryFingerprint(before) !== analysisDeliveryFingerprint(after);
 }
 
+export function projectConclusionEvidence(measurements: NonNullable<AnalysisResult['conclusionEvidence']>,
+  projectText: (text: string) => string): AnalysisResult['conclusionEvidence'] {
+  const markdown = projectText(measurements.markdown);
+  if (!markdown.trim()) return undefined;
+  return {...measurements, markdown, evidenceRefIds: measurements.evidenceRefIds.filter(id => projectText(id) === id)};
+}
+
 /**
  * Redaction invalidates a binding; it cannot re-sign a different body. Empty
  * fingerprints deliberately represent no binding and remain empty on replay.
@@ -334,6 +358,11 @@ export function projectPrivateAnalysisDelivery(
   const bodyChanged = input.conclusion !== projection.conclusion;
   const contractChanged = analysisProjectionChanged(input.conclusionContract, projection.conclusionContract);
   const claimsChanged = bodyChanged || contractChanged || Boolean(projection.claimsChanged);
+  if (output.conclusionEvidence) {
+    const evidence = projectConclusionEvidence(output.conclusionEvidence, projectText);
+    if (evidence) output.conclusionEvidence = evidence;
+    else delete output.conclusionEvidence;
+  }
   if (output.turnIntent) {
     const {reason: _reason, actualModel: _model, finishReason: _finish, ...intent} = output.turnIntent;
     output.turnIntent = options.privateMetadata !== false ? intent

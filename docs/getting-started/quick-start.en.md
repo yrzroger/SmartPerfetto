@@ -8,8 +8,8 @@ This page selects the shortest startup path. For complete model and proxy config
 
 - **Windows desktop users**: prefer the `windows-x64` portable archive. Open the
   [Latest Release](https://github.com/Gracker/SmartPerfetto/releases/latest), download and
-  verify SHA256, use Extract All, run `SmartPerfetto.exe`, save/test/activate a Provider in
-  the UI, then load a trace. Follow the complete [Windows guide](windows.en.md).
+  verify SHA256, use Extract All, and run `SmartPerfetto.exe`. Open **Settings → Providers**
+  to save, test, and activate a provider, then load a trace. Follow the complete [Windows guide](windows.en.md).
 - **macOS or Linux desktop users**: download the matching `macos-arm64` or
   `linux-x64` portable archive; it bundles Node.js, the backend, the pre-built
   UI, and trace processor. Platform requirements are in
@@ -33,17 +33,17 @@ Initialize the submodule only when you need to modify the AI Assistant frontend 
 
 ## 3. Prepare Model Configuration
 
-You do not need to configure every runtime. For first setup, pick one entry point: UI Provider Manager, one Claude-compatible env block, one OpenAI-compatible env block, a custom Pi Agent Core / OpenCode block, or an explicitly installed Qoder SDK with local CLI auth/PAT.
+Analysis always runs on Pi Agent Core, so for first setup pick one model source: UI Provider Manager, one Claude-compatible env block, one OpenAI-compatible env block, or an explicit Pi model configuration.
 
-Claude Agent SDK requires an explicit API key/auth token or Bedrock/Vertex configuration through Provider Manager or env. Claude Code login and a Base URL alone do not configure the SDK.
+Provider Manager or env must carry an explicit API key/auth token or Bedrock/Vertex configuration. Claude Code login and a Base URL alone are not a configuration (a local OpenAI-compatible endpoint can omit the key).
 
 If you choose env configuration, create the env file:
 
 Step 1: run `cp backend/.env.example backend/.env`.
 
-Step 2: edit `backend/.env`. Uncomment `ANTHROPIC_API_KEY` for direct Anthropic access, uncomment one Claude Code / Anthropic-compatible provider block for compatible providers, use the OpenAI Agents SDK fields for OpenAI / OpenAI-compatible providers, or use the Pi Agent Core / OpenCode custom sections. Qoder is opt-in: review its terms, install `@qoder-ai/qoder-agent-sdk`, then use the Qoder section.
+Step 2: edit `backend/.env`. Uncomment `ANTHROPIC_API_KEY` for direct Anthropic access, uncomment one Claude Code / Anthropic-compatible provider block for compatible providers, use the `OPENAI_*` fields for OpenAI / OpenAI-compatible providers, or use the Pi Agent Core custom section for a full model definition. Pi calls that endpoint with its API and model. An old OpenCode setup migrates to Pi; a Qoder setup must be re-entered with an Anthropic- or OpenAI-compatible endpoint.
 
-`backend/.env.example` includes presets for common Claude-compatible and OpenAI-compatible providers such as DeepSeek, GLM, Qwen, Kimi, Doubao, MiniMax, MiMo, and TokenHub. Docker reads the repository-root `.env` file, including both Docker Hub images and local source Docker builds:
+`backend/.env.example` includes presets for common Claude-compatible and OpenAI-compatible providers such as DeepSeek, GLM, Qwen, Kimi, Doubao, MiniMax, MiMo, and TokenHub. Pi uses the main model only, so `CLAUDE_LIGHT_MODEL` / `OPENAI_LIGHT_MODEL` have no effect on it. Docker reads the repository-root `.env` file, including both Docker Hub images and local source Docker builds:
 
 Step 1: run `cp .env.example .env`.
 
@@ -90,8 +90,8 @@ The backend starts automatically and the frontend uses the checked-in pre-built 
 ## 6. Docker Or Source Users: First Analysis
 
 1. Open `http://localhost:10000`.
-2. Load a Perfetto trace.
-3. Open AI Assistant.
+2. If you have not configured a model, open **Settings → Providers** in the home page sidebar. Add, save, test, and activate a provider before loading a trace.
+3. Load a Perfetto trace and open the timeline's AI Assistant.
 4. Ask a question, for example `Analyze scrolling jank`.
 
 Common prompts:

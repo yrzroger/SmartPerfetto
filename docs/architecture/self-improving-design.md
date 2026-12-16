@@ -6,7 +6,7 @@ legacy 组件边界见下文
 **权威源**：生产启动代码、类型、配置解析和测试；本文不保存 PR/实施历史
 
 Self-Improving 的目标是让历史分析结果在受控边界内改善后续分析，同时不把模型输出
-直接升级成事实、代码或公共知识。Web UI、CLI、API、五种 runtime、报告、snapshot
+直接升级成事实、代码或公共知识。Web UI、CLI、API、各 runtime、报告、snapshot
 和私有知识投影仍遵守[产品面规则](../../.claude/rules/product-surface.md)。
 面向部署者和管理员的启用、权限、用户影响与测试步骤见
 [Self-Evolution 使用与验收](../getting-started/self-evolution.md)；本文只维护运行时
@@ -36,6 +36,9 @@ Self-Improving 的目标是让历史分析结果在受控边界内改善后续�
 
 “组件存在”不等于“产品已启用”。对外说明、配置示例和运维判断必须以上表和
 `backend/src/index.ts` 的实际启动链为准。
+
+跨会话记忆的撤回、运行中上下文失效与恢复边界见
+[记忆治理](memory-governance.md)。生命周期 `confirmed` 不代表事实核验通过。
 
 ## Self-Evolution V1 控制闭环
 
@@ -101,9 +104,9 @@ treatment entries 一一对应；调用方临时构造的任意 artifact 不能�
 
 ### Pattern memory
 
-完整与 quick 分析路径可以保存有界 pattern。Provenance schema 可以携带 run、session、
-turn 和 trace 内容身份；当前主 runtime 写入 session/turn，并按 `traceFeatures` 相似度和
-可选 `bucketKey` 去重。正向、负向与 quick bucket 分开存储，避免短期经验污染长期结果。
+Pi 可召回已准入的正向、负向与 quick pattern。对应写入仍在隐藏的 OpenAI 和 Claude 回退
+runtime。Pi 当前自动学习的是运行中已执行验证的 SQL 修正经验。旧 pattern 的 provenance
+可以携带 run、session、turn 和 Trace 内容身份，不同类型使用独立存储。
 
 Pattern 的生命周期状态与反馈投影分开持久化。active feedback 仍保留时间语义：
 
@@ -119,7 +122,8 @@ provisional
 私有上下文标记签发学习权限，并绑定 runId（`services/security/durableLearning.ts`）；
 私有、unknown 和回放等没有权限的 run 都不写入。store 在保存时给条目盖准入戳
 `learningAdmission`；读取、合并、淘汰和租户导出只认带戳的条目，没有戳的条目最先被淘汰，
-并随 TTL 过期。SQL 修正对遵循同一规则。私有 run 与公开 run 读取同一批已准入经验。
+并随 TTL 过期。SQL 修正对只召回已准入且在有效期内的记录。来源饱和时保留现有谱系，
+已准入但结构异常的历史条目隔离留存。私有 run 与公开 run 读取同一批已准入经验。
 
 反馈写入按 `(tenantId, workspaceId)` 单写者分配 sequence，先 fsync append-only
 JSONL，再推进 `effective_feedback` 与 dirty-target revision。崩溃不会回滚事实日志；
@@ -160,7 +164,7 @@ Case 知识只来自人工策展：Markdown 经 `npm --prefix backend run ingest
   `finalizeAnalysisResult` 在 contract 完成 owner 投影之后、任何交付绑定之前写入
   `conclusionContract.caseRecommendations`，这是新结果推荐的唯一来源；其 `evidenceRefs` 是签名
   所读的 Trace 证据，`matchedSignatures` 单列签名名。这是签名匹配，不是 claim 验证，报告也
-  这样标注。召回失败只记日志（固定文案），结果不带推荐。召回不进入语义复核，也不决定报告
+  这样标注。召回失败只记日志（固定文案），结果不带推荐。召回不参与交付保证，也不决定报告
   要求：模型在写答案时看不到命中，scrolling 因此不再有引用 case 的要求，`strong_case_retrieval`
   条件已退役（自定义策略仍声明时按 `invalid_condition` 处理）。CLI、对话与 scene run 不召回。
 - `CASE_EVOLUTION_PROMPT_INJECT_ENABLED`：把已准入的 case 作为背景注入 system prompt，需要检索
@@ -294,7 +298,7 @@ fingerprint 和 supersede。这些是可测试组件，不代表生产启动：
   对账时被标为 `validationState: error` / `inert_injection_target_unsupported`
   （quarantined），报告中有同名 `validation_error` issue，且永不应用；RunManifest
   的 `injections.phaseHints` 保留为恒空数组，supersede 库的 `phase_hint_id` 列保留但不再读写。
-  需要影响运行时的注入请用 `skillNotes`（由五个 runtime 消费），需要绑定实际取证的义务
+  需要影响运行时的注入请用 `skillNotes`（由各 runtime 消费），需要绑定实际取证的义务
   请用场景的 `investigation_contract`；
 - 内容扫描、fingerprint 和测试通过也只生成候选变更，永不自动 merge；
 - Skill SQL patch 没有可用入口。

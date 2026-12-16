@@ -215,9 +215,10 @@ function columnUnitsForModel(context: DirectModelProjectionTable): Readonly<Reco
   return entries.length > 0 ? Object.freeze(Object.fromEntries(entries)) : undefined;
 }
 
-/** Current issued, direct-mapped producer units for model context; never evidence authority. */
-export function projectEvidenceColumnUnitsForModel<T>(displayData: T, witness?: EvidenceTableWitness):
-  Readonly<Record<string, string>> | undefined {
+/** Availability of the backing capture, not completeness of a page, query or trace population. */
+export function projectEvidenceCaptureMetadataForModel<T>(displayData: T, witness?: EvidenceTableWitness): {
+  captureRows: 'available' | 'empty' | 'unavailable'; columnUnits?: Readonly<Record<string, string>>;
+} {
   const context = directModelProjectionTable(displayData, witness);
   if (typeof context === 'string' || context.table.rows.some((row, rowIndex) =>
     context.rawIndexes.some((index, columnIndex) => {
@@ -225,8 +226,9 @@ export function projectEvidenceColumnUnitsForModel<T>(displayData: T, witness?: 
       if (raw === undefined) return true;
       const projected = typeof raw === 'string' ? boundedModelString(raw).value : raw;
       return !Object.is(context.displayRows[rowIndex][columnIndex], projected);
-    }))) return undefined;
-  return columnUnitsForModel(context);
+    }))) return {captureRows: 'unavailable'};
+  const columnUnits = columnUnitsForModel(context);
+  return {captureRows: context.table.rows.length ? 'available' : 'empty', ...(columnUnits ? {columnUnits} : {})};
 }
 
 /**
@@ -302,6 +304,19 @@ export function capturedNativeRow(witness: EvidenceTableWitness, rowIndex: numbe
 export function capturedRawSqlContext(witness: EvidenceTableWitness): Readonly<{traceId: string; traceSide: 'current' | 'reference'}> | undefined {
   return rawContexts.get(witness);
 }
+/** The authored Skill step whose SQL returned a captured table. Kept beside the witness, never serialized. */
+export interface CapturedProducer {
+  readonly skillId: string;
+  readonly stepId: string;
+}
+const producers = new WeakMap<EvidenceTableWitness, CapturedProducer>();
+export function recordCaptureProducer(witness: EvidenceTableWitness, producer: CapturedProducer): void {
+  producers.set(witness, Object.freeze({skillId: producer.skillId, stepId: producer.stepId}));
+}
+export function capturedProducer(witness: EvidenceTableWitness): CapturedProducer | undefined {
+  return producers.get(witness);
+}
+
 export function attachEvidenceTable(owner: object, witness: EvidenceTableWitness): void {
   if (!tables.has(witness)) throw new Error('Unissued evidence table witness');
   owners.set(owner, witness);

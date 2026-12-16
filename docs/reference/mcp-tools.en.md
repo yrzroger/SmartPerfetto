@@ -12,7 +12,7 @@ Tool implementation
   -> request-visible tool surface
 ```
 
-`claudeMcpServer.ts` implements the tools. `mcpToolRegistry.ts` is the source of truth for descriptors, exposure levels, and allowlists. Claude runtime uses the in-process MCP server directly; OpenAI runtime reads the same registry and adapts descriptors into OpenAI Agents SDK function tools.
+`claudeMcpServer.ts` implements the tools. `mcpToolRegistry.ts` is the source of truth for descriptors, exposure levels, and allowlists. Pi Agent Core builds request-scoped native tools from the same registry; the hidden fallback Claude and OpenAI engines adapt it to an in-process MCP server and function tools.
 
 Do not hardcode the total tool count in code or docs. Treat the registry and tests as authoritative.
 
@@ -45,16 +45,16 @@ Agent wants a tool call
 
 | Tool | Purpose | Notes |
 |---|---|---|
-| `execute_sql` | Run Perfetto SQL on the current trace | Supports summary mode and artifact pagination/truncation. Summary results (explicit, or automatic above 50 rows when an artifact store exists) list `sampleRows` as `{rowIndex, values}` in interest order, where `rowIndex` is the row's zero-based index in the complete result, and carry `rowShape: "indexed_rows@1"`; smaller raw results, and any result without an artifact store, keep plain `rows` in result order from row 0 (at most the first 200) |
+| `execute_sql` | Run Perfetto SQL on the current trace | Supports summary mode and artifact pagination/truncation. Summary results (explicit, or automatic above 50 rows when an artifact store exists) list `sampleRows` as `{rowIndex, values}` in interest order, where `rowIndex` is the row's zero-based index in the complete result, and carry `rowShape: "indexed_rows@1"`; smaller raw results, and any result without an artifact store, keep plain `rows` in result order from row 0 (at most the first 200). When result columns are direct projections (including `*` and aliases) of one documented stdlib module table or view, the result carries `stdlibColumnDocs`: column descriptions from `perfetto_stdlib_docs`, each `relation.column` once per run, bounded in count and length; joins, aggregates and expression columns get none. Where Perfetto's description lacks a unit or meaning SmartPerfetto knows, that column also carries `unit` and `semantics` from the curated `backend/strategies/stdlib-column-semantics.yaml`, and the result names it in `overlaySource: "smartperfetto_stdlib_column_semantics"`. They are documentation only, never `columnUnits` or evidence |
 | `invoke_skill` | Run a YAML Skill analysis pipeline | Preferred evidence path; returns DataEnvelope / artifacts |
-| `list_skills` | List available Skills | Filterable by category; count comes from the file tree |
+| `list_skills` | Discover available Skills | Optionally pass `category` to browse. Pass only `skillId` for a specific Skill's input contract and process scope support. Pass `metricId` for registered producers and use the returned `nextOffset` as `offset` for later pages. Returns metadata only |
 | `detect_architecture` | Detect rendering architecture for the trace | Guides strategy and pipeline analysis |
-| `analyze_wait_chain` | Break one thread's window into running / runnable / sleeping / uninterruptible time, longest waits, wake sources, and the recursed waker chain | Shares the critical-path engine; `wake_source_class` is a candidate label, not a root cause. The headline is `attributableMs` / `attributablePercentage` (other threads running, runnable or in uninterruptible wait); `blockingMs` is path coverage and includes `eventWaitMs`, other threads' interruptible sleeps where Perfetto ends the wake chain (`topWaits[].terminal: true`). Read `rootWait.context` (`in_slice` / `between_slices` / `no_slice_data`) with the `idle_wait` anomaly (the wait sat between slices with a low attributable share: idle, not slow) and `peer_event_wait` (the chain ends in another thread waiting for a network, timer or device event: that is the blocker); `longestAttributable` and `longestEventWait` name the longest attributable segment and the longest chain-end wait, and `anomalies[].id` carries the stable id. `available: false` carries `unavailableReason` (`task_state_running`, `no_waiting_time`, `no_critical_path_stack` when `sched_waking` is missing, or `wait_open_at_trace_end` when the selected wait never ended before the trace did). Placeholders a strict schema forces a model to fill (`""`, `"null"`, utid/tid/upid/pid 0, `main_thread: false`, a 0..0 window) count as absent; `thread_state_id` 0 is a valid row id. A `thread_state_id` that disagrees with the requested thread, process or window is dropped with a `thread_state_id_ignored_conflict` warning when a thread and a whole window are also given, and otherwise refused as `selector_conflict` (with `threadStateOwner`, `requestedThread` and `conflicts`). A thread with no thread_state row in the window is refused as `no_thread_state_in_window` (`action_required: choose_thread_with_sched_data`, with `processHasSchedData` and up to five candidate threads that have scheduling data). Every refusal carries `action_required` and does not count as a tool failure. Defaults come from the engine's `CRITICAL_PATH_DEFAULTS.agent` (200 displayed segments, recursion depth 1, child budget 16); `max_segments` / `recursion_depth` override them. The chain already follows each waker to its own waker; recursion re-runs the critical path inside the longest segments of other threads. Besides the segment table the tool stores a one-row summary (`summaryArtifactId` / `summaryEvidenceRefId`); the projection's headline numbers are read verbatim from that row (including `attributable_ns` / `event_wait_ns`) and `summaryRow` lists that row's citable cells under their column names: the exact ns, the thread's own `sleeping_ns` / `uninterruptible_ns` / `runnable_ns` / `running_ns`, and `root_wait_*` (where the wait sat) and `direct_waker_*` (what ended it). An anomaly table (`anomaliesEvidenceRefId`, one `id` / `severity` row per anomaly, empty when none was raised) is stored too; the segment table carries a `path_role` column. `*_ns`, `start_ts`, `dur_ns` and `utid` carry native-producer semantics, so numeric claims citing them are deterministically verifiable; rounded `*_ms`, shares and counts carry none |
+| `analyze_wait_chain` | Break one thread's window into running / runnable / sleeping / uninterruptible time, longest waits, wake sources, and the recursed waker chain | Shares the critical-path engine; `wake_source_class` is a candidate label, not a root cause. The headline is `attributableMs` / `attributablePercentage` (other threads running, runnable or in uninterruptible wait); `blockingMs` is path coverage and includes `eventWaitMs`, other threads' interruptible sleeps where Perfetto ends the wake chain (`topWaits[].terminal: true`). Read `rootWait.context` (`in_slice` / `between_slices` / `no_slice_data`) with the `idle_wait` anomaly (the wait sat between slices with a low attributable share: idle, not slow) and `peer_event_wait` (the chain ends in another thread waiting for a network, timer or device event: that is the blocker); `longestAttributable` and `longestEventWait` name the longest attributable segment and the longest chain-end wait, and `anomalies[].id` carries the stable id. `available: false` carries `unavailableReason` (`task_state_running`, `no_waiting_time`, `no_critical_path_stack` when `sched_waking` is missing, or `wait_open_at_trace_end` when the selected wait never ended before the trace did). Placeholders a strict schema forces a model to fill (`""`, `"null"`, utid/tid/upid/pid 0, `main_thread: false`, a 0..0 window) count as absent; `thread_state_id` 0 is a valid row id. A `thread_state_id` that disagrees with the requested thread, process or window is dropped with a `thread_state_id_ignored_conflict` warning when a thread and a whole window are also given, and otherwise refused as `selector_conflict` (with `threadStateOwner`, `requestedThread` and `conflicts`). A thread with no thread_state row in the window is refused as `no_thread_state_in_window` (`action_required: choose_thread_with_sched_data`, with `processHasSchedData` and up to five candidate threads that have scheduling data). Every refusal carries `action_required` and does not count as a tool failure. Defaults come from the engine's `CRITICAL_PATH_DEFAULTS.agent` (200 displayed segments, recursion depth 1, child budget 16); `max_segments` / `recursion_depth` override them. The chain already follows each waker to its own waker; recursion re-runs the critical path inside the longest segments of other threads. Besides the segment table the tool stores a one-row summary (`summaryArtifactId` / `summaryEvidenceRefId`); the projection's headline numbers are read verbatim from that row (including `attributable_ns` / `event_wait_ns`) and `summaryRow` lists that row's citable cells under their column names: the exact ns, the thread's own `sleeping_ns` / `uninterruptible_ns` / `runnable_ns` / `running_ns`, and `root_wait_*` (where the wait sat) and `direct_waker_*` (what ended it). An anomaly table (`anomaliesEvidenceRefId`, one `id` / `severity` row per anomaly, empty when none was raised) is stored too; the segment table carries a `path_role` column. `*_ns`, `start_ts`, `dur_ns` and `utid` carry native-producer semantics (exact units an answer should prefer); rounded `*_ms`, shares and counts carry none |
 | `lookup_sql_schema` | Search Perfetto SQL schema / stdlib index | Available in quick and full paths |
 | `query_perfetto_source` | Search Perfetto stdlib SQL source | Falls back to packaged indexes when source is absent |
 | `list_stdlib_modules` | List Perfetto stdlib modules | Avoids putting the full module list in the prompt |
 
-`execute_sql` and `invoke_skill` gather evidence; they are not the final report boundary. Final output still passes through result normalization, evidence/claim verification, report generation, snapshots, and frontend projection.
+`execute_sql` and `invoke_skill` gather evidence; they are not the final report boundary. Final output still passes through result normalization, finalization (delivery assurance and identity resolution), report generation, snapshots, and frontend projection.
 
 ## Knowledge, Memory, And Baselines
 
@@ -89,8 +89,7 @@ the whole section's `lineRange`, `part` / `partCount` and that part's text; a
 part already delivered in the run returns `alreadyDelivered` with no text and no
 charge. A reference resolves only in the run that issued it; an unissued id is a
 policy refusal (`action_required: use_reference_id_from_search_knowledge`), and
-a `kref-` reference is neither trace evidence nor a source reference in a
-declaration. Each call rechecks the authorization context and the pinned index
+a `kref-` reference is neither trace evidence nor a source reference. Each call rechecks the authorization context and the pinned index
 generation before and after the read (`analysis_context_changed_restart_required`).
 Text draws on the knowledge token pool (cut with `truncated` and `budgetExhausted` past it; a cut part is not completed later in the run); the
 search and read counts and the part size are `knowledge` in
@@ -109,7 +108,7 @@ counts, `knowledgeBaseId`, the part position and a closed refusal action.
 | `resolve_hypothesis` | Mark a hypothesis confirmed, rejected, or unresolved |
 | `flag_uncertainty` | Mark uncertainty or missing evidence explicitly |
 | `write_analysis_note` | Persist session analysis notes when configured |
-| `fetch_artifact` | Page through large SQL/Skill artifacts when an artifact store exists. `detail="rows"` returns `rows` as `{rowIndex, values}` with `rowIndex = offset + position` (artifact-wide) and `rowShape: "indexed_rows@1"`; `detail="full"` keeps the original structure |
+| `fetch_artifact` | Page through large SQL/Skill artifacts when an artifact store exists. `detail="rows"` returns `rows` as `{rowIndex, values}` with `rowIndex = offset + position` (artifact-wide) and `rowShape: "indexed_rows@1"`; a page stops at its 64 KiB byte budget (an `execute_sql` result over that budget also becomes a summary plus artifact), reporting `returnedRows` and `nextOffset`; `detail="full"` keeps the original structure, row- and byte-capped |
 | `lookup_strategy_detail` | Read the complete detail for a detail ref from the scene strategy catalog, from the run's pinned strategy registry; informational, does not satisfy expectedCalls |
 | `read_session_history` | Read earlier turns of this session as typed history (paged by `turnId`, `offset` / `limit`, `textOffset` / `maxChars`); keeps native partial/unknown status, uncertainties, and declared locators, and returns source-derived history only under the same authorization fingerprint. Not evidence acquisition; available under `existing_only` |
 | `propose_scene_timeline` | Scene reconstruction runs only (internal): submit a scene timeline candidate revision against a `baseRevision`; see [Scene Reconstruction](../architecture/scene-reconstruction.en.md) |
@@ -167,10 +166,11 @@ Graph tools return only `codebaseId`, relative `CodeRef` values, sanitized proce
 
 Source conclusions use dual evidence: Trace/Skill/SQL proves occurrence in the
 current trace, while a `CodeRef` explains a candidate implementation mechanism.
-A `CodeRef` alone cannot raise occurrence or root-cause confidence. The model
-declares only the bound reference IDs; the server computes the claim standing.
-The strongest, `trace_linked`, requires a read body (body/indexed) plus verified
-same-claim trace occurrence; `metadata_only` produces locate-only references.
+A `CodeRef` alone cannot raise occurrence or root-cause confidence. The answer
+cites source by writing a location this run returned; the server matches each
+written location against the run's issued references (`passed`, or an advisory
+`coverage_incomplete` for an unmatched or ambiguous one). `metadata_only`
+produces locate-only references.
 
 GitNexus is an independent optional third-party tool. Its [official project](https://github.com/abhigyanpatwari/GitNexus) and [npm package](https://www.npmjs.com/package/gitnexus) currently declare the [PolyForm Noncommercial 1.0.0](https://github.com/abhigyanpatwari/GitNexus/blob/main/LICENSE) license. Users must review the upstream terms before use. This is not legal advice.
 
@@ -191,12 +191,12 @@ Comparison tools are registered only when `referenceTraceId` and comparison cont
 3. Use an optional code graph for candidate navigation only after trace/Skill/SQL points to an implementation; never substitute graph relationships for trace evidence.
 4. With selected source and a queryable anchor, narrow candidates with index-free `search_codebase`, then verify conclusion-bearing relationships with bounded `read_codebase_file` when consent permits; otherwise record a structured source-use stop decision first.
 5. Page large results through artifacts instead of filling agent context.
-6. Tie claims to trace evidence, Skill output, claim verification, or explicit uncertainty.
+6. Tie claims to trace evidence, Skill output, or explicit uncertainty.
 7. Keep live chat readable while preserving audit evidence in reports, CLI artifacts, and snapshots.
 
 ## Maintenance Checklist
 
-- Tool implementation or visibility changes: update `claudeMcpServer.ts`, `mcpToolRegistry.ts`, OpenAI adapter tests, and this page.
+- Tool implementation or visibility changes: update `claudeMcpServer.ts`, `mcpToolRegistry.ts`, Pi native tool tests, and this page.
 - Code-aware tool changes: check `docs/getting-started/code-aware-analysis*.md`.
 - Comparison tool changes: check comparison docs, CLI docs, and report/snapshot contracts.
 - Do not add a static total tool count; generate current inventory from the registry or source when needed.

@@ -7,6 +7,7 @@ import { normalizeWaitChainSelectors } from '../services/criticalPathSelectors';
 import { waitClassText } from '../services/criticalPathText';
 import { KNOWLEDGE_REFUSAL_ACTIONS, KNOWLEDGE_TOOL_NAMES, knowledgeResultShape } from '../services/knowledge/knowledgeTools';
 import { DEFAULT_OUTPUT_LANGUAGE, localize, type OutputLanguage } from './outputLanguage';
+import {diagnosticLogIdentity} from '../utils/logger';
 import type { TracePaneSide, TracePairContext, TraceSource } from './types';
 
 const MCP_PREFIX = 'mcp__smartperfetto__';
@@ -415,8 +416,6 @@ export function formatToolCallNarration(
         ? localize(language, `标记不确定性：${reason}`, `Flag uncertainty: ${reason}`)
         : localize(language, '标记不确定性：说明当前结论还缺哪类证据', 'Flag uncertainty: note which evidence is still missing'));
     }
-    case 'check_conclusion_draft':
-      return localize(language, '检查草稿的数字与引用绑定', 'Check draft numeric and reference bindings');
     case 'fetch_artifact': {
       const artifactId = readString(args.artifactId || args.id) || '?';
       const detail = readString(args.detail || args.level) || 'rows';
@@ -614,8 +613,7 @@ export function formatToolCallNarration(
         : localize(language, '读取场景方法论：确认这类问题的标准判据', 'Read the scene methodology: confirm the standard criteria for this problem class'));
     }
     // Registered only by the standalone public MCP server
-    // (bin/smartperfetto-mcp.ts), which OpenCode reaches behind its standalone
-    // gate; the analysis server has no such tool.
+    // (bin/smartperfetto-mcp.ts); the analysis server has no such tool.
     case 'lookup_blog_knowledge': {
       const query = readString(args.query);
       return shorten(query
@@ -1089,7 +1087,13 @@ function narrateToolFailure(
   body: Record<string, unknown>,
   language: OutputLanguage,
 ): string {
-  const detail = readErrorText(body);
+  const rawDetail = readErrorText(body);
+  // The default CLI now shows failed outcomes. Native SQL errors may echo
+  // literals or source snippets; use the same bounded diagnosis as the log.
+  // Typed policy actions and machine codes keep their existing repair text.
+  const sqlDiagnostic = (toolName === 'execute_sql' || toolName === 'execute_sql_on') && rawDetail &&
+    !readString(body.action_required) && !/^[a-z][a-z0-9_]*$/.test(rawDetail);
+  const detail = sqlDiagnostic ? diagnosticLogIdentity(rawDetail, {domain: 'trace_processor', classifier: 'sql'}) : rawDetail;
   return shorten(detail
     ? localize(language, `${toolName} 失败：${detail}`, `${toolName} failed: ${detail}`)
     : localize(language, `${toolName} 失败`, `${toolName} failed`));
@@ -1227,8 +1231,6 @@ export function formatToolResultNarration(input: ToolResultNarrationInput): stri
         ? localize(language, 'SQL 未查到匹配数据', 'SQL matched no rows')
         : '';
     }
-    case 'check_conclusion_draft':
-      return '';
     case 'fetch_artifact': {
       const rows = readCount(body.rows) ?? readCount(body.totalRows);
       return rows === 0
@@ -1236,15 +1238,18 @@ export function formatToolResultNarration(input: ToolResultNarrationInput): stri
         : '';
     }
     case 'detect_architecture': {
-      // A genuine outcome: the dispatch could not know which pipeline it is.
       const type = readString(body.type);
       if (!type) return '';
+      if (type === 'UNKNOWN') return localize(language,
+        '目标应用的出图证据不足，管线未定', 'Insufficient output evidence to identify the target app’s pipeline');
       const confidence = typeof body.confidence === 'number' && Number.isFinite(body.confidence)
         ? body.confidence
         : undefined;
-      const confidenceText = confidence !== undefined
-        ? localize(language, `（置信度 ${confidence.toFixed(2)}）`, ` (confidence ${confidence.toFixed(2)})`)
-        : '';
+      const observedShare = asRecord(body.additionalInfo).confidenceMeaning === 'observed_output_share';
+      const confidenceText = confidence === undefined ? ''
+        : observedShare
+          ? localize(language, `（观测出图占比 ${Math.round(confidence * 100)}%）`, ` (${Math.round(confidence * 100)}% of observed output)`)
+          : localize(language, `（置信度 ${confidence.toFixed(2)}）`, ` (confidence ${confidence.toFixed(2)})`);
       return shorten(localize(
         language,
         `识别为 ${type} 渲染架构${confidenceText}`,

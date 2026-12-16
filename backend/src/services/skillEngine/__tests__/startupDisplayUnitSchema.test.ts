@@ -10,12 +10,13 @@ import {describe, it, expect} from '@jest/globals';
 import {createSkillExecutor} from '../skillExecutor';
 import {normalizeSkillDefinition, SkillRegistry} from '../skillLoader';
 import {ArtifactStore} from '../../../agentv3/artifactStore';
-import {captureEvidenceTable, capturedEvidenceTable, evidenceTableFor, getCapturedAnchorFacts} from '../../evidence/evidenceCapture';
+import {captureEvidenceTable, capturedEvidenceTable, evidenceTableFor, getCapturedAnchorFacts, evidenceCaptureHash} from '../../evidence/evidenceCapture';
 import {investigationCaptureFields} from '../../evidence/investigationEvidenceLedger';
 import {prepareClaimEvidence} from '../../evidence/claimEvidencePreparation';
 import {runClaimVerification} from '../../verifier/claimVerificationRunner';
 import {buildTraceProcessorQueryProvenance} from '../../traceProcessorConnectionModel';
 import {buildColumnDefinitions, validateColumnDefinition} from '../../../types/dataContract';
+import {fingerprintSkillDefinition} from '../../selfEvolution/skillFingerprint';
 
 describe('startup display unit contracts', () => {
   const loadYaml = (relativePath: string) => {
@@ -27,6 +28,30 @@ describe('startup display unit contracts', () => {
     const column = columns?.find((c: any) => c.name === name);
     expect(column).toBeDefined();
     return column;
+  };
+
+  const startupOverviewSql = () => loadYaml('skills/atomic/startup_events_in_range.skill.yaml').sql
+    .replaceAll('${package}', '')
+    .replaceAll('${startup_id}', 'NULL')
+    .replaceAll('${startup_type}', '')
+    .replaceAll('${start_ts}', 'NULL')
+    .replaceAll('${end_ts}', 'NULL');
+
+  const createStartupOverviewDb = () => {
+    const db = new Database(':memory:');
+    db.exec(`
+      CREATE TABLE android_startups(startup_id INTEGER, package TEXT, startup_type TEXT, ts INTEGER, ts_end INTEGER, dur INTEGER);
+      CREATE TABLE _startup_events(ts INTEGER, dur INTEGER, ts_end INTEGER, package_name TEXT);
+      CREATE TABLE android_startup_time_to_display(startup_id INTEGER, time_to_initial_display INTEGER, time_to_full_display INTEGER);
+      CREATE TABLE android_startup_threads(startup_id INTEGER, utid INTEGER, is_main_thread INTEGER, ts INTEGER, dur INTEGER);
+      CREATE TABLE thread_track(id INTEGER, utid INTEGER);
+      CREATE TABLE slice(track_id INTEGER, name TEXT, ts INTEGER, dur INTEGER);
+      CREATE TABLE android_startup_processes(startup_id INTEGER, upid INTEGER);
+      CREATE TABLE process(upid INTEGER, start_ts INTEGER);
+      CREATE TABLE thread(utid INTEGER, upid INTEGER);
+      CREATE TABLE thread_state(utid INTEGER, ts INTEGER);
+    `);
+    return db;
   };
 
   it('keeps startup display tails on native half-open clipped methodology', () => {
@@ -78,27 +103,12 @@ describe('startup display unit contracts', () => {
   });
 
   it('emits an exact launch UPID only when the startup process is unambiguous', () => {
-    const skill = loadYaml('skills/atomic/startup_events_in_range.skill.yaml');
     const parent = loadYaml('skills/composite/startup_analysis.skill.yaml').steps
       .find((step: any) => step.id === 'get_startups');
     expect(getColumn(parent.display.columns, 'upid')).toMatchObject({type: 'number', hidden: true});
-    const sql = skill.sql
-      .replaceAll('${package}', '')
-      .replaceAll('${startup_id}', 'NULL')
-      .replaceAll('${startup_type}', '')
-      .replaceAll('${start_ts}', 'NULL')
-      .replaceAll('${end_ts}', 'NULL');
-    const db = new Database(':memory:');
+    const db = createStartupOverviewDb();
     try {
       db.exec(`
-        CREATE TABLE android_startups(startup_id INTEGER, package TEXT, startup_type TEXT, ts INTEGER, ts_end INTEGER, dur INTEGER);
-        CREATE TABLE _startup_events(ts INTEGER, dur INTEGER, ts_end INTEGER, package_name TEXT);
-        CREATE TABLE android_startup_time_to_display(startup_id INTEGER, time_to_initial_display INTEGER, time_to_full_display INTEGER);
-        CREATE TABLE android_startup_threads(startup_id INTEGER, utid INTEGER, is_main_thread INTEGER, ts INTEGER, dur INTEGER);
-        CREATE TABLE thread_track(id INTEGER, utid INTEGER);
-        CREATE TABLE slice(track_id INTEGER, name TEXT, ts INTEGER, dur INTEGER);
-        CREATE TABLE android_startup_processes(startup_id INTEGER, upid INTEGER);
-        CREATE TABLE process(upid INTEGER, start_ts INTEGER);
         INSERT INTO android_startups VALUES
           (1, 'com.example', 'cold', 100, 1100, 1000),
           (2, 'com.example', 'warm', 200, 2200, 2000),
@@ -111,7 +121,7 @@ describe('startup display unit contracts', () => {
         INSERT INTO android_startup_processes VALUES (1, 42), (1, 42), (2, 43), (2, 44), (3, NULL);
         INSERT INTO process VALUES (42, 100), (43, 200), (44, 200);
       `);
-      const rows = db.prepare(sql).all() as Array<{
+      const rows = db.prepare(startupOverviewSql()).all() as Array<{
         startup_id: number; upid: number | null; dur_without_trampoline_ms: number; trampoline_ms: number;
       }>;
       expect(Object.fromEntries(rows.map(row => [row.startup_id, row.upid]))).toEqual({1: 42, 2: null, 3: null});
@@ -122,6 +132,117 @@ describe('startup display unit contracts', () => {
         .toEqual({1: [900, 100], 2: [2000, 0], 3: [3000, 0]});
     } finally {
       db.close();
+    }
+  });
+
+  it('discloses overlap classification and process observations without inferring a fork from first state', () => {
+    const db = createStartupOverviewDb();
+    try {
+      db.exec(`
+        INSERT INTO android_startups VALUES
+          (1, 'new.process', 'warm', 10000000000, 11000000000, 1000000000),
+          (2, 'activity.recreated', 'warm', 10000000000, 11000000000, 1000000000),
+          (3, 'unknown.birth', 'warm', 10000000000, 11000000000, 1000000000),
+          (4, 'ambiguous.process', 'hot', 10000000000, 11000000000, 1000000000),
+          (5, 'missing.process', 'warm', 10000000000, 11000000000, 1000000000),
+          (6, 'process.start.fallback', 'hot', 10000000000, 11000000000, 1000000000),
+          (7, 'activity.relaunch', 'hot', 10000000000, 11000000000, 1000000000),
+          (8, 'no.process.identity', 'hot', 10000000000, 11000000000, 1000000000),
+          (9, 'new.process', 'warm', 11000000000, 12000000000, 1000000000);
+        INSERT INTO android_startup_processes VALUES
+          (1,42), (2,43), (3,44), (4,45), (4,46), (5,47), (6,48), (7,49), (9,42);
+        INSERT INTO process VALUES
+          (42,9889000000), (43,9900000000), (44,NULL), (45,1000000000),
+          (46,2000000000), (48,9900000000), (49,1000000000);
+        INSERT INTO thread VALUES (142,42), (143,43), (144,44), (145,45), (146,46), (149,49);
+        INSERT INTO thread_state VALUES
+          (142,9889200000), (142,9890000000), (144,9890000000), (145,5000000000), (146,6000000000);
+        INSERT INTO android_startup_threads VALUES
+          (1,142,1,10000000000,1000000000), (2,143,1,10000000000,1000000000),
+          (4,145,1,10000000000,1000000000), (7,149,1,10000000000,1000000000);
+        INSERT INTO thread_track VALUES (242,142), (243,143), (245,145), (249,149);
+        INSERT INTO slice VALUES
+          (242,'bindApplication',9902000000,500000000),
+          (242,'bindApplication',9950000000,700000000),
+          (242,'performCreate:MainActivity',10100000000,100000000),
+          (242,'bindApplication',10100000000,12000000),
+          (242,'activityStart',10000000000,7000000),
+          (242,'activityStart',10999000000,5000000), -- count full slice crossing end
+          (242,'activityStart',11000000000,9000000), -- exclude slice starting at end
+          (242,'activityResume',10100000000,0),
+          (242,'activityResume',10200000000,-1),
+          (243,'activityResume',10300000000,33000000),
+          (245,'activityStart',10200000000,1000000), -- ambiguous launch process
+          (243,'performCreate:MainActivity',10100000000,100000000),
+          (245,'bindApplication',9900000000,500000000),
+          (249,'handleRelaunchActivity',10100000000,100000000),
+          -- Completed instants can follow the async end, as on real API 33+ traces.
+          (0,'launchingActivity#1:completed-warm:new.process',11000009000,0),
+          (0,'launchingActivity#1:completed-warm:new.process',11000010000,0),
+          (0,'launchingActivity#2:completed-warm:other.package',11000009000,0),
+          (0,'launchingActivity#3:completed-cold:unknown.birth',11000009000,0);
+      `);
+      const rows = db.prepare(startupOverviewSql()).all() as Array<Record<string, any>>;
+      const byId = new Map(rows.map(row => [row.startup_id, row]));
+      expect(rows).toHaveLength(9);
+      expect(byId.get(1)).toMatchObject({
+        startup_type: 'cold', original_type: 'warm', classification_basis: 'bindApplication overlap',
+        stdlib_platform_marker: 'launchingActivity#1:completed-warm:new.process',
+        bind_application_dur_ms: 12, activity_start_dur_ms: 12, activity_resume_dur_ms: null,
+        bind_app_start_ts: '9902000000', bind_app_end_ts: '10402000000',
+        process_start_ts: '9889000000', process_first_state_ts: '9889200000',
+        first_state_before_start_ms: 110.8,
+      });
+      expect(byId.get(2)).toMatchObject({
+        startup_type: 'warm', original_type: 'warm', classification_basis: 'performCreate without bindApplication',
+        bind_app_start_ts: null, bind_app_end_ts: null, process_first_state_ts: null,
+        first_state_before_start_ms: null,
+        bind_application_dur_ms: null, activity_start_dur_ms: null, activity_resume_dur_ms: 33,
+        stdlib_platform_marker: null,
+      });
+      // A first state only 110ms before launch cannot itself change warm to cold.
+      expect(byId.get(3)).toMatchObject({
+        startup_type: 'warm', original_type: 'warm', classification_basis: 'stdlib type retained',
+        process_start_ts: null, process_first_state_ts: '9890000000', first_state_before_start_ms: 110,
+        stdlib_platform_marker: null,
+      });
+      for (const id of [4, 5, 8]) {
+        expect(byId.get(id)).toMatchObject({
+          bind_application_dur_ms: null, activity_start_dur_ms: null, activity_resume_dur_ms: null,
+          bind_app_start_ts: null, bind_app_end_ts: null,
+          process_start_ts: null, process_first_state_ts: null, first_state_before_start_ms: null,
+        });
+      }
+      expect(byId.get(4)).toMatchObject({upid: null, startup_type: 'cold', classification_basis: 'bindApplication overlap'});
+      expect(byId.get(6)).toMatchObject({startup_type: 'cold', classification_basis: 'process.start_ts near startup'});
+      expect(byId.get(7)).toMatchObject({startup_type: 'warm', classification_basis: 'activity relaunch'});
+      expect(byId.get(8)).toMatchObject({startup_type: 'hot', classification_basis: 'stdlib type retained'});
+      // Separate launches on the same UPID retain the same first observation;
+      // their launch-relative delta is computed for each startup window.
+      expect(byId.get(9)).toMatchObject({
+        upid: 42, process_start_ts: '9889000000', process_first_state_ts: '9889200000',
+        first_state_before_start_ms: 1110.8,
+        stdlib_platform_marker: null,
+      });
+    } finally {db.close();}
+  });
+
+  it('exposes classification provenance in both atomic and composite overview displays', () => {
+    const atomic = loadYaml('skills/atomic/startup_events_in_range.skill.yaml');
+    const parent = loadYaml('skills/composite/startup_analysis.skill.yaml').steps
+      .find((step: any) => step.id === 'get_startups');
+    for (const columns of [atomic.display.columns, parent.display.columns]) {
+      for (const name of ['original_type', 'stdlib_platform_marker', 'classification_basis']) {
+        expect(getColumn(columns, name).type).toBe('string');
+        expect(getColumn(columns, name).hidden).not.toBe(true);
+      }
+      for (const name of ['bind_app_start_ts', 'bind_app_end_ts', 'process_start_ts', 'process_first_state_ts']) {
+        expect(getColumn(columns, name)).toMatchObject({type: 'timestamp', unit: 'ns', hidden: true});
+      }
+      expect(getColumn(columns, 'first_state_before_start_ms')).toMatchObject({type: 'number', unit: 'ms'});
+      for (const name of ['bind_application_dur_ms', 'activity_start_dur_ms', 'activity_resume_dur_ms']) {
+        expect(getColumn(columns, name)).toMatchObject({type: 'duration', format: 'duration_ms', unit: 'ms'});
+      }
     }
   });
 
@@ -962,6 +1083,11 @@ describe('Skill literal unit authority', () => {
 
 describe('startup primitive unit authority', () => {
   it.each([
+    ['thread_system_summary_in_range', 'total_target_threads', 'count', 'proved', 'numeric_operator_proved'],
+    ['thread_system_summary_in_range', 'state_count', 'count', 'proved', 'numeric_operator_proved'],
+    ['thread_system_summary_in_range', 'priority_value_count', 'count', 'proved', 'numeric_operator_proved'],
+    ['thread_system_summary_in_range', 'preemption_count', 'count', 'proved', 'numeric_operator_proved'],
+    ['thread_system_summary_in_range', 'migrations', 'count', 'proved', 'numeric_operator_proved'],
     ['startup_main_thread_slices_in_range', 'total_dur_ms', 'ms', 'proved', 'numeric_operator_proved'],
     ['startup_main_thread_states_in_range', 'total_dur_ms', 'ms', 'proved', 'numeric_operator_proved'],
     ['startup_sched_latency_in_range', 'total_wait_ms', 'ms', 'proved', 'numeric_operator_proved'],
@@ -999,16 +1125,22 @@ describe('startup primitive unit authority', () => {
     ['startup_binder_in_range', 'avg_dur_ms', 'ms', 'proved', 'numeric_operator_proved'],
     ['startup_binder_in_range', 'max_dur_ms', 'ms', 'proved', 'numeric_operator_proved'],
     ['startup_binder_in_range', 'all_percent_of_startup', '%', 'proved', 'numeric_operator_proved'],
-  ])('retains %s explicit units without inferring ambiguous percentage scale',
+  ])('retains %s %s explicit units without inferring ambiguous percentage scale',
     async (name, column, unit, status, reason) => {
     const skill = yaml.load(fs.readFileSync(path.join(process.cwd(), 'skills/atomic', `${name}.skill.yaml`), 'utf8')) as any;
     const columns = skill.display.columns.map((item: any) => item.name);
-    const row = skill.display.columns.map((item: any) => item.type === 'string' ? 'observed' : 2);
-    const executor = createSkillExecutor({query: async () => ({columns, rows: [row], durationMs: 1})});
+    const row: Array<string | number | null> = skill.display.columns.map((item: any) => item.type === 'string' ? 'observed' : 2);
+    const executedSql: string[] = [];
+    const executor = createSkillExecutor({query: async (_traceId: string, sql: string) => {
+      executedSql.push(sql);
+      return {columns, rows: [row], durationMs: 1};
+    }});
     // The Skill's own fragments, as the registry would supply them.
-    executor.setFragmentRegistry(new Map((skill.sql_fragments ?? []).map((fragment: string) =>
-      [fragment, fs.readFileSync(path.join(process.cwd(), 'skills', fragment), 'utf8').trim()])));
-    executor.registerSkill(normalizeSkillDefinition(skill, `${name}.skill.yaml`)!);
+    const fragments = new Map<string, string>((skill.sql_fragments ?? []).map((fragment: string) =>
+      [fragment, fs.readFileSync(path.join(process.cwd(), 'skills', fragment), 'utf8').trim()]));
+    executor.setFragmentRegistry(fragments);
+    const normalized = normalizeSkillDefinition(skill, `${name}.skill.yaml`)!;
+    executor.registerSkill(normalized);
     // A named run of a target-scoped Skill cites evidence that needs a verified
     // process identity, and this harness registers no resolver; unscoped, it needs none.
     const selector = skill.process_scope?.role === 'target' ? {} : {package: 'example.app'};
@@ -1060,6 +1192,68 @@ describe('startup primitive unit authority', () => {
       expect(facts?.fields[column]).not.toHaveProperty('clock');
     } else {
       expect(facts?.fields[column]).toBeUndefined();
+    }
+    if (name === 'thread_system_summary_in_range') {
+      // Keep the full original producer, including investigation_evidence:
+      // its metric field overrides the display field on the actual witness.
+      expect(normalized.investigation_evidence).toBeDefined();
+      expect(facts?.fields[column]).toMatchObject({unit: 'count', origin: {kind: 'skill_literal',
+        skillId: name, stepId: 'root', definitionFingerprint: fingerprintSkillDefinition(normalized, fragments),
+        selectedSqlHash: evidenceCaptureHash(executedSql[executedSql.length - 1])}});
+      if (column === 'preemption_count') {
+        expect(facts?.fields[column]).toMatchObject({metricId: 'system.thread.preemption.count'});
+        expect(skill.investigation_evidence.metrics.find((metric: any) => metric.value === column))
+          .toMatchObject({metric_id: 'system.thread.preemption.count', unit: 'count'});
+      }
+      for (const field of ['window_id', 'upid', 'pid', 'utid', 'tid', 'priority_min', 'priority_max']) {
+        expect(skill.display.columns.find((entry: any) => entry.name === field)).not.toHaveProperty('unit');
+        expect(facts?.fields[field]?.unit).toBeUndefined();
+      }
+      const verify = async (candidate: any, allowed = true) => {
+        const prepared = await prepareClaimEvidence({conclusionContract: candidate,
+          evidenceReadView: store.createEvidenceReadView({ownerKey: 'test',
+            allowedTraces: allowed ? [{traceId: 'trace', traceSide: 'current'}] : []})});
+        const proof = runClaimVerification({conclusionContract: candidate, preparedEvidence: prepared})
+          .claimVerificationResult.claimResults[0].deterministicProof;
+        expect(proof).toBeDefined();
+        if (!proof) throw new Error('Expected numeric-cell proof outcome');
+        return proof;
+      };
+      const wrongValue = structuredClone(conclusionContract);
+      wrongValue.claims[0].semantics.numeric.value = 3;
+      expect(await verify(wrongValue)).toMatchObject({status: 'rejected', reason: 'numeric_operator_rejected'});
+      const wrongUnit = structuredClone(conclusionContract);
+      wrongUnit.claims[0].semantics.numeric.unit = 'ms';
+      expect(await verify(wrongUnit)).toMatchObject({status: 'rejected', reason: 'unit_dimension_mismatch'});
+      const wrongReference = structuredClone(conclusionContract);
+      wrongReference.claims[0].references[0].artifactId = 'not-issued';
+      wrongReference.claims[0].semantics.scope.subjectRefs[0].artifactId = 'not-issued';
+      expect((await verify(wrongReference)).status).not.toBe('proved');
+      expect((await verify(conclusionContract, false)).status).not.toBe('proved');
+      for (const field of ['upid', 'priority_min']) {
+        const unitless = structuredClone(conclusionContract);
+        unitless.claims[0].references[0].column = field;
+        unitless.claims[0].semantics.scope.subjectRefs[0].column = field;
+        expect(await verify(unitless)).toMatchObject({status: 'candidate', reason: 'unit_authority_unknown'});
+      }
+      if (column === 'preemption_count' || column === 'migrations') {
+        row[columns.indexOf(column)] = null;
+        row[columns.indexOf(column === 'preemption_count' ? 'preemption_evidence' : 'placement_evidence')] = 'unavailable';
+        const unavailable = await executor.execute(name, 'trace', {start_ts: 0, end_ts: 10000000});
+        expect(unavailable.success).toBe(true);
+        const display = unavailable.displayResults[0];
+        const table = capturedEvidenceTable(evidenceTableFor(display)!);
+        expect(table?.rows[0][columns.indexOf(column)]).toBeNull();
+        const missingId = store.store({skillId: name, data: display.data, scopeProvenance: display.scopeProvenance,
+          sourceToolCallId: 'invoke:unavailable',
+          traceProvenance: buildTraceProcessorQueryProvenance({traceId: 'trace', traceSide: 'current'})});
+        expect(store.registerEvidenceCapture(missingId, evidenceTableFor(display)!, {evidenceRefId: 'unavailable-metric'})).toBe(true);
+        const zero = structuredClone(conclusionContract);
+        zero.claims[0].references[0] = {artifactId: missingId, rowIndex: 0, column, value: null};
+        zero.claims[0].semantics.scope.subjectRefs[0] = {...zero.claims[0].references[0]};
+        zero.claims[0].semantics.numeric.value = 0;
+        expect((await verify(zero)).status).not.toBe('proved');
+      }
     }
   });
 

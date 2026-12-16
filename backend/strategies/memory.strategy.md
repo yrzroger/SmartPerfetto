@@ -6,7 +6,7 @@ scene: memory
 investigation_contract:
   schema_version: 1
   profiles:
-    - {id: system_execution, version: 1}
+    - {id: system_execution, version: 2}
     - {id: causal_reasoning, version: 1}
   requirements:
     - id: memory_critical_path
@@ -123,7 +123,7 @@ final_report_contract:
 4. **外部诊断是补充证据**：ApplicationExitInfo、ProfilingManager/ProfilingTrigger 产物、线上 OOM/KOOM、heap dump、APM 指标可以补上下文，但必须标明来源、版本/API 边界、record/artifact 时间、进程身份和与当前 trace 的对应关系。需要机制背景时调用 `lookup_knowledge("observability-diagnostics")`。
 5. **缺失证据要进入结论**：trace 没有 heap graph、dmabuf、smaps、ApplicationExitInfo 或长窗口趋势时，只能输出候选和下一步采集建议。
 6. **Heap Graph 泄漏只按证据分级**：`reachable=1` 只能说明 sample 时仍可达；只有可达对象与 sample 前生命周期（如 `onDestroy` / `onDestroyView`）对齐时，才能写成高置信泄漏候选。同类 Activity/Fragment 多实例只能写低置信候选，即使最近生命周期是 active/inactive，也不能升级成已泄漏。
-7. **引用链从候选对象出发**：查 reference holder 时先收敛到 suspect object ids，再用 `heap_graph_reference.owned_id` 找持有者；引用来源需排除 Perfetto `_excluded_refs` 覆盖的 weak/phantom/finalizer referent 边；v56 的 `_excluded_refs` 不再排除 soft reference，不要自行把 soft referent 当作已过滤边，也不要对 heap graph 全量对象/引用做宽 JOIN 后直接下结论。
+7. **引用链从候选对象出发**：查 reference holder 时先收敛到 suspect object ids，再用 `heap_graph_reference.owned_id` 找持有者。排除 weak、phantom 和 finalizer reference 的 referent 边，保留 soft referent 与这些类型的其他字段。只在候选对象范围内查询持有关系。
 8. **RSS/Anon/Swap 是趋势辅证**：RSS 增长、单点跳跃、Peak/Avg 异常、Anon+Swap 占比能说明内存压力或增长形态，但不能单独证明 Java 泄漏或 PSS 问题。
 9. **Profiler 只能回答各自能看见的问题**：Memory counters/LMK 给系统和进程趋势，ART heap dump 给 Java/Kotlin 引用保留图但不给分配调用栈，heapprofd 按 (进程, heap) 给分配调用栈，不能把其中一个证据源升级成全量内存真相。heapprofd `libc.malloc` 同时记录分配和释放，才能区分未释放保留与分配 churn；Java 分配剖析（heap `com.android.art`）只记录分配、不记录 GC 释放，“未释放”恒等于分配，只能写分配 churn/GC 压力，Java 保留和泄漏只能用 heap dump 证明。
 10. **Heap dump 对比按 class 做，不按总量做**：两次 Java heap dump（同一 trace 的 continuous dump，或前后两份 trace）用 `android_heap_graph_class_growth` 比较。实例数看 reachable（heap graph 含未回收垃圾），retained 大小只取 class 聚合的 dominated 值，不要逐实例相加 dominated_size（自嵌套 class 会重复计数）。App/框架 class 与 libcore/数组分开看：`byte[]`、`Object[]`、`ArrayList` 的增长通常是载荷，泄漏原因在持有它们的 class。总堆平稳也不能排除泄漏（缓存、SoftReference 回收会掩盖增长）。
@@ -188,6 +188,7 @@ invoke_skill("android_process_state_residency", { process_name })
 | Heap dump class 增长 | `invoke_skill("android_heap_graph_class_growth")`；两份 trace 用 `compare_skill("android_heap_graph_class_growth")` | 同一进程有多次 dump 时直接给首次→末次的 class 增长；前后两份 trace 各一次 dump 时两侧各跑一次排名，只在一侧出现的 class 用 `class_names` 再跑一次拿到两侧对齐的行（缺失为 0），`graph_sample_ts` 只能按侧传 |
 | RSS/Swap 增长 | `invoke_skill("memory_growth_detector")` | 用 RSS 增长率、斜率、单次跳跃、Peak/Avg、Anon+Swap 占比判断增长型内存压力；只能作为泄漏辅证 |
 | Bitmap 内存 | `invoke_skill("android_bitmap_memory_per_process")` | 图片/纹理密集应用的 Bitmap footprint；有 heap graph 时同时看 width/height/density/storage/source attribution |
+| Bitmap 存活集形状 | `invoke_skill("android_bitmap_memory_per_process")` 的 `bitmap_live_shape` | Bitmap Memory/Count 是存活集 counter（释放即回落）：`retained_growth_across_gc` = 期间发生过 GC 仍从不回落，存活集只增不减；有回落是分配后回收。RSS 不计未触碰的像素页，RSS 不涨不能否定 Bitmap 存活集增长；定位持有者仍需 heap graph |
 | Native Heap / Java 分配 | `invoke_skill("native_heap_breakdown")` | trace 含 heapprofd 时，先读 `heap_profile_inventory` 的 (进程, heap) 与 `retention_claim`，再看按进程 × heap 的热点；只覆盖 profiler 启动后的分配 |
 | GC 压力 | `invoke_skill("gc_analysis")` | Java 堆内存问题、频繁 GC |
 | 页缺失 | `execute_sql` 查询 `page_fault` | 内存映射文件访问延迟 |

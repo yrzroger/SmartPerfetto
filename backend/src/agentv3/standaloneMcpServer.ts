@@ -30,15 +30,16 @@
  * @module standaloneMcpServer
  */
 
+import {withEvaluationToolHandoff} from '../services/selfEvolution/evaluationInjectionContext';
 import {
   McpToolRegistry,
   filterByExposure,
+  MCP_SERVER_NAME,
   type McpToolDefinition,
 } from './mcpToolRegistry';
 import { createJsonSchemaFromZodRawShape } from '../agentRuntime/runtimeToolSpec';
 
 const PROTOCOL_VERSION = '2024-11-05';
-const SERVER_NAME = 'smartperfetto';
 const SERVER_VERSION = '1.0.0';
 
 /** JSON-RPC 2.0 request shape. `id` is optional for notifications. */
@@ -91,7 +92,7 @@ export async function dispatch(
       id,
       result: {
         protocolVersion: PROTOCOL_VERSION,
-        serverInfo: {name: SERVER_NAME, version: SERVER_VERSION},
+        serverInfo: {name: MCP_SERVER_NAME, version: SERVER_VERSION},
         capabilities: {tools: {}},
       },
     };
@@ -135,7 +136,11 @@ export async function dispatch(
     }
     try {
       const args = (params.arguments ?? {}) as Record<string, unknown>;
-      const out = await def.shared.handler(args, {});
+      const out = await withEvaluationToolHandoff(async handoff => {
+        const result = await def.shared.handler(args, {});
+        handoff.commit(result.content.flatMap(block => block.type === 'text' ? [block.text] : []));
+        return result;
+      });
       return {jsonrpc: '2.0', id, result: out};
     } catch (err) {
       return rpcError(

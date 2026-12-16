@@ -6,7 +6,7 @@ import {afterEach, beforeEach, describe, expect, it, jest} from '@jest/globals';
 import type {StreamingUpdate} from '../../agent/types';
 import {createAnswerDraftStream, createProjectedAnswerDraft, readAnswerDraftIdentity} from '../../agentRuntime/answerDraftStream';
 import {runtimeSupportsDraftAnswerStreaming} from '../../agentRuntime/runtimeDescriptors';
-import {listProductionRuntimeKinds} from '../../agentRuntime/runtimeKinds';
+import {PRODUCTION_RUNTIME_KINDS} from '../../agentRuntime/runtimeKinds';
 import {renderConclusionContractSidecar} from '../../agent/core/conclusionContract';
 import {
   ANSWER_DRAFT_FLUSH_CHARS,
@@ -23,7 +23,7 @@ import {
   revokeCodeAwareOutputGuards,
 } from '../security/codeAwareOutputRegistry';
 import {projectOwnerCodeAwareStreamingUpdate} from '../security/codeAwareStreamingUpdateProjection';
-import {projectOwnerProvisionalConclusion} from '../security/privateAnalysisProjection';
+import {projectOwnerAnswerConclusion} from '../security/privateAnalysisProjection';
 
 const token = (text: string, attempt = 0, runId = 'run-1'): StreamingUpdate =>
   ({type: 'answer_token', content: {token: text, runId, attempt}, timestamp: 1});
@@ -217,12 +217,10 @@ describe('AnswerDraftRelay', () => {
     expect(projectOwnerCodeAwareStreamingUpdate(sessionId, first, false, 'en')).toBe(first);
     expect(projectOwnerCodeAwareStreamingUpdate(sessionId, second, false, 'en')).toBe(second);
     const body = 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123456789';
-    expect(projectOwnerProvisionalConclusion(false, sessionId, body, 'en')).toBe(body);
+    expect(projectOwnerAnswerConclusion(false, sessionId, body, 'en')).toBe(body);
   });
 
   it('creates no relay for a runtime without the draft reset contract', () => {
-    expect(createAnswerDraftRelay({runtimeKind: 'pi-agent-core', runId: 'run-1', projectionSessionId: 's',
-      privateKnowledge: false, outputLanguage: 'en', deliver: () => undefined})).toBeUndefined();
     expect(createAnswerDraftRelay({runtimeKind: undefined, runId: 'run-1', projectionSessionId: 's',
       privateKnowledge: false, outputLanguage: 'en', deliver: () => undefined})).toBeUndefined();
   });
@@ -298,9 +296,9 @@ describe('projected answer draft', () => {
 
   it('is the only path to a draft for every draft-capable runtime', () => {
     // A runtime added here must send a private run's answer text through
-    // createProjectedAnswerDraft, with a test like the OpenAI and Claude ones.
-    expect(listProductionRuntimeKinds().filter(runtimeSupportsDraftAnswerStreaming))
-      .toEqual(['claude-agent-sdk', 'openai-agents-sdk']);
+    // createProjectedAnswerDraft, with a test like the OpenAI, Claude and Pi ones.
+    expect(PRODUCTION_RUNTIME_KINDS.filter(runtimeSupportsDraftAnswerStreaming))
+      .toEqual(['claude-agent-sdk', 'openai-agents-sdk', 'pi-agent-core']);
   });
 
   it('reaches the surface as a revocation: the relay clears what it showed and forwards nothing more', () => {

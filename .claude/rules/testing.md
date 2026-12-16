@@ -258,8 +258,8 @@ Each target smoke must:
    target-required client identifier in schema-v2 evidence and reject evidence
    produced by another client. Do not maintain a release-only HTTP parser that
    diverges from the launcher, browsers, and normal clients.
-4. Execute the bundled Node.js, Claude, and OpenCode version commands when
-   present, then run a minimal packaged `trace_processor_shell` operation.
+4. Execute the bundled Node.js and Claude version commands when present, then
+   run a minimal packaged `trace_processor_shell` operation.
 5. Use the launcher-supported shutdown control, require a zero/successful and
    non-escalated shutdown receipt with platform containment
    (`windows-job-object` or `service-process-groups`), and verify child
@@ -399,8 +399,6 @@ npx jest --runInBand --forceExit \
   src/agentv3/__tests__/claudeRuntimeRuntimeSnapshots.test.ts \
   src/agentOpenAI/__tests__/openAiRuntime.test.ts \
   src/agentRuntime/__tests__/piAgentCoreRuntime.test.ts \
-  src/agentRuntime/__tests__/openCodeRuntime.test.ts \
-  src/agentRuntime/engines/qoder/__tests__/qoderRuntime.test.ts \
   src/scripts/__tests__/benchmarkAgentRuntimeLatency.test.ts
 npx jest --runInBand --forceExit \
   src/services/__tests__/traceProcessorLeaseProcessorRouting.test.ts \
@@ -412,11 +410,11 @@ npm run build
 
 These suites must cover absent/invalid admission, admitted behavior,
 cancellation/late settle, cache failure retry, same-processor SQL serialization,
-tool fallback receipts, and all five adapter projections. Also run
+tool fallback receipts, and every adapter projection. Also run
 `npm run test:analysis-accuracy`; before a PR use the normal `npm run verify:pr`
 gate rather than substituting this focused list.
 
-`SMARTPERFETTO_ADMITTED_RUNTIME_CANDIDATES` admits only `task4` through `task9`
+`SMARTPERFETTO_ADMITTED_RUNTIME_CANDIDATES` admits only `task4` through `task7`
 and defaults to none. Unknown, duplicate, whitespace-bearing, empty, or malformed
 values must fail closed as a whole. `SMARTPERFETTO_SAFE_TOOL_CONCURRENCY=false`
 may roll admitted `task5` back to exclusive execution but must not activate it.
@@ -459,8 +457,18 @@ does not provide admission-grade model, provider snapshot, usage, or performance
 fields, so bounded real-provider admission remains `INCONCLUSIVE` until a
 reviewed harness supplies them. Record missing real credentials/runtime as
 `NOT AVAILABLE` or missing harness/configuration as `NOT CONFIGURED`; never
-equate deterministic gates with authenticated E2E. Qoder BYOK also requires a
-PAT or locally authenticated `qodercli`.
+equate deterministic gates with authenticated E2E.
+
+## Accuracy Admission
+
+An accuracy candidate that is not a latency candidate is admitted by its own
+pre-registered rule, written before its measurement: the affected cases (selected
+by what actually ran, since classification can change between arms), the target
+gain, and the latency it may cost. Use three paired repetitions with the flag on
+and off on one commit, and tune only on non-holdout cases. Scorer output is a
+candidate: manually adjudicate wrong facts, forbidden claims and any widened
+answer, and none of those may increase. A candidate that misses its rule stays
+default off and is named in the release notes.
 
 ## Agent SSE E2E
 
@@ -475,21 +483,29 @@ or generic OpenAI-key fallback. Pin the Coding Plan endpoint/catalog; native
 reasoning/output limits stay unchanged unless explicitly configured. Keep keys
 out of command logs and public artifacts. Normal selected runtimes execute
 sequentially; separate authenticated runs use at most two concurrent runtimes.
-Qoder additionally needs PAT/local CLI authentication; BYOK does not replace it.
 
 Observation timeout must cover the real native deadline/finalization; extending
 observation changes neither budget nor acceptance. Runtime/provider/scene lists,
 model pin defaults and implementation ownership live in
 [Agent Runtime](../../docs/architecture/agent-runtime.md).
 
+Local E2E diagnostics can opt in with
+`SMARTPERFETTO_E2E_PRIVATE_OUTPUT_CAPTURE=1` when `CI` is absent. Each run creates
+a fresh `0700` directory beside its report and retains at most eight unique
+parse inputs, each bounded by the native raw-input limit, in `0600` files.
+These heuristic samples preserve exact strings for debugging, including invalid
+JSON and large whitespace runs. Keep them in owner-controlled QA directories.
+Use native receipts and the original quality gates for attribution and acceptance.
+
 Flagship expectations come from `backend/tests/e2e/flagship/*.expectation.json`
 and independent trace oracles, not model output. Preserve original startup
-classification even when a Skill offers a corrected category. Value, delivery
-and proof are separate check groups: value/delivery failure is FAILED; only
-missing proof is INCONCLUSIVE; strict PASSED requires all groups and hard flags.
-No judged report/unsettled verification is undelivered. Non-strict diagnostic
-success, readable output and honest verification annotations are not strict
-proof. Lifecycle/authorization/privacy failures still fail their own gates.
+classification even when a Skill offers a corrected category. Value and
+delivery are separate check groups: value facts are matched in the answer body
+with unit/rounding normalization, and a value/delivery failure is FAILED; an
+unmeasured facet is INCONCLUSIVE; strict PASSED requires both groups and hard
+flags. No judged report is undelivered. Non-strict diagnostic success and
+readable output are not strict acceptance. Lifecycle/authorization/privacy
+failures still fail their own gates.
 
 Delta baselines bind suite/runtime/trace/query/expectations/provider/model/gate/
 processor/stdlib fingerprints (only commit may differ), refuse invalid comparisons
@@ -522,5 +538,4 @@ run the separate repeated matrix:
 node backend/scripts/run-glm-agent-e2e.cjs --suite code-aware-semantic-delta --runtime all-glm --repeat 5
 ```
 
-Report runtime outcomes separately; Claude/Qoder need separate authenticated
-runs. Missing auth remains `REAL PROVIDER NOT AVAILABLE`, never a fixture pass.
+Report runtime outcomes separately; Claude needs a separate authenticated run. Missing auth remains `REAL PROVIDER NOT AVAILABLE`, never a fixture pass.

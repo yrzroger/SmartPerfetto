@@ -48,13 +48,13 @@ The registry publishes an optional `planPhaseId` on every evidence-capable tool;
 
 ## Proposal Pacing and Budget
 
-The strategy asks for an early small revision, yet real runs spent the whole budget acquiring and the first accepted revision typically landed at the end of acquisition. Pacing is applied by the shared registry before each acquisition call, identically for all five runtimes and after authorization and lifecycle refusals:
+The strategy asks for an early small revision, yet real runs spent the whole budget acquiring and the first accepted revision typically landed at the end of acquisition. Pacing is applied by the shared registry before each acquisition call, identically for every runtime and after authorization and lifecycle refusals:
 
 - With no committed segment after a few acquisitions, acquisition results carry a reminder; after an acquisition count or a fraction of the base budget, acquisition pauses until the model submits a segment-bearing proposal (a rejected one counts as an attempt, so it cannot deadlock), and pauses again a few acquisitions later while nothing is committed.
 - When fewer than a few of the slowest recent model rounds (capped at a fraction of the acquisition span) remain before the acquisition limit, acquisition closes for good; proposals, retained-artifact reads and the final answer remain.
 - When a committed revision is stale and the moving deadline is near, acquisition results ask for the accumulated segments first.
 
-OpenAI scene dispatch uses a progress-aware deadline: returned tool results and streamed output move the investigation deadline, never past its fixed ceiling and delivery reserve. Claude scene dispatch uses the same budget (`CLAUDE_MAX_RUN_TIMEOUT_MS`, falling back to `AGENT_MAX_RUN_TIMEOUT_MS`, then 60 minutes); non-scene Claude runs, Pi, OpenCode and Qoder keep fixed budgets but follow the same pacing. When no delivery call ran, the unspent delivery reserve funds the final semantic review within the hard ceiling, so a slow provider no longer degrades to `quality_gate_failed` because that review timed out.
+OpenAI scene dispatch uses a progress-aware deadline: returned tool results and streamed output move the investigation deadline, never past its fixed ceiling and delivery reserve. Claude scene dispatch uses the same budget (`CLAUDE_MAX_RUN_TIMEOUT_MS`, falling back to `AGENT_MAX_RUN_TIMEOUT_MS`, then 60 minutes); non-scene Claude runs and Pi keep fixed budgets but follow the same pacing. When no delivery call ran, the unspent delivery reserve bounds finalization's evidence reads within the hard ceiling; finalization makes no model call.
 
 Long traces require windowed investigation with state and open boundaries carried across windows. Reading every artifact page cannot recover rows already discarded by a SQL LIMIT. Producer truncation, parsing failures and unqueried ranges remain separate limitations. Resource limits produce explicit partial results, never a silently truncated tail presented as complete.
 
@@ -99,4 +99,4 @@ npx tsx src/scripts/verifyAgentSseScrolling.ts \
 
 This requires actual credentials for the selected runtime and the Trace file. It exercises `/scene-reconstruct`, not an ordinary analysis request standing in for it. Its evidence scope is product routing, runtime execution, revision lifecycle and public report-view checks. Passing does not establish narrative semantics or capture completeness. Action accuracy additionally requires independent Trace interval and object facts.
 
-Mock contract tests cannot replace authenticated E2E for each runtime. Current mock passes for other runtimes do not establish authenticated acceptance; real E2E needs its own recorded result. When Qoder authenticated verification is `NOT AVAILABLE`, retain that status rather than counting it as a pass. See [Agent Runtime](agent-runtime.en.md) for Provider and runtime selection.
+Mock contract tests cannot replace authenticated E2E for each runtime. Current mock passes for other runtimes do not establish authenticated acceptance; real E2E needs its own recorded result. When a runtime's authenticated verification is `NOT AVAILABLE`, retain that status rather than counting it as a pass. See [Agent Runtime](agent-runtime.en.md) for Provider and runtime selection.

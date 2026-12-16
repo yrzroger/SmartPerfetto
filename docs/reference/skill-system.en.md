@@ -363,7 +363,8 @@ Chooses the execution path from runtime data.
   type: diagnostic
   inputs: [startups]
   rules:
-    - condition: "startups.data[0]?.dur_ms > 2000"
+    - id: startup.cold.over_2s
+      condition: "startups.data[0]?.dur_ms > 2000"
       severity: critical
       confidence: high
       diagnosis: "Startup took ${startups.data[0].dur_ms}ms, over 2 seconds"
@@ -394,6 +395,42 @@ cut.
 A fired rule also reports a bounded sample of every input its condition reads,
 whether written `name.data`, `name?.data` or `name?.["data"]`; a name that
 appears only inside a string or comment is not read.
+Every rule has a stable `id`, unique in its Skill, of the form
+`<skill stem>.<condition>`: the stem is the Skill `name` without a trailing
+`_analysis` or `_module` (`anr_analysis` → `anr`; `jank_frame_detail` stays),
+and the condition states what the rule tests in lower_snake_case. A family
+segment sits between them only for a set of conditions on one dimension (such
+as `anr.trigger.no_focus_window` or `startup.cold.over_2s`). Missing data or
+signal always ends in `_unavailable`. A fired rule's result carries it as
+`ruleId`, beside the positional `id`
+(`<step>_<n>`) reports and history key on. A rule may declare `binds`, the
+producer values it reports when it fires:
+
+```yaml
+      binds:
+        - {name: saturated_ns, field: "pool.data.find(r => r.saturation_evidence === 'saturated_observed').saturated_ns"}
+        - {name: process_name, field: "pool.data[0].process_name"}
+```
+
+A bind `field` is the evidence-field form that reads one row's column:
+`input.data[n].column` or `input.data.find(r => r.c OP literal).column`, rooted
+at one of the step's `inputs`. The root names an atomic step, or a Skill
+reference that binds a child's atomic step through `save_from` (or a child
+Skill's root SQL). A bound unit comes only from the source column's
+`display.columns` declaration; a rule never supplies or overrides it. A
+quantity column (number, timestamp, duration, percentage, bytes) without a
+valid `unit` fails validation; label columns such as strings carry none.
+`find()` picks a row by a predicate, so it may read only a source whose
+`display.row_semantics` is `window_total` or `per_entity` (every row is an
+aggregate over the window); `per_event` or none fails validation.
+`ruleId` and `bindings` exist only when the executor enables `diagnosticFacts`
+(the Pi runtime does; the hidden fallback runtimes do not). Pi hands fired rules
+to the model as one `facts` object, `{skillId, diagnosticsArtifactId, rules:
+[{ruleId, bindings}]}`: bound values carry their units and their source result's
+locator, the object serializes to at most 2048 bytes, and rules past that are
+counted in `omittedRuleCount`. `facts` never carry `severity`, `diagnosis` or
+`suggestions`: the model draws its own conclusion.
+
 `validate:skills` rejects an evidence field outside that grammar or rooted
 outside `inputs`, a rule that reads a step missing from `inputs`, a condition
 that reads step data other than through `.data` (a placeholder resolved as a
@@ -601,6 +638,18 @@ display:
     - name: jank_rate
       label: "Jank rate"
       type: percentage
+    - name: saturated_ns
+      label: "saturated_ns"
+      type: duration
+      unit: ns
+      semantics: >-              # model-only producer meaning (English, at most 240 characters)
+        Time in the window while every observed pool thread was busy at once.
+    - name: timer_delay
+      label: "ANR timer expiry → ANR record delay"
+      type: duration
+      unit: ns
+      semantics_ref: android_anrs.timer_delay  # or an entry of strategies/stdlib-column-semantics.yaml
+  row_semantics: per_entity    # window_total | per_entity | per_event: what one row stands for
   # optional advanced fields
   severity: warning            # critical | warning | info | normal — the frontend sorts by severity
   collapsible: true            # whether the table can collapse
@@ -618,6 +667,18 @@ display:
 **Special layer value:**
 - `diagnosis` — the diagnosis layer for structured findings from a diagnostic
   step.
+
+**Model-only producer notes:** a column's `semantics` (or the stdlib overlay
+entry its `semantics_ref` names; the column must declare that entry's `unit`)
+and a step's `row_semantics` never reach a DataEnvelope, report or snapshot.
+The Pi runtime hands them to the model as `resultNotes`, with an
+`investigation_evidence` metric's `metric_id` / `aggregation` / `coverage` /
+`denominator`: one entry per step, never per row; each `skillId.stepId.column`
+note once per run and at most 24 columns per result, the rest left for a later
+result or `fetch_artifact`. Units stay in `columnUnits`. One overlay entry is
+said once per run, from a Skill or a raw SQL column note. An off value of
+`SMARTPERFETTO_SKILL_RESULT_FACTS` (`0`, `false`, `no`, `off`) turns notes and
+`facts` off together.
 
 ### Expandable Data
 
@@ -891,14 +952,16 @@ Synthesize data is stored with the Artifact; the agent can read it through
 Pipeline Skills identify and teach Android rendering pipelines, but a "type"
 and a "detector entry" are different layers:
 
-- `docs/rendering_pipelines/*.md` is the Android 17 teaching source of truth,
-  synchronized from a pinned upstream commit;
-- `backend/skills/pipelines/index.yaml` is the live inventory mapping concrete
-  rendering types to detector entries;
-- a `variant` may become the primary type; a `feature` only adds evidence;
-- each Pipeline Skill keeps signals, auto-pin guidance, and analysis
-  recommendations, and references the authoritative document through
-  `teaching.source`.
+- `backend/skills/pipelines/index.yaml` owns concise product teaching cards and detector mappings;
+- a primary classification requires the target app’s matching `output_path`; other variant and feature signals guide further checks;
+- each Pipeline Skill keeps signals, auto-pin guidance and analysis recommendations,
+  and points `teaching.source` to its catalog card;
+- original reference articles are not committed, bundled or publicly projected.
+
+Use `slice_patterns: [old_pattern, new_pattern]` for OR aliases of one signal;
+the group contributes its weight once. Overlapping patterns do not count the
+same concrete name twice, while different names retain their event counts.
+Required and excluded signals govern candidate scores. The primary classification checks the target app’s production and consumption path independently. `primary_confidence` reports that path’s share of the applicable observed population.
 
 How the catalog and a single definition relate:
 
@@ -908,6 +971,7 @@ pipelines:
   FLUTTER_TEXTUREVIEW:
     classification_role: variant
     rendering_type_id: S10_FLUTTER
+    output_path: flutter_texture
     primary_eligible: true
   ANGLE_GLES_VULKAN:
     classification_role: feature
@@ -915,27 +979,27 @@ pipelines:
     primary_eligible: false
 
 # backend/skills/pipelines/flutter_textureview.skill.yaml
-name: FLUTTER_TEXTUREVIEW
+name: pipeline_flutter_textureview
 type: pipeline_definition
 detection:
-  signals:
-    - { name: "SurfaceTexture", source: "slice" }
+  scoring_signals:
+    - { signal: has_surface_texture, slice_pattern: "*SurfaceTexture*", weight: 30 }
 teaching:
-  source: "rendering_pipelines/S10_flutter_type.md"
+  source: "skills/pipelines/index.yaml#rendering_types.S10_FLUTTER"
 ```
 
-Detection reports the primary `rendering type`, the concrete pipeline subpath,
-and feature candidates separately, so ANGLE, PIP, HWC overlay and similar
-features are never reported as the app's primary output type. Builds copy the
-synchronized catalog to `backend/dist/rendering_pipelines/`, so Docker,
-portable, and the npm CLI use the same content.
+Detection results keep the primary rendering type, detector subpath and features separate. A standard host whose submission variant is unresolved returns `AOSP_STANDARD`. Insufficient evidence of the target app’s output returns `UNKNOWN`. The teaching API retains observed events and supplies pipeline-specific cards and pins only for a confirmed path.
+`PipelineDocService` preserves its response shape but reads structured cards rather than
+article files. CLI, Docker and portable consume the same cards with Skills; builds remove
+obsolete article caches. On-demand `rendering-outputs` knowledge covers dual outputs,
+front buffers, capture and property animations. `buffer_transaction_lifecycle` retains
+legacy fields but reports cross-process latency as NULL/unsupported without identity.
+BufferTX counts pending updates, not displayed frames.
 
-Run the sync script to update the upstream import; never edit the synchronized
-Markdown by hand:
+After changing cards, signals or references, run:
 
 ```bash
-npm run sync:rendering-pipelines -- --source /path/to/rendering_pipelines --apply
-npm run check:rendering-pipelines
+npm run verify:rendering-pipelines
 ```
 
 ---
@@ -999,7 +1063,7 @@ SmartPerfetto Skills (backend/skills/)
     └─ Product-internal deterministic DSL and runtime truth
         └─ Drive DataEnvelope, Artifact, reports, and frontend projection
 
-backend/strategies + docs/rendering_pipelines
+backend/strategies + backend/skills/pipelines/index.yaml
     └─ Methodology and rendering-pipeline sources for the public projection
 ```
 
@@ -1030,7 +1094,7 @@ single-trace snapshot keeps only its own extracted metrics and evidence
 references.
 
 After changing `backend/skills/`, `backend/strategies/`,
-`docs/rendering_pipelines/`, or the public policy, run in an environment with a
+the rendering catalog, or the public policy, run in an environment with a
 Perfetto-Skills checkout:
 
 ```bash
@@ -1091,11 +1155,14 @@ Shared validator findings carry an issue code (proposal gates and
 | `process_scope_invalid` | An invalid `process_scope` declaration, which makes the exact scope unavailable; see [4.8](#48-exact-process-scope-and-investigation-evidence) |
 | `sql_not_executed` | SQL the executor never runs: the root SQL of a non-atomic Skill, steps beside an atomic root, steps of a metadata-only Skill |
 | `condition_uses_sql_boolean_words` | SQL `AND` / `OR` in the code of a step `condition`, a conditional branch `when`, or a diagnostic rule `condition` (not inside a string literal or a property name). These expressions are JavaScript, so `AND` / `OR` never compiles, evaluates to false, and the step is silently skipped (the branch never taken, the rule never fired). An iterator `filter` is the exception: its `AND` / `OR` is rewritten |
+| `diagnostic_rule_id_missing` | A diagnostic rule without a stable `id`. It still fires and reports its diagnosis; it only yields no structured fact |
+| `diagnostic_rule_id_duplicate`, `diagnostic_bind_*` | A rule `id` repeats in its Skill, or a bind does not resolve to a typed, unit-bearing source column (see [4.6](#46-diagnostic--rule-based-diagnosis)) |
+| `display_column_semantics_ref_invalid` | A `semantics_ref` that is no stdlib overlay entry, or a column whose `unit` differs from the entry's |
 | Other structural errors | Such as `step_id_duplicate`, `save_as_step_id_collision`, `save_from_target_missing`, `fragment_reference_missing`, `skill_reference_missing`, `display_contract`; errors everywhere |
 
 Of these, `result_path_read_undecided`, `cause_wording_without_evidence`,
-`process_scope_invalid`, `sql_not_executed`, and
-`condition_uses_sql_boolean_words` belong to `PREDATING_RULE_CODES`: they are
+`process_scope_invalid`, `sql_not_executed`, `condition_uses_sql_boolean_words`
+and `diagnostic_rule_id_missing` belong to `PREDATING_RULE_CODES`: they are
 errors in `validate:skills` and for the Skills a proposal defines or changes
 (including that Skill's earlier overlay steps, and a `skill_sql` candidate
 checked in the step it replaces), and only warnings for other already-published
@@ -1188,8 +1255,8 @@ context support.
 
 A scene Strategy references versioned profiles from `backend/strategies/investigation-profiles.yaml` through `investigation_contract`. `evidence_metrics` uses producer-declared metric IDs; display column names cannot confer semantic authority. Ordinary-answer investigation obligations are separate from `final_report_contract`.
 
-A requirement's `condition` decides when the obligation applies. `kind: semantic` is judged by the final semantic review. `kind: evidence` carries `metric_id`, `operator` (`gt`/`gte`/`lt`/`lte`) and a numeric `value`, and is resolved from the producer-bound evidence ledger without the model, so a `ledgerAcquisition` row is still produced when the semantic review is unavailable. Only `observed` records are compared; a metric absent from the ledger stays unknown rather than reading as a condition that did not hold.
+A requirement's `condition` decides when the obligation applies. Obligations guide acquisition; no review judges the answer against them, so a `kind: semantic` condition stays unknown in the recorded ledger. `kind: evidence` carries `metric_id`, `operator` (`gt`/`gte`/`lt`/`lte`) and a numeric `value`, and is resolved from the producer-bound evidence ledger without the model into a display-only `ledgerAcquisition` row. Only `observed` records are compared; a metric absent from the ledger stays unknown rather than reading as a condition that did not hold. New finalizations record investigation assurance as `not_applicable`.
 
-System SQL intersects requested windows, scheduling spans and frequency samples, preserving original and clipped timestamps, UTID/UPID, CPU/ucpu and topology provenance. Thread states distinguish Running, R/R+, S/I, D/DK and unknown coverage. Placement retains medium and unknown clusters. An exact same-ucpu next-task handoff establishes an observed switch, not its motive or all attributable waiting. Observed priority does not establish FIFO/RR/OTHER policy.
+System SQL intersects requested windows, scheduling spans and frequency samples, preserving original and clipped timestamps, UTID/UPID, CPU/ucpu and topology provenance. Thread states distinguish Running, R/R+, S/I, D/DK and unknown coverage. Placement retains medium and unknown clusters. An exact same-ucpu next-task handoff establishes an observed switch, not its motive or all attributable waiting. CPU occupancy during R/R+ waits intersects the ucpu of the following Running row (eventual_run_cpu) and keeps tasks, idle and uncovered time separate and conserving; it is an observation, not the wait cause. A binder pool size is the pool threads the trace shows, not the configured maximum. Observed priority does not establish FIFO/RR/OTHER policy.
 
 `display.columns` projection must preserve identity, scope and provenance fields needed by downstream evidence reads. Composite Skills, artifact save/restore and fetch retain these facts. Formatted missing values cannot replace original typed nulls.

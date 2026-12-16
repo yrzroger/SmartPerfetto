@@ -65,13 +65,13 @@ SmartPerfetto 在 Perfetto Trace 之上增加 AI 分析层。加载 Trace、用�
   知识库只作背景，不替代当前 trace 的证据。见
   [私有知识库](docs/getting-started/private-knowledge.md)与
   [Android Internals 知识](docs/getting-started/android-internals-knowledge.md)。
-- 先交付、后核验：Claude 与 OpenAI runtime 边生成边显示回答草稿；回答完成后可立即阅读，
-  满足审核条件和预算时再做一次无工具复核。停止核验会保留回答；完整停止和强制停止有各自语义。
+- 边生成边显示：先显示实时回答草稿，运行完成后由最终回答替换，
+  之后不再追加复核调用。停止即取消本次运行，分析进行中也可以继续发送补充说明。
 - 在选中的 `thread_state` 上打开 Critical path 等待链抽屉，或在火焰图页查看 CPU 调用栈热点，
   均带规则兜底的 AI 总结。见 [Critical path 与火焰图](docs/getting-started/critical-path-and-flamegraph.md)。
 - 用 `smp capture` 从连接的 Android 设备按预置或自定义配置抓 trace，可选抓完直接分析。
 - UI 选区只传身份与时间边界；名称等描述性事实由后端重新查询，`/anr` 与 `/jank`
-  也进入同一套证据和验证管线。
+  也进入同一套证据和收尾管线。
 - 支持浏览器 UI、`smp` CLI 和 HTTP/SSE 接入；完整范围见
   [功能总览](docs/getting-started/features.md)。
 
@@ -108,11 +108,10 @@ SmartPerfetto 在 Perfetto Trace 之上增加 AI 分析层。加载 Trace、用�
 授权并重装：
 
 ```bash
-npm install -g @gracker/smartperfetto --allow-scripts=better-sqlite3,opencode-ai
+npm install -g @gracker/smartperfetto --allow-scripts=better-sqlite3
 ```
 
-`better-sqlite3` 提供 CLI 核心命令使用的原生 SQLite 绑定；选择 OpenCode 运行时时
-需要运行 `opencode-ai` 的安装脚本。发布包里的脚本审批不会替使用者授权。项目内
+`better-sqlite3` 提供 CLI 核心命令使用的原生 SQLite 绑定。发布包里的脚本审批不会替使用者授权。项目内
 安装的审批方式，以及 doctor 和真实 query 检查，见
 [CLI 安装说明](docs/reference/cli.md#npm-阻止安装脚本时)和
 [npm 官方安装策略](https://docs.npmjs.com/cli/install/)。
@@ -121,11 +120,11 @@ npm install -g @gracker/smartperfetto --allow-scripts=better-sqlite3,opencode-ai
 
 ### 2. 配置一个 AI Provider
 
-Web UI 启动后，打开 **AI Assistant 设置 → Providers**，添加一个 Provider，依次保存、
-测试并激活。本地源码运行也可在 `backend/.env` 配置凭据；Claude Code 登录态不能作为 SDK 已配置的依据。
-第一次启动不需要配置所有 Runtime；只选一条 Provider 路径，按
-[配置指南](docs/getting-started/configuration.md)操作即可。Qoder 高级用户也可以按文档
-配置 BYOK 模型路由；Qoder PAT 或 `qodercli` 认证仍是独立且必需的。已保存 Provider
+Web UI 启动后，在首页左侧 **Settings → 模型提供商** 添加 Provider，依次保存、测试并激活。
+这一步可以在加载 Trace 前完成。也可以从顶栏 **AI Assistant** 进入 **AI 对话**，点击
+**模型提供商**。本地源码运行可在 `backend/.env` 配置凭据；Claude Code 登录态不能作为模型已配置的依据。
+分析统一运行在 Pi Agent Core 上，第一次启动只选一条 Provider 路径，按
+[配置指南](docs/getting-started/configuration.md)操作即可。已保存 Provider
 会通过受控缓存刷新供应商支持的模型建议；目录不支持或不可用时继续使用内置预置。
 
 Pi 用户可在 model JSON 中配置推理设置；provider 默认、显式关闭和强度映射见 [Pi 配置说明](docs/getting-started/configuration.md#llm-配置)。
@@ -139,11 +138,8 @@ Pi 用户可在 model JSON 中配置推理设置；provider 默认、显式关�
 4. 输入 `分析滑动卡顿`、`为什么启动慢？` 或 `分析这个 Trace 中的 ANR` 等问题。
 
 每一轮先展示本轮分析过程和步骤，最后展示本轮结论；下一轮问题接在该结论之后。
-服务器核验详情默认折叠，点击可查看完整记录；核验警告仍直接显示。已完成的分析正常交付，核验疑点或未覆盖项会单独标注，供用户结合证据判断。
-Web、CLI 和导出报告保留每条断言的证据与核验状态；某条声明格式错误时，其他有效声明仍可核验。
-证据不足与断言被证据反驳分别显示。
-显式绑定到原始证据的正文数字，会在语义复核前独立检查单位换算与显示舍入；模型判断正确也不能放过错误数字。原始引用和命题保留完整精度，显示正确不证明统计范围或因果；旧格式输出仍保留舍入警告与未完全核验状态。
-最终结论保留问题范围内所有重要发现、支持证据与限制，即使中间表格折叠也能独立阅读；不会只为缩短篇幅而删减发现或引用声明。
+数值与单位来自 Skill 和 SQL 结果；回答优先采用 Skill 给出的单位和汇总值，而不是从原始行重新推算，缺失数据按未知处理。服务器不逐句复核正文：交付详情（默认折叠）记录原生完成状态、双 Trace 对比身份，以及代码感知运行中正文写出的源码位置是否与本次读取的源码一致，相关警告直接显示。旧版本保存的结果仍保留当时的断言证据与核验状态。
+最终结论保留问题范围内所有重要发现、支持证据与限制，即使中间表格折叠也能独立阅读；不会只为缩短篇幅而删减发现。
 结论中的多项指标、阶段耗时和 Trace 差异优先用紧凑表格呈现，配合机制解释与证据引用；单个数值或不适合表格的问题仍可直接用文字回答。
 HTML 报告保留已采集的表格列、嵌套值和来源。指标表显示已声明单位及明确的警告标签，普通观测值不附带健康判定。保存 HTML 使用浏览器本地下载，打印时展开已采集详情；历史报告的限制见 [HTML 分析报告](docs/getting-started/features.md#5-html-分析报告)。
 
@@ -153,8 +149,8 @@ CLI 用法：
 smp run trace.pftrace "分析滑动卡顿"
 ```
 
-CLI 未完成时会显示终止原因和具体诊断；已有报告正文也可能未通过证据或声明
-校验。详见 [CLI 结果说明](docs/reference/cli.md#全局选项)。
+CLI 未完成时会显示终止原因和具体诊断；已交付的正文也可能带有对比身份或源码引用
+警告。详见 [CLI 结果说明](docs/reference/cli.md#全局选项)。
 
 ## 文档
 

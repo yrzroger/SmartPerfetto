@@ -3,7 +3,7 @@
 // This file is part of SmartPerfetto. See LICENSE for details.
 
 import type {ApplicationBuildIdentity} from '../services/applicationUpdate/types';
-import type {AgentRuntimeKind} from '../agentRuntime/runtimeKinds';
+import type {RecordedProductionRuntimeKind, RecordedRuntimeKind} from '../agentRuntime/runtimeKinds';
 import type {
   RuntimePerformanceReceiptV1,
   RuntimePerformanceRecorder,
@@ -14,6 +14,7 @@ import type {
 } from '../agentRuntime/runtimeToolResultAudit';
 import type {CapabilityManifestAttributionV1} from './capabilityManifest';
 import type {AdaptiveRoutingReceiptV1} from './adaptiveRouting';
+import type {FinalSubmissionMode} from '../agentRuntime/finalSubmissionConfig';
 import type {StrategyRegistryContribution} from '../agentv3/strategyLoader';
 import type {
   DisplayConfig,
@@ -243,11 +244,15 @@ export interface RunManifestV1 {
   sqlStatementCount: number;
   sqlErrorCount: number;
 
-  runtime: AgentRuntimeKind;
+  runtime: RecordedRuntimeKind;
   providerId: string | null;
   /** Non-secret hash of the provider/runtime configuration pinned to this run. */
   providerSnapshotHash?: string;
   model?: string;
+  /** Captured by the run's prompt owner; absent in historical manifests. */
+  conclusionDeclarationSyntax?: 'canonical_v1' | 'authoring_v1' | 'authoring_v2';
+  /** Captured configuration only; absent on historical manifests. */
+  finalSubmission?: FinalSubmissionMode;
   outputLanguage: string;
   toolAllowlistHash: string;
   featureFlagSnapshot: Record<string, string | number | boolean>;
@@ -409,7 +414,7 @@ export interface EvalCaseV1 {
 }
 
 export interface EvalPinnedEnvironmentV1 {
-  runtime: AgentRuntimeKind;
+  runtime: RecordedRuntimeKind;
   providerId: string | null;
   model?: string;
   outputLanguage: string;
@@ -417,6 +422,17 @@ export interface EvalPinnedEnvironmentV1 {
   injections: 'on' | 'off' | 'selective';
   overlayGeneration: string;
 }
+
+export interface EvalMeasuredClaimScoreV1 {
+  claimVerifiedRatio: number;
+  unsupportedClaims: number;
+  evidenceAnchors: number;
+}
+
+export type EvalClaimScoreV1 = EvalMeasuredClaimScoreV1 | {
+  status: 'not_measured';
+  reason: 'no_structured_claims';
+};
 
 export interface EvalScoreV1 {
   schemaVersion: 1;
@@ -437,11 +453,8 @@ export interface EvalScoreV1 {
     reportContractPass: boolean;
     skillCrashFree: boolean;
   };
-  l1: {
-    claimVerifiedRatio: number;
-    unsupportedClaims: number;
-    evidenceAnchors: number;
-  };
+  /** Legacy measured values stay unchanged; absence of claims is never a zero score. */
+  l1: EvalClaimScoreV1;
   l2?: {
     goldenPointHitRatio: number;
     appliedRubricVersion: string;
@@ -781,7 +794,7 @@ export interface EvolutionOverlayProvenanceV1 {
     traceProcessorVersion: string;
     perfettoStdlibFingerprint?: string;
     testedMatrix: Array<{
-      runtime: AgentRuntimeKind;
+      runtime: RecordedRuntimeKind;
       providerId?: string;
       model?: string;
     }>;
@@ -1252,10 +1265,13 @@ export interface RunSkillInvocationOutcome {
 }
 
 export interface RunManifestRuntimeAttribution {
-  runtime: AgentRuntimeKind;
+  /** The run's runtime label; a replay pinned to a removed engine's label keeps it as provenance. */
+  runtime: RecordedProductionRuntimeKind;
   providerId: string | null;
   providerSnapshotHash?: string;
   model?: string;
+  conclusionDeclarationSyntax?: 'canonical_v1' | 'authoring_v1' | 'authoring_v2';
+  finalSubmission?: FinalSubmissionMode;
   outputLanguage?: string;
 }
 
